@@ -1,0 +1,928 @@
+<script lang="ts" setup>
+/**
+ * 自定义大屏 / 报表 · 可视化编辑器（对齐 SmartBI 仪表盘）
+ * 左：数据集（连接 → 表 → 字段）+ 组件库
+ * 中：标尺 + 网格 + 对齐参考线画布
+ * 右：组件设置（数据 / 样式 / ECharts）+ 画布主题
+ */
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+
+import { useRoute, useRouter } from 'vue-router';
+
+import { ElMessage } from 'element-plus';
+
+import { requestClient } from '#/api/request';
+import { screenApi } from '#/api/screen';
+
+import WidgetRenderer from './widget-renderer.vue';
+
+const route = useRoute();
+const router = useRouter();
+
+const id = computed(() => Number(route.params.id || 0));
+const isNew = computed(() => !id.value);
+
+const loading = ref(false);
+const saving = ref(false);
+const title = ref('');
+const kind = ref<'screen' | 'report'>((route.query.kind as any) || 'screen');
+const canvasW = ref(1920);
+const canvasH = ref(1080);
+const theme = ref<'dark' | 'light'>('dark');
+const background = ref('');
+const showGrid = ref(true);
+const rightTab = ref<'data' | 'style' | 'echarts'>('data');
+
+type W = any;
+const widgets = ref<W[]>([]);
+const selectedId = ref<string>('');
+const dataMap = reactive<Record<string, any>>({});
+
+const conns = ref<any[]>([]);
+const tables = ref<any[]>([]);
+const tableFields = ref<string[]>([]);
+const activeConn = ref<number | null>(null);
+const activeTable = ref('');
+const datasetOpen = ref(true);
+const fieldLoading = ref(false);
+
+const parents = ref<any[]>([]);
+const mountOpen = ref(false);
+const mountedMenuId = ref<number | null>(null);
+const mountForm = reactive<any>({ pid: null, title: '', icon: 'lucide:layout-dashboard', sort_order: 99 });
+
+const scaling = ref(1);
+const wrapEl = ref<HTMLElement | null>(null);
+
+const selected = computed<W | null>(() => widgets.value.find((w) => w.id === selectedId.value) || null);
+
+const TYPES = [
+  { type: 'bar', name: '柱状图', icon: '📊' },
+  { type: 'line', name: '折线图', icon: '📈' },
+  { type: 'pie', name: '饼图', icon: '🥧' },
+  { type: 'kpi', name: '指标卡', icon: '🔢' },
+  { type: 'table', name: '明细表', icon: '🧾' },
+  { type: 'pivot', name: '透视表', icon: '🔲' },
+  { type: 'progress', name: '进度榜', icon: '📶' },
+  { type: 'text', name: '文本', icon: '🔤' },
+];
+
+const SIZE: Record<string, { w: number; h: number }> = {
+  bar: { w: 560, h: 340 },
+  line: { w: 560, h: 340 },
+  pie: { w: 460, h: 340 },
+  kpi: { w: 320, h: 170 },
+  table: { w: 700, h: 380 },
+  pivot: { w: 760, h: 400 },
+  progress: { w: 460, h: 300 },
+  text: { w: 460, h: 110 },
+};
+
+const guides = reactive<{ v: number[]; h: number[] }>({ v: [], h: [] });
+
+function uid() {
+  return `w${Date.now().toString(36)}${Math.floor(Math.random() * 1000)}`;
+}
+
+function defaultSql(type: string) {
+  if (type === 'kpi') return 'select count(*) as 总数 from biz_daily';
+  if (type === 'table' || type === 'pivot') return 'select * from biz_daily order by id desc limit 500';
+  return 'select project as 项目, count(*) as 条数 from biz_daily group by project order by 条数 desc limit 8';
+}
+
+const zoomMode = ref<'auto' | number>('auto');
+
+function fitScale() {
+  const el = wrapEl.value;
+  if (!el) return;
+  if (zoomMode.value !== 'auto') {
+    scaling.value = zoomMode.value;
+    return;
+  }
+  const availW = el.clientWidth - 34;
+  const availH = el.clientHeight - 34;
+  scaling.value = Math.max(0.15, Math.min(availW / canvasW.value, availH / canvasH.value, 1));
+}
+
+function setZoom(z: 'auto' | number) {
+  zoomMode.value = z;
+  fitScale();
+}
+
+function onResize() {
+  fitScale();
+}
+
+/* ---------------- 数据集 ---------------- */
+async function loadConns() {
+  try {
+    const res: any = await requestClient.get('/custom/conns', { params: { page: 1, pageSize: 200 } });
+    conns.value = res?.items || res || [];
+    if (!activeConn.value && conns.value.length) activeConn.value = conns.value[0]!.id;
+  } catch {
+    conns.value = [];
+  }
+}
+
+async function loadTables() {
+  if (!activeConn.value) return;
+  try {
+    const res: any = await requestClient.get(`/custom/conns/${activeConn.value}/tables`);
+    tables.value = res?.tables || [];
+  } catch {
+    tables.value = [];
+  }
+}
+
+async function pickTable(t: any) {
+  activeTable.value = t.name;
+  fieldLoading.value = true;
+  try {
+    const res: any = await requestClient.get(`/custom/conns/${activeConn.value}/preview`, {
+      params: { table: t.name, schema: t.schema, limit: 1 },
+    });
+    tableFields.value = res?.columns || [];
+  } catch {
+    tableFields.value = [];
+  } finally {
+    fieldLoading.value = false;
+  }
+  if (selected.value) {
+    selected.value.conn_id = activeConn.value;
+    selected.value.sql = `select * from ${t.schema && t.schema !== 'public' ? t.schema + '.' : ''}${t.name} limit 500`;
+    await runWidget(selected.value);
+  }
+}
+
+function addFieldToSql(f: string) {
+  if (!selected.value) return;
+  const w = selected.value;
+  w.sql = w.sql || '';
+  w.sql = w.sql.trim() ? `${w.sql.replace(/\s+$/, '')}, ${f}` : `select ${f} from ${activeTable.value} limit 500`;
+}
+
+/* ---------------- 组件 ---------------- */
+function addWidget(type: string) {
+  const n = widgets.value.length;
+  const col = n % 3;
+  const row = Math.floor(n / 3);
+  const size = SIZE[type] || { w: 480, h: 320 };
+  const w: W = {
+    id: uid(),
+    type,
+    title: TYPES.find((t) => t.type === type)?.name || type,
+    x: 40 + col * 640,
+    y: 40 + row * 420,
+    w: size.w,
+    h: size.h,
+    conn_id: activeConn.value,
+    sql: type === 'text' ? '' : activeTable.value ? `select * from ${activeTable.value} limit 500` : defaultSql(type),
+    color: '#3B82F6',
+    fontSize: type === 'kpi' ? 34 : 12,
+    dimIndex: 0,
+    valIndex: undefined,
+    pageSize: 100,
+    pivot: { rows: [], cols: [], values: [] },
+    echartsOption: '',
+  };
+  widgets.value.push(w);
+  selectedId.value = w.id;
+  if (type !== 'text') void runWidget(w);
+}
+
+function changeType(w: W, type: string) {
+  if (w.type === type) return;
+  w.type = type;
+  const size = SIZE[type];
+  if (size) {
+    if (w.w < 200) w.w = size.w;
+    if (w.h < 120) w.h = size.h;
+  }
+}
+
+function select(w: W) {
+  selectedId.value = w.id;
+  if (w.conn_id) activeConn.value = w.conn_id;
+}
+
+function removeWidget(w: W) {
+  widgets.value = widgets.value.filter((x) => x.id !== w.id);
+  if (selectedId.value === w.id) selectedId.value = '';
+}
+
+function duplicateWidget(w: W) {
+  const copy = { ...w, id: uid(), x: w.x + 30, y: w.y + 30 };
+  widgets.value.push(copy);
+  selectedId.value = copy.id;
+}
+
+function bringFront(w: W) {
+  widgets.value = [...widgets.value.filter((x) => x.id !== w.id), w];
+}
+
+/* ---------------- 拖拽 / 缩放 / 对齐 ---------------- */
+const drag = reactive({ on: false, mode: '', startX: 0, startY: 0, orig: { x: 0, y: 0, w: 0, h: 0 } });
+const SNAP = 6;
+
+function snapLines(w: W, nx: number, ny: number) {
+  const vlines: number[] = [];
+  const hlines: number[] = [];
+  const candV: number[] = [Math.round(canvasW.value / 2)];
+  const candH: number[] = [Math.round(canvasH.value / 2)];
+  widgets.value.forEach((o) => {
+    if (o.id === w.id) return;
+    candV.push(o.x, o.x + o.w / 2, o.x + o.w);
+    candH.push(o.y, o.y + o.h / 2, o.y + o.h);
+  });
+  let outX = nx;
+  let outY = ny;
+  candV.forEach((c) => {
+    [nx, nx + w.w / 2, nx + w.w].forEach((edge) => {
+      if (Math.abs(edge - c) <= SNAP) {
+        outX = Math.round(c - (edge - nx));
+        vlines.push(c);
+      }
+    });
+  });
+  candH.forEach((c) => {
+    [ny, ny + w.h / 2, ny + w.h].forEach((edge) => {
+      if (Math.abs(edge - c) <= SNAP) {
+        outY = Math.round(c - (edge - ny));
+        hlines.push(c);
+      }
+    });
+  });
+  guides.v = [...new Set(vlines)];
+  guides.h = [...new Set(hlines)];
+  return { x: outX, y: outY };
+}
+
+function startDrag(ev: PointerEvent, w: W, mode: 'move' | 'resize') {
+  ev.preventDefault();
+  ev.stopPropagation();
+  select(w);
+  bringFront(w);
+  drag.on = true;
+  drag.mode = mode;
+  drag.startX = ev.clientX;
+  drag.startY = ev.clientY;
+  drag.orig = { x: w.x, y: w.y, w: w.w, h: w.h };
+  window.addEventListener('pointermove', onDragMove);
+  window.addEventListener('pointerup', endDrag);
+}
+
+function onDragMove(ev: PointerEvent) {
+  if (!drag.on || !selected.value) return;
+  const dx = (ev.clientX - drag.startX) / scaling.value;
+  const dy = (ev.clientY - drag.startY) / scaling.value;
+  const w = selected.value;
+  if (drag.mode === 'move') {
+    let nx = Math.max(0, Math.min(canvasW.value - w.w, drag.orig.x + dx));
+    let ny = Math.max(0, Math.min(canvasH.value - w.h, drag.orig.y + dy));
+    const s = snapLines(w, nx, ny);
+    nx = Math.max(0, Math.min(canvasW.value - w.w, s.x));
+    ny = Math.max(0, Math.min(canvasH.value - w.h, s.y));
+    w.x = Math.round(nx);
+    w.y = Math.round(ny);
+  } else {
+    w.w = Math.round(Math.max(120, Math.min(canvasW.value - w.x, drag.orig.w + dx)));
+    w.h = Math.round(Math.max(80, Math.min(canvasH.value - w.y, drag.orig.h + dy)));
+  }
+}
+
+function endDrag() {
+  drag.on = false;
+  guides.v = [];
+  guides.h = [];
+  window.removeEventListener('pointermove', onDragMove);
+  window.removeEventListener('pointerup', endDrag);
+}
+
+/* ---------------- 取数 ---------------- */
+async function runWidget(w: W) {
+  if (!w.sql?.trim()) return;
+  try {
+    const res: any = await screenApi.runSql({ conn_id: w.conn_id, sql: w.sql, limit: 2000 });
+    dataMap[w.id] = res;
+    w.sqlError = '';
+  } catch (e: any) {
+    w.sqlError = e?.response?.data?.message || e?.message || '查询失败';
+    dataMap[w.id] = { columns: [], rows: [], error: w.sqlError };
+  }
+}
+
+async function runAll() {
+  await Promise.all(widgets.value.filter((w) => w.sql?.trim()).map((w) => runWidget(w)));
+  ElMessage.success('已刷新数据');
+}
+
+/* ---------------- 保存 / 挂载 ---------------- */
+async function save() {
+  saving.value = true;
+  try {
+    const payload: any = {
+      name: title.value?.trim() || '未命名',
+      kind: kind.value,
+      width: canvasW.value,
+      height: canvasH.value,
+      spec: { widgets: widgets.value, theme: theme.value, background: background.value || undefined, showGrid: showGrid.value },
+    };
+    if (isNew.value) {
+      const r: any = await screenApi.create(payload);
+      ElMessage.success('已创建');
+      router.replace(`/custom/screen/edit/${r.id}`);
+    } else {
+      await screenApi.update(id.value, payload);
+      ElMessage.success('已保存');
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || e?.message || '保存失败');
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function doMount() {
+  if (isNew.value) {
+    ElMessage.warning('请先保存，再挂到菜单');
+    return;
+  }
+  try {
+    const res: any = await screenApi.mount(id.value, {
+      pid: mountForm.pid,
+      title: mountForm.title || title.value,
+      icon: mountForm.icon,
+      sort_order: mountForm.sort_order,
+    });
+    mountedMenuId.value = res?.menu_id || null;
+    mountOpen.value = false;
+    ElMessage.success('已挂到左侧菜单，刷新页面即可看到');
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || e?.message || '挂载失败');
+  }
+}
+
+async function unmount() {
+  try {
+    await screenApi.unmount(id.value);
+    mountedMenuId.value = null;
+    ElMessage.success('已从菜单移除');
+  } catch (e: any) {
+    ElMessage.error(e?.message || '移除失败');
+  }
+}
+
+function openPreview() {
+  if (isNew.value) {
+    ElMessage.warning('请先保存');
+    return;
+  }
+  window.open(`/#/custom/view/${id.value}`, '_blank');
+}
+
+async function load() {
+  loading.value = true;
+  try {
+    if (!isNew.value) {
+      const r: any = await screenApi.detail(id.value);
+      title.value = r.name;
+      kind.value = r.kind || 'screen';
+      canvasW.value = r.width || 1920;
+      canvasH.value = r.height || 1080;
+      const spec = r.spec || {};
+      widgets.value = (spec.widgets || []).map((w: any) => ({ ...w }));
+      theme.value = spec.theme || (kind.value === 'screen' ? 'dark' : 'light');
+      background.value = spec.background || '';
+      showGrid.value = spec.showGrid !== false;
+      mountedMenuId.value = r.menu_id || null;
+      if (widgets.value.length) {
+        activeConn.value = widgets.value[0].conn_id || activeConn.value;
+      }
+    } else {
+      canvasW.value = kind.value === 'screen' ? 1920 : 1200;
+      canvasH.value = kind.value === 'screen' ? 1080 : 900;
+      theme.value = kind.value === 'screen' ? 'dark' : 'light';
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || e?.message || '加载失败');
+  } finally {
+    loading.value = false;
+    setTimeout(fitScale, 60);
+  }
+}
+
+async function loadParents() {
+  try {
+    parents.value = (await screenApi.parents()) as any[];
+  } catch {
+    parents.value = [];
+  }
+}
+
+async function backToList() {
+  await router.push(kind.value === 'report' ? '/custom/report' : '/custom/screen');
+}
+
+/* ---------------- 计算样式 ---------------- */
+const canvasStyle = computed(() => {
+  const base =
+    background.value ||
+    (theme.value === 'dark' ? 'linear-gradient(160deg,#0B1220,#111C33 60%,#0B1220)' : 'none');
+  const grids =
+    'linear-gradient(to right, rgba(148,163,184,.13) 1px, transparent 1px),linear-gradient(to bottom, rgba(148,163,184,.13) 1px, transparent 1px)';
+  const layers: string[] = [];
+  const sizes: string[] = [];
+  if (base && base !== 'none') {
+    layers.push(base);
+    sizes.push('auto');
+  }
+  if (showGrid.value) {
+    layers.push(grids);
+    sizes.push('20px 20px,20px 20px');
+  }
+  return {
+    width: `${canvasW.value}px`,
+    height: `${canvasH.value}px`,
+    transform: `scale(${scaling.value})`,
+    transformOrigin: 'top left',
+    backgroundColor: theme.value === 'dark' ? '#0B1220' : '#FFFFFF',
+    backgroundImage: layers.length ? layers.join(',') : 'none',
+    backgroundSize: sizes.length ? sizes.join(',') : 'auto',
+  };
+});
+
+const rulerMarks = computed(() => {
+  const out: number[] = [];
+  for (let x = 0; x <= canvasW.value; x += 200) out.push(x);
+  return out;
+});
+const rulerMarksY = computed(() => {
+  const out: number[] = [];
+  for (let y = 0; y <= canvasH.value; y += 200) out.push(y);
+  return out;
+});
+
+// ---- 数据集（模板 SQL）选择，对应 SmartBI 的「选择业务数据集」 ----
+const dsOpen = ref(false);
+const dsKeyword = ref('');
+const DS_TEMPLATES: Array<{ code: string; name: string; desc: string; sql: string }> = [
+  {
+    code: 'daily_work',
+    name: '工作记录明细',
+    desc: '日常记录逐条明细（日期/项目/内容/类型/工时）',
+    sql: "select work_date, project, content, work_type, actual_hours from biz_daily where content <> '' order by work_date desc limit 500",
+  },
+  {
+    code: 'daily_by_project',
+    name: '按项目汇总工时',
+    desc: '项目 / 记录数 / 工时',
+    sql: "select project, count(*) as cnt, round(sum(actual_hours)::numeric, 1) as hours from biz_daily where content <> '' and project is not null group by project order by cnt desc",
+  },
+  {
+    code: 'daily_by_month',
+    name: '按月工时趋势',
+    desc: '月份 / 记录数 / 工时',
+    sql: "select to_char(work_date, 'YYYY-MM') as month, count(*) as cnt, round(sum(actual_hours)::numeric, 1) as hours from biz_daily where content <> '' group by 1 order by 1",
+  },
+  {
+    code: 'ledger',
+    name: '工作台账',
+    desc: '日期 / 项目 / 事项 / 状态',
+    sql: 'select record_date, project, title, status, priority from biz_ledger order by record_date desc limit 500',
+  },
+  {
+    code: 'plan',
+    name: '年度计划执行',
+    desc: '月份 / 类别 / 计划内容 / 结果',
+    sql: 'select month, category, content, result, actual_hours from biz_plan order by month, id limit 500',
+  },
+  {
+    code: 'issue',
+    name: '问题记录',
+    desc: '类别 / 内容 / 严重程度 / 状态',
+    sql: 'select category, title, severity, status from biz_issue order by id desc limit 500',
+  },
+  {
+    code: 'project',
+    name: '项目进度',
+    desc: '项目 / 状态 / 进度 / 工时',
+    sql: 'select name, status, progress, actual_hours from biz_project order by actual_hours desc limit 500',
+  },
+];
+const dsItems = computed(() =>
+  DS_TEMPLATES.filter((d) =>
+    !dsKeyword.value
+      ? true
+      : (d.name + d.code + d.desc).toLowerCase().includes(dsKeyword.value.toLowerCase()),
+  ),
+);
+
+function openDatasets() {
+  dsOpen.value = true;
+}
+
+function pickDataset(d: { name: string; sql: string }) {
+  if (!selected.value) {
+    ElMessage.warning('请先在画布上选中一个组件');
+    return;
+  }
+  selected.value.sql = d.sql;
+  dsOpen.value = false;
+  ElMessage.success(`已套用数据集：${d.name}`);
+  runWidget(selected.value);
+}
+
+onMounted(async () => {
+  window.addEventListener('resize', onResize);
+  await Promise.all([loadConns(), loadParents()]);
+  await load();
+  await loadTables();
+  setTimeout(fitScale, 120);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onResize);
+  endDrag();
+});
+</script>
+
+<template>
+  <div v-loading="loading" class="flex h-full min-h-0 w-full flex-col gap-2 p-2">
+    <!-- 顶栏 -->
+    <div class="flex flex-wrap items-center gap-2 rounded-lg border bg-white px-3 py-1.5 dark:border-gray-700 dark:bg-gray-900">
+      <el-button size="small" text @click="backToList">← 返回</el-button>
+      <el-input v-model="title" size="small" style="width: 200px" placeholder="名称" />
+      <el-tag size="small" :type="kind === 'screen' ? 'primary' : 'success'">{{ kind === 'screen' ? '大屏' : '报表' }}</el-tag>
+      <span class="text-xs text-gray-400">{{ canvasW }}×{{ canvasH }}</span>
+      <div class="ml-auto flex flex-wrap items-center gap-1.5">
+        <el-radio-group :model-value="zoomMode" size="small" @change="setZoom($event as any)">
+          <el-radio-button label="auto">自适应</el-radio-button>
+          <el-radio-button :label="0.5">50%</el-radio-button>
+          <el-radio-button :label="0.75">75%</el-radio-button>
+          <el-radio-button :label="1">100%</el-radio-button>
+        </el-radio-group>
+        <el-button size="small" @click="runAll">刷新数据</el-button>
+        <el-button size="small" @click="openPreview">预览</el-button>
+        <el-button size="small" @click="mountOpen = true">挂到菜单</el-button>
+        <el-button size="small" type="primary" :loading="saving" @click="save">保存</el-button>
+      </div>
+    </div>
+
+    <div class="flex min-h-0 flex-1 gap-2">
+      <!-- 左：数据集 + 组件 -->
+      <div class="flex w-[210px] shrink-0 flex-col gap-2 overflow-hidden">
+        <div class="flex min-h-0 flex-1 flex-col rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
+          <div class="flex items-center gap-1 border-b px-2 py-1.5 text-xs font-medium dark:border-gray-700">
+            数据集
+            <el-button link size="small" class="ml-auto" @click="openDatasets">选数据集</el-button>
+            <el-button link size="small" @click="datasetOpen = !datasetOpen">
+              {{ datasetOpen ? '收起' : '展开' }}
+            </el-button>
+          </div>
+          <div v-show="datasetOpen" class="flex min-h-0 flex-1 flex-col gap-1 p-1.5">
+            <el-select v-model="activeConn" size="small" placeholder="选择连接" @change="loadTables">
+              <el-option v-for="c in conns" :key="c.id" :label="c.name" :value="c.id" />
+            </el-select>
+            <div class="min-h-0 flex-1 overflow-auto rounded border dark:border-gray-700">
+              <div
+                v-for="t in tables"
+                :key="t.schema + '.' + t.name"
+                class="flex cursor-pointer items-center gap-1 px-1.5 py-1 text-[11px] hover:bg-blue-50 dark:hover:bg-gray-800"
+                :class="activeTable === t.name ? 'bg-blue-50 font-medium text-blue-600 dark:bg-gray-800' : ''"
+                @click="pickTable(t)"
+              >
+                <span class="opacity-60">{{ t.type === '视图' ? '👁' : '▤' }}</span>
+                <span class="truncate">{{ t.name }}</span>
+              </div>
+              <div v-if="!tables.length" class="p-2 text-center text-[11px] text-gray-400">没有表</div>
+            </div>
+            <div v-if="activeTable" class="max-h-[180px] overflow-auto rounded border p-1 dark:border-gray-700">
+              <div class="mb-1 px-1 text-[10px] text-gray-400">{{ activeTable }} · 字段</div>
+              <div
+                v-for="f in tableFields"
+                :key="f"
+                class="cursor-pointer truncate rounded px-1 py-0.5 text-[11px] hover:bg-gray-100 dark:hover:bg-gray-800"
+                title="点击追加到 SQL"
+                @click="addFieldToSql(f)"
+              >
+                {{ f }}
+              </div>
+              <div v-if="fieldLoading" class="text-[10px] text-gray-400">读取字段…</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="rounded-lg border bg-white p-1.5 dark:border-gray-700 dark:bg-gray-900">
+          <div class="mb-1 px-1 text-xs font-medium">组件库</div>
+          <div class="grid grid-cols-2 gap-1">
+            <button
+              v-for="t in TYPES"
+              :key="t.type"
+              class="flex items-center gap-1 rounded border px-1 py-1 text-[11px] transition hover:border-primary hover:bg-blue-50/60 dark:border-gray-700"
+              @click="addWidget(t.type)"
+            >
+              <span>{{ t.icon }}</span>
+              <span class="truncate">{{ t.name }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 中：画布 -->
+      <div ref="wrapEl" class="relative min-h-0 flex-1 overflow-auto rounded-lg border bg-gray-100 p-4 dark:border-gray-700 dark:bg-gray-800">
+        <div
+          class="relative"
+          :style="{ width: `${canvasW * scaling}px`, height: `${canvasH * scaling}px` }"
+        >
+          <!-- 标尺 -->
+          <div class="absolute -top-3 left-0 h-3 text-[9px] text-gray-400" :style="{ width: `${canvasW * scaling}px` }">
+            <span
+              v-for="m in rulerMarks"
+              :key="'x' + m"
+              class="absolute -translate-x-1/2"
+              :style="{ left: `${m * scaling}px` }"
+            >
+              {{ m }}
+            </span>
+          </div>
+          <div class="absolute top-0 -left-3 w-3 text-[9px] text-gray-400" :style="{ height: `${canvasH * scaling}px` }">
+            <span
+              v-for="m in rulerMarksY"
+              :key="'y' + m"
+              class="absolute -translate-y-1/2"
+              :style="{ top: `${m * scaling}px` }"
+            >
+              {{ m }}
+            </span>
+          </div>
+
+          <div class="absolute top-0 left-0 origin-top-left shadow-lg" :style="canvasStyle" @click="selectedId = ''">
+            <!-- 对齐参考线 -->
+            <div
+              v-for="v in guides.v"
+              :key="'gv' + v"
+              class="pointer-events-none absolute top-0 bottom-0 w-px bg-fuchsia-400"
+              :style="{ left: `${v}px` }"
+            ></div>
+            <div
+              v-for="hh in guides.h"
+              :key="'gh' + hh"
+              class="pointer-events-none absolute right-0 left-0 h-px bg-fuchsia-400"
+              :style="{ top: `${hh}px` }"
+            ></div>
+
+            <div
+              v-for="w in widgets"
+              :key="w.id"
+              class="absolute overflow-hidden rounded border"
+              :class="selectedId === w.id ? 'border-blue-500 ring-2 ring-blue-400/40' : theme === 'dark' ? 'border-white/10' : 'border-gray-200'"
+              :style="{
+                left: `${w.x}px`,
+                top: `${w.y}px`,
+                width: `${w.w}px`,
+                height: `${w.h}px`,
+                background: theme === 'dark' ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.9)',
+              }"
+              @click.stop="select(w)"
+            >
+              <!-- 组件工具条：类型切换就在图表上方 -->
+              <div
+                class="flex h-6 items-center gap-0.5 px-1"
+                :class="theme === 'dark' ? 'bg-white/5 text-slate-400' : 'bg-gray-50 text-gray-500'"
+              >
+                <span class="cursor-move px-0.5" title="拖动" @pointerdown="(e) => startDrag(e, w, 'move')">⠿</span>
+                <button
+                  v-for="t in TYPES"
+                  :key="t.type"
+                  class="rounded px-1 text-[11px] leading-5"
+                  :class="w.type === t.type ? 'bg-blue-500 text-white' : 'hover:bg-blue-100'"
+                  :title="t.name"
+                  @click.stop="changeType(w, t.type)"
+                >
+                  {{ t.icon }}
+                </button>
+                <span class="ml-auto flex items-center gap-1 pr-1 text-[10px]">
+                  <a class="cursor-pointer hover:text-blue-500" @click.stop="duplicateWidget(w)">复制</a>
+                  <a class="cursor-pointer hover:text-rose-500" @click.stop="removeWidget(w)">删</a>
+                </span>
+              </div>
+              <div class="h-[calc(100%-24px)]">
+                <WidgetRenderer :widget="w" :data="dataMap[w.id]" :dark="theme === 'dark'" />
+              </div>
+              <div
+                class="absolute right-0 bottom-0 h-3 w-3 cursor-se-resize"
+                :class="theme === 'dark' ? 'bg-white/30' : 'bg-gray-300'"
+                @pointerdown="(e) => startDrag(e, w, 'resize')"
+              ></div>
+            </div>
+
+            <div v-if="!widgets.length" class="absolute inset-0 flex items-center justify-center text-sm text-gray-400">
+              从左侧「组件库」添加组件，或点数据集里的表直接出图
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右：设置 -->
+      <div class="flex w-[300px] shrink-0 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
+        <div class="flex shrink-0 border-b text-xs dark:border-gray-700">
+          <button
+            v-for="(t, k) in { data: '数据', style: '样式', echarts: 'ECharts' }"
+            :key="k"
+            class="flex-1 py-1.5"
+            :class="rightTab === k ? 'border-b-2 border-blue-500 font-medium text-blue-600' : 'text-gray-500'"
+            @click="rightTab = k as any"
+          >
+            {{ t }}
+          </button>
+        </div>
+
+        <div class="min-h-0 flex-1 overflow-auto p-2">
+          <template v-if="selected">
+            <el-form label-position="top" size="small">
+              <!-- 数据 -->
+              <template v-if="rightTab === 'data'">
+                <el-form-item label="标题">
+                  <el-input v-model="selected.title" />
+                </el-form-item>
+                <el-form-item label="数据连接">
+                  <el-select v-model="selected.conn_id" style="width: 100%">
+                    <el-option v-for="c in conns" :key="c.id" :label="c.name" :value="c.id" />
+                  </el-select>
+                </el-form-item>
+                <el-form-item label="SQL（只读）">
+                  <el-input v-model="selected.sql" type="textarea" :rows="5" />
+                </el-form-item>
+                <div class="mb-2 flex items-center gap-2">
+                  <el-button size="small" type="primary" plain @click="runWidget(selected)">试跑</el-button>
+                  <span class="text-[11px] text-gray-400">
+                    {{ dataMap[selected.id]?.rowCount ?? 0 }} 行
+                    {{ dataMap[selected.id]?.elapsedMs ? `· ${dataMap[selected.id].elapsedMs}ms` : '' }}
+                  </span>
+                </div>
+                <div v-if="selected.type === 'kpi'" class="grid grid-cols-2 gap-1">
+                  <el-form-item label="取值列">
+                    <el-input-number v-model="selected.valIndex" :min="0" size="small" controls-position="right" />
+                  </el-form-item>
+                  <el-form-item label="单位">
+                    <el-input v-model="selected.unit" size="small" placeholder="h / 条" />
+                  </el-form-item>
+                </div>
+                <div v-if="['bar', 'line', 'pie', 'progress'].includes(selected.type)" class="grid grid-cols-2 gap-1">
+                  <el-form-item label="维度列">
+                    <el-select v-model="selected.dimIndex" size="small">
+                      <el-option v-for="(c, i) in dataMap[selected.id]?.columns || []" :key="c" :label="c" :value="i" />
+                    </el-select>
+                  </el-form-item>
+                  <el-form-item label="数值列">
+                    <el-select v-model="selected.valIndex" size="small">
+                      <el-option v-for="(c, i) in dataMap[selected.id]?.columns || []" :key="c" :label="c" :value="i" />
+                    </el-select>
+                  </el-form-item>
+                </div>
+                <div v-if="['table'].includes(selected.type)">
+                  <el-form-item label="最多行数">
+                    <el-input-number v-model="selected.pageSize" :min="5" :max="1000" size="small" controls-position="right" />
+                  </el-form-item>
+                </div>
+                <div v-if="selected.type === 'pivot'">
+                  <el-form-item label="行维度">
+                    <el-select v-model="selected.pivot.rows" multiple size="small" style="width: 100%">
+                      <el-option v-for="c in dataMap[selected.id]?.columns || []" :key="c" :label="c" :value="c" />
+                    </el-select>
+                  </el-form-item>
+                  <el-form-item label="列维度">
+                    <el-select v-model="selected.pivot.cols" multiple size="small" style="width: 100%">
+                      <el-option v-for="c in dataMap[selected.id]?.columns || []" :key="c" :label="c" :value="c" />
+                    </el-select>
+                  </el-form-item>
+                  <el-form-item label="数值字段">
+                    <el-select v-model="selected.pivot.values" multiple size="small" style="width: 100%">
+                      <el-option v-for="c in dataMap[selected.id]?.columns || []" :key="c" :label="c" :value="{ field: c, agg: 'sum' }" />
+                    </el-select>
+                  </el-form-item>
+                </div>
+                <div class="rounded bg-gray-50 p-2 text-[11px] text-gray-500 dark:bg-gray-800">
+                  字段：{{ (dataMap[selected.id]?.columns || []).join(' / ') || '（试跑后显示）' }}
+                </div>
+              </template>
+
+              <!-- 样式 -->
+              <template v-else-if="rightTab === 'style'">
+                <el-form-item label="位置与尺寸">
+                  <div class="grid w-full grid-cols-2 gap-1">
+                    <el-input-number v-model="selected.x" :min="0" size="small" controls-position="right" />
+                    <el-input-number v-model="selected.y" :min="0" size="small" controls-position="right" />
+                    <el-input-number v-model="selected.w" :min="120" size="small" controls-position="right" />
+                    <el-input-number v-model="selected.h" :min="80" size="small" controls-position="right" />
+                  </div>
+                </el-form-item>
+                <el-form-item label="主色 / 字号">
+                  <el-color-picker v-model="selected.color" size="small" />
+                </el-form-item>
+                <el-form-item label="字号">
+                  <el-input-number v-model="selected.fontSize" :min="10" :max="72" size="small" controls-position="right" />
+                </el-form-item>
+                <el-form-item label="标题字号">
+                  <el-input-number v-model="selected.titleSize" :min="10" :max="48" size="small" controls-position="right" />
+                </el-form-item>
+              </template>
+
+              <!-- ECharts -->
+              <template v-else>
+                <div class="mb-1 text-[11px] text-gray-500">
+                  可覆盖任意 ECharts option（JSON），例如 series / xAxis / grid / legend / tooltip
+                </div>
+                <el-input
+                  v-model="selected.echartsOption"
+                  type="textarea"
+                  :rows="14"
+                  placeholder='{"series":[{"type":"bar","barWidth":12}],"grid":{"left":60}}'
+                />
+                <div class="mt-2 flex gap-2">
+                  <el-button size="small" @click="selected.echartsOption = ''">清空</el-button>
+                  <el-button size="small" type="primary" plain @click="runWidget(selected)">重新渲染</el-button>
+                </div>
+              </template>
+            </el-form>
+          </template>
+
+          <!-- 未选中：画布设置 -->
+          <template v-else>
+            <div class="mb-2 text-xs font-medium">画布设置</div>
+            <el-form label-position="top" size="small">
+              <el-form-item label="尺寸">
+                <div class="flex gap-1">
+                  <el-input-number v-model="canvasW" :min="320" size="small" controls-position="right" />
+                  <el-input-number v-model="canvasH" :min="240" size="small" controls-position="right" />
+                </div>
+              </el-form-item>
+              <el-form-item label="主题">
+                <el-radio-group v-model="theme" size="small">
+                  <el-radio-button value="dark">深色</el-radio-button>
+                  <el-radio-button value="light">浅色</el-radio-button>
+                </el-radio-group>
+              </el-form-item>
+              <el-form-item label="网格">
+                <el-switch v-model="showGrid" />
+              </el-form-item>
+              <el-form-item label="背景（CSS）">
+                <el-input v-model="background" placeholder="linear-gradient(...) 或 #0B1220" />
+              </el-form-item>
+              <div v-if="mountedMenuId" class="rounded bg-emerald-50 p-2 text-center text-[11px] text-emerald-700">
+                已挂到菜单 #{{ mountedMenuId }}
+                <el-button link size="small" type="danger" @click="unmount">移除</el-button>
+              </div>
+            </el-form>
+          </template>
+        </div>
+      </div>
+    </div>
+
+    <!-- 挂载菜单 -->
+    <el-dialog v-model="mountOpen" title="挂到左侧菜单" width="520px" append-to-body>
+      <el-form label-width="90px" size="small">
+        <el-form-item label="父级菜单">
+          <el-select v-model="mountForm.pid" clearable filterable placeholder="顶级（不选则为一级菜单）" style="width: 100%">
+            <el-option v-for="p in parents" :key="p.id" :label="p.label" :value="p.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="菜单名称">
+          <el-input v-model="mountForm.title" :placeholder="title" />
+        </el-form-item>
+        <el-form-item label="图标">
+          <el-input v-model="mountForm.icon" placeholder="lucide:layout-dashboard" />
+        </el-form-item>
+        <el-form-item label="排序">
+          <el-input-number v-model="mountForm.sort_order" :min="0" :max="999" size="small" />
+        </el-form-item>
+        <el-alert type="info" :closable="false" title="写入 sys_menu，路径 /custom/view/{id}，刷新页面后左侧出现" />
+      </el-form>
+      <template #footer>
+        <el-button size="small" @click="mountOpen = false">取消</el-button>
+        <el-button size="small" type="primary" @click="doMount">确定挂载</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 选择数据集（参考 SmartBI「选择业务数据集」） -->
+    <el-dialog v-model="dsOpen" title="选择数据集" width="720px" append-to-body>
+      <el-input
+        v-model="dsKeyword"
+        size="small"
+        placeholder="输入关键字过滤"
+        clearable
+        class="mb-2"
+        style="width: 260px"
+      />
+      <el-table :data="dsItems" size="small" height="320" @row-click="pickDataset">
+        <el-table-column prop="name" label="名称" width="180" />
+        <el-table-column prop="code" label="代码" width="150" />
+        <el-table-column prop="desc" label="说明" />
+      </el-table>
+      <template #footer>
+        <span class="mr-auto text-[11px] text-gray-400">点击一行即把该数据集的 SQL 套到当前选中组件</span>
+        <el-button size="small" @click="dsOpen = false">取消</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>

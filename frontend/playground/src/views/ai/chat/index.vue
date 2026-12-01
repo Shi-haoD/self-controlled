@@ -1,0 +1,643 @@
+<script lang="ts" setup>
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
+
+import { message } from 'ant-design-vue';
+
+import { useAccessStore } from '@vben/stores';
+
+import { aiApi, type AiProvider } from '#/api/ai';
+
+interface Msg {
+  role: 'assistant' | 'user';
+  content: string;
+  time?: string;
+  pending?: boolean;
+  tokens?: number;
+  latency?: number;
+  error?: boolean;
+}
+
+const accessStore = useAccessStore();
+const apiBase = (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
+
+const conversations = ref<any[]>([]);
+const providers = ref<AiProvider[]>([]);
+const providerId = ref<number | undefined>();
+const model = ref('');
+const conversationId = ref<number | undefined>();
+const messages = ref<Msg[]>([]);
+const input = ref('');
+const sending = ref(false);
+const useStream = ref(true);
+const listRef = ref<HTMLElement>();
+const abortCtrl = ref<AbortController | null>(null);
+
+const suggestions = [
+  '把这周的工作总结成 5 条要点',
+  '帮我写一段述职报告的开头',
+  '用表格对比下几个项目的进度',
+  '我最近的学习记录有什么规律？',
+];
+
+const canSend = computed(() => input.value.trim().length > 0 && !sending.value);
+const currentProvider = computed(() => providers.value.find((p) => p.id === providerId.value));
+
+/** 极简 Markdown 渲染（标题/列表/代码块/粗体/行内代码） */
+function md2html(md: string) {
+  const esc = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const blocks = (md || '').split(/```/);
+  let out = '';
+  blocks.forEach((block, i) => {
+    if (i % 2 === 1) {
+      const code = block.replace(/^[a-zA-Z]*\n/, '');
+      out += `<pre class="code-block"><code>${esc(code)}</code></pre>`;
+      return;
+    }
+    const lines = block.split('\n');
+    let inList = false;
+    for (const raw of lines) {
+      const line = raw.trimEnd();
+      if (/^###\s+/.test(line)) {
+        if (inList) { out += '</ul>'; inList = false; }
+        out += `<h4>${esc(line.replace(/^###\s+/, ''))}</h4>`;
+      } else if (/^##\s+/.test(line)) {
+        if (inList) { out += '</ul>'; inList = false; }
+        out += `<h3>${esc(line.replace(/^##\s+/, ''))}</h3>`;
+      } else if (/^#\s+/.test(line)) {
+        if (inList) { out += '</ul>'; inList = false; }
+        out += `<h2>${esc(line.replace(/^#\s+/, ''))}</h2>`;
+      } else if (/^[-*]\s+/.test(line)) {
+        if (!inList) { out += '<ul>'; inList = true; }
+        out += `<li>${esc(line.replace(/^[-*]\s+/, ''))}</li>`;
+      } else if (line === '') {
+        if (inList) { out += '</ul>'; inList = false; }
+      } else {
+        if (inList) { out += '</ul>'; inList = false; }
+        out += `<p>${esc(line)}</p>`;
+      }
+    }
+    if (inList) out += '</ul>';
+  });
+  return out
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
+}
+
+function htmlOf(m: Msg) {
+  return md2html(m.content);
+}
+
+async function loadProviders() {
+  providers.value = await aiApi.listProviders();
+  const def = providers.value.find((p) => p.isDefault) || providers.value[0];
+  if (def) {
+    providerId.value = def.id;
+    model.value = def.model;
+  }
+}
+
+interface ModelItem {
+  id: string;
+  name?: string;
+  context?: number | null;
+  tags?: string[];
+}
+
+const modelsLoading = ref(false);
+const modelGroups = ref<Array<{ id: number; name: string; models: ModelItem[] }>>([]);
+/** 组合键 `${providerId}::${modelId}` */
+const modelKey = ref('');
+
+function formatCtx(n: number) {
+  if (!n) return '';
+  if (n >= 1_000_000) return `${Math.round(n / 1_000_000)}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}K`;
+  return String(n);
+}
+
+const CACHE_KEY = 'ai-model-catalog-v1';
+
+function readCache() {
+  try {
+    const raw = localStorage.getItem(CACHE_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (Date.now() - obj.ts > 5 * 60 * 1000) return null;
+    return obj.groups;
+  } catch {
+    return null;
+  }
+}
+
+function writeCache(groups: any) {
+  try {
+    localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), groups }));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 拉取所有服务商的模型，组成分组 */
+async function loadAllModels(force = false) {
+  modelsLoading.value = true;
+  try {
+    if (!force) {
+      const cached = readCache();
+      if (cached?.length) {
+        modelGroups.value = cached;
+        syncModelKey();
+        return;
+      }
+    }
+    const results = await Promise.all(
+      providers.value.map(async (p) => {
+        try {
+          const res = await aiApi.providerModels(p.id, force);
+          return { id: p.id, name: p.name, models: res.models || [] };
+        } catch {
+          return { id: p.id, name: p.name, models: p.model ? [{ id: p.model, name: p.model }] : [] };
+        }
+      }),
+    );
+    modelGroups.value = results.filter((g) => g.models.length > 0);
+    writeCache(modelGroups.value);
+    syncModelKey();
+    if (force) message.success('模型列表已刷新');
+  } finally {
+    modelsLoading.value = false;
+  }
+}
+
+/** 把当前 providerId+model 同步到组合键 */
+function syncModelKey() {
+  if (!providerId.value || !model.value) return;
+  modelKey.value = `${providerId.value}::${model.value}`;
+}
+
+/** 选择模型 → 同时切换服务商 */
+function onModelChange(key: string) {
+  const [pid, mid] = String(key).split('::');
+  providerId.value = Number(pid);
+  model.value = mid || '';
+}
+
+async function refreshModels() {
+  localStorage.removeItem(CACHE_KEY);
+  await loadAllModels(true);
+}
+
+
+async function loadConversations() {
+  try {
+    conversations.value = await aiApi.listConversations();
+  } catch {
+    /* ignore */
+  }
+}
+
+async function openConversation(id: number) {
+  if (sending.value) return;
+  conversationId.value = id;
+  const detail = await aiApi.getConversation(id);
+  messages.value = (detail.messages || []).map((m) => ({
+    role: m.role as 'assistant' | 'user',
+    content: m.content,
+    time: m.createTime,
+    tokens: m.tokens,
+  }));
+  scrollBottom();
+}
+
+function newConversation() {
+  if (sending.value) return;
+  conversationId.value = undefined;
+  messages.value = [];
+}
+
+async function removeConversation(id: number) {
+  await aiApi.deleteConversation(id);
+  if (conversationId.value === id) newConversation();
+  await loadConversations();
+  message.success('已删除会话');
+}
+
+async function renameConversation(c: any) {
+  const title = window.prompt('会话标题', c.title || '');
+  if (!title) return;
+  await aiApi.renameConversation(c.id, title);
+  await loadConversations();
+}
+
+function scrollBottom() {
+  nextTick(() => {
+    if (listRef.value) listRef.value.scrollTop = listRef.value.scrollHeight;
+  });
+}
+
+function nowTime() {
+  return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+async function send(regenerateText?: string) {
+  const text = (regenerateText ?? input.value).trim();
+  if (!text || sending.value) return;
+
+  if (!regenerateText) {
+    messages.value.push({ role: 'user', content: text, time: nowTime() });
+  }
+  const idx = messages.value.push({
+    role: 'assistant',
+    content: '',
+    pending: true,
+    time: nowTime(),
+  }) - 1;
+
+  input.value = '';
+  sending.value = true;
+  scrollBottom();
+
+  const started = Date.now();
+  try {
+    if (useStream.value) {
+      await sendStream(text, idx);
+    } else {
+      const res = await aiApi.chat({
+        content: text,
+        conversationId: conversationId.value,
+        providerId: providerId.value,
+        model: model.value,
+      });
+      messages.value[idx]!.content = res.content;
+      messages.value[idx]!.tokens = res.usage?.total_tokens;
+      conversationId.value = res.conversationId;
+    }
+    messages.value[idx]!.pending = false;
+    messages.value[idx]!.latency = Date.now() - started;
+    await loadConversations();
+  } catch (e: any) {
+    const m = messages.value[idx]!;
+    m.pending = false;
+    m.error = true;
+    m.content = m.content || `调用失败：${e?.message || e}`;
+  } finally {
+    sending.value = false;
+    abortCtrl.value = null;
+    scrollBottom();
+  }
+}
+
+async function sendStream(text: string, idx: number) {
+  const ctrl = new AbortController();
+  abortCtrl.value = ctrl;
+  const resp = await fetch(`${apiBase}/ai/chat/stream`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessStore.accessToken}`,
+    },
+    body: JSON.stringify({
+      content: text,
+      conversationId: conversationId.value,
+      providerId: providerId.value,
+      model: model.value,
+    }),
+    signal: ctrl.signal,
+  });
+
+  if (!resp.ok || !resp.body) throw new Error(`服务端返回 ${resp.status}`);
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let acc = '';
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split('\n\n');
+    buffer = parts.pop() ?? '';
+    for (const part of parts) {
+      const line = part.split('\n').find((l) => l.startsWith('data:'));
+      if (!line) continue;
+      const payload = line.slice(5).trim();
+      if (!payload) continue;
+      let obj: any;
+      try {
+        obj = JSON.parse(payload);
+      } catch {
+        continue;
+      }
+      if (obj.error) throw new Error(obj.error);
+      if (obj.delta) {
+        acc += obj.delta;
+        messages.value[idx]!.content = acc;
+        scrollBottom();
+      }
+      if (obj.done) {
+        conversationId.value = obj.conversationId;
+        messages.value[idx]!.tokens = obj.usage?.total_tokens;
+      }
+    }
+  }
+}
+
+function stop() {
+  abortCtrl.value?.abort();
+  sending.value = false;
+}
+
+function regenerate(m: Msg, i: number) {
+  // 找到该条之前的用户消息
+  for (let j = i - 1; j >= 0; j--) {
+    if (messages.value[j]!.role === 'user') {
+      const text = messages.value[j]!.content;
+      messages.value.splice(i, 1);
+      send(text);
+      return;
+    }
+  }
+}
+
+async function copy(m: Msg) {
+  await navigator.clipboard.writeText(m.content);
+  message.success('已复制');
+}
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    send();
+  }
+}
+
+function useSuggestion(s: string) {
+  input.value = s;
+}
+
+onMounted(async () => {
+  await Promise.all([loadProviders(), loadConversations()]);
+  await loadAllModels();
+});
+</script>
+
+<template>
+  <div class="flex h-full gap-3 p-3">
+    <!-- 会话列表 -->
+    <div
+      class="flex w-56 shrink-0 flex-col rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
+    >
+      <div class="border-b p-2 dark:border-gray-700">
+        <button
+          class="w-full rounded-md bg-primary px-3 py-2 text-sm text-white"
+          @click="newConversation"
+        >
+          + 新建对话
+        </button>
+      </div>
+      <div class="flex-1 overflow-y-auto p-1">
+        <div
+          v-for="c in conversations"
+          :key="c.id"
+          class="group mb-1 cursor-pointer rounded-md px-2 py-2 text-sm hover:bg-gray-100 dark:hover:bg-gray-800"
+          :class="conversationId === c.id ? 'bg-gray-100 dark:bg-gray-800' : ''"
+          @click="openConversation(c.id)"
+        >
+          <div class="truncate">{{ c.title || '未命名会话' }}</div>
+          <div class="mt-0.5 flex items-center justify-between text-xs text-gray-400">
+            <span>{{ c.updateTime }}</span>
+            <span class="hidden gap-2 group-hover:flex">
+              <span class="text-blue-500" @click.stop="renameConversation(c)">改名</span>
+              <span class="text-red-500" @click.stop="removeConversation(c.id)">删除</span>
+            </span>
+          </div>
+        </div>
+        <div v-if="conversations.length === 0" class="p-3 text-center text-xs text-gray-400">
+          还没有会话
+        </div>
+      </div>
+    </div>
+
+    <!-- 对话区 -->
+    <div
+      class="flex min-w-0 flex-1 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
+    >
+      <!-- 头部：服务商 / 模型 -->
+      <div
+        class="flex flex-wrap items-center gap-2 border-b px-4 py-2 text-sm dark:border-gray-700"
+      >
+        <span class="font-medium">AI 对话</span>
+        <span class="text-xs text-gray-400">
+          {{ conversationId ? `会话 #${conversationId}` : '新会话' }}
+        </span>
+
+        <el-select
+          v-model="modelKey"
+          class="ml-2 model-picker"
+          size="small"
+          filterable
+          placeholder="选择模型"
+          @change="onModelChange"
+        >
+          <template #prefix>
+            <span class="text-xs text-gray-400">模型</span>
+          </template>
+          <el-option-group
+            v-for="g in modelGroups"
+            :key="g.id"
+            :label="`${g.name} · ${g.models.length} 个`"
+          >
+            <el-option
+              v-for="m in g.models"
+              :key="`${g.id}::${m.id}`"
+              :label="m.name || m.id"
+              :value="`${g.id}::${m.id}`"
+            >
+              <div class="flex items-center justify-between gap-3">
+                <span class="truncate">{{ m.name || m.id }}</span>
+                <span class="shrink-0 text-xs text-gray-400">
+                  {{ m.context ? formatCtx(m.context) : '' }}
+                </span>
+              </div>
+            </el-option>
+          </el-option-group>
+        </el-select>
+
+        <el-button
+          size="small"
+          :loading="modelsLoading"
+          circle
+          title="刷新模型列表"
+          @click="refreshModels"
+        >
+          ↻
+        </el-button>
+
+        <label class="ml-auto flex cursor-pointer items-center gap-1 text-xs text-gray-500">
+          <input v-model="useStream" type="checkbox" /> 流式
+        </label>
+      </div>
+
+      <!-- 消息区 -->
+      <div ref="listRef" class="flex-1 space-y-4 overflow-y-auto px-4 py-4">
+        <div v-if="messages.length === 0" class="mt-10 text-center">
+          <p class="text-base text-gray-500">开始和 AI 对话吧</p>
+          <p class="mt-1 text-xs text-gray-400">Enter 发送，Shift + Enter 换行</p>
+          <div class="mt-6 flex flex-wrap justify-center gap-2">
+            <button
+              v-for="s in suggestions"
+              :key="s"
+              class="rounded-full border px-3 py-1 text-xs text-gray-500 hover:border-primary hover:text-primary dark:border-gray-600"
+              @click="useSuggestion(s)"
+            >
+              {{ s }}
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-for="(m, i) in messages"
+          :key="i"
+          class="group flex gap-3"
+          :class="m.role === 'user' ? 'flex-row-reverse' : ''"
+        >
+          <div
+            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs text-white"
+            :class="m.role === 'user' ? 'bg-primary' : 'bg-gradient-to-br from-purple-500 to-blue-500'"
+          >
+            {{ m.role === 'user' ? '我' : 'AI' }}
+          </div>
+
+          <div class="max-w-[78%]">
+            <div
+              class="rounded-xl px-3 py-2 text-sm"
+              :class="
+                m.role === 'user'
+                  ? 'bg-primary text-white'
+                  : m.error
+                    ? 'bg-red-50 text-red-600 dark:bg-red-950'
+                    : 'bg-gray-100 dark:bg-gray-800'
+              "
+            >
+              <span v-if="m.pending && !m.content" class="text-gray-400">
+                正在思考<span class="animate-pulse">…</span>
+                <span class="ml-1 text-xs">（火山 GLM 会先思考再作答，稍等）</span>
+              </span>
+              <template v-else-if="m.role === 'user'">
+                <span class="whitespace-pre-wrap">{{ m.content }}</span>
+              </template>
+              <div v-else class="md-body" v-html="htmlOf(m)"></div>
+              <span v-if="m.pending && m.content" class="animate-pulse">▍</span>
+            </div>
+
+            <div
+              class="mt-1 flex items-center gap-2 text-xs text-gray-400"
+              :class="m.role === 'user' ? 'justify-end' : ''"
+            >
+              <span>{{ m.time }}</span>
+              <span v-if="m.tokens">· {{ m.tokens }} tokens</span>
+              <span v-if="m.latency">· {{ m.latency }} ms</span>
+              <span
+                v-if="!m.pending"
+                class="hidden gap-2 group-hover:flex"
+              >
+                <button class="hover:text-primary" @click="copy(m)">复制</button>
+                <button
+                  v-if="m.role === 'assistant'"
+                  class="hover:text-primary"
+                  @click="regenerate(m, i)"
+                >
+                  重答
+                </button>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 输入区 -->
+      <div class="border-t p-3 dark:border-gray-700">
+        <div class="rounded-xl border p-2 focus-within:border-primary dark:border-gray-600">
+          <textarea
+            v-model="input"
+            rows="2"
+            class="w-full resize-none bg-transparent text-sm outline-none"
+            placeholder="输入内容，Enter 发送，Shift + Enter 换行"
+            @keydown="onKeydown"
+          ></textarea>
+          <div class="flex items-center justify-between">
+            <span class="text-xs text-gray-400">
+              {{ currentProvider?.name }} · {{ model }}
+            </span>
+            <div class="flex gap-2">
+              <button
+                v-if="sending"
+                class="rounded-md border border-red-400 px-3 py-1 text-xs text-red-500"
+                @click="stop"
+              >
+                停止
+              </button>
+              <button
+                class="rounded-md bg-primary px-4 py-1.5 text-sm text-white disabled:opacity-40"
+                :disabled="!canSend"
+                @click="send()"
+              >
+                发送
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.model-picker {
+  width: 260px;
+}
+.md-body :deep(h2) {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 10px 0 6px;
+}
+.md-body :deep(h3) {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 8px 0 4px;
+}
+.md-body :deep(h4) {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 6px 0 4px;
+}
+.md-body :deep(p) {
+  margin: 4px 0;
+  line-height: 1.75;
+}
+.md-body :deep(ul) {
+  margin: 4px 0 4px 18px;
+  list-style: disc;
+}
+.md-body :deep(li) {
+  margin: 2px 0;
+  line-height: 1.7;
+}
+.md-body :deep(.code-block) {
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 8px 0;
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.md-body :deep(.inline-code) {
+  background: rgb(148 163 184 / 25%);
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-size: 12px;
+}
+</style>

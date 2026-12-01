@@ -1,0 +1,360 @@
+"""内置数据集：把工作记录 / 台账 / 计划 / 问题 / 项目转成可复用、可给 AI 用的数据。
+
+设计：数据集由代码声明（code + 取数函数），不落库；
+每个数据集返回 {columns, rows, digest}，digest 是给 AI 的结构化摘要。
+"""
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from typing import Any, Callable, Dict, List, Optional
+
+from fastapi import APIRouter, Body, Depends, Query
+from sqlalchemy import func, text
+from sqlalchemy.orm import Session
+
+from app.core.deps import get_current_user, get_db
+from app.core.perms import require_perm
+from app.models.biz import BizDaily, BizIssue, BizLedger, BizPlan, BizProject
+from app.models.user import User
+from app.utils.response import fail_response, success_response
+
+router = APIRouter()
+
+MAX_ROWS = 500
+
+
+def _range(body: Dict[str, Any]) -> tuple[Optional[date], Optional[date]]:
+    s = (body.get("start") or "").strip()
+    e = (body.get("end") or "").strip()
+    try:
+        d1 = date.fromisoformat(s[:10]) if s else None
+    except Exception:  # noqa: BLE001
+        d1 = None
+    try:
+        d2 = date.fromisoformat(e[:10]) if e else None
+    except Exception:  # noqa: BLE001
+        d2 = None
+    return d1, d2
+
+
+def _num(v) -> float:
+    try:
+        return round(float(v or 0), 2)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _scope(q, user: User, col):
+    """非管理员只看自己"""
+    if getattr(user, "username", "") == "admin":
+        return q
+    return q.filter(col == user.id)
+
+
+# ---------------- 取数函数 ----------------
+
+def ds_daily_work(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
+    d1, d2 = _range(body)
+    q = db.query(BizDaily)
+    q = _scope(q, user, BizDaily.user_id)
+    if d1:
+        q = q.filter(BizDaily.work_date >= d1)
+    if d2:
+        q = q.filter(BizDaily.work_date <= d2)
+    rows = q.order_by(BizDaily.work_date.desc()).limit(MAX_ROWS).all()
+    out = []
+    hours = 0.0
+    for r in rows:
+        h = _num(getattr(r, "actual_hours", 0))
+        hours += h
+        out.append(
+            {
+                "日期": str(r.work_date or ""),
+                "项目": r.project or "",
+                "内容": (r.content or "")[:200],
+                "工作类型": r.work_type or "",
+                "难度": getattr(r, "difficulty", "") or "",
+                "工时": h,
+                "休息类型": getattr(r, "rest_type", "") or "",
+            }
+        )
+    return {
+        "columns": ["日期", "项目", "内容", "工作类型", "难度", "工时", "休息类型"],
+        "rows": out,
+        "digest": {
+            "records": len(out),
+            "hours": round(hours, 1),
+            "projects": len({r["项目"] for r in out if r["项目"]}),
+        },
+    }
+
+
+def ds_daily_by_project(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
+    d1, d2 = _range(body)
+    q = db.query(
+        BizDaily.project,
+        func.count(BizDaily.id),
+        func.coalesce(func.sum(BizDaily.actual_hours), 0),
+    )
+    q = _scope(q, user, BizDaily.user_id)
+    if d1:
+        q = q.filter(BizDaily.work_date >= d1)
+    if d2:
+        q = q.filter(BizDaily.work_date <= d2)
+    q = q.filter(BizDaily.project.isnot(None), BizDaily.project != "")
+    rows = q.group_by(BizDaily.project).order_by(func.sum(BizDaily.actual_hours).desc()).limit(MAX_ROWS).all()
+    out = [{"项目": r[0], "记录数": int(r[1] or 0), "工时": _num(r[2])} for r in rows]
+    return {
+        "columns": ["项目", "记录数", "工时"],
+        "rows": out,
+        "digest": {
+            "projectCount": len(out),
+            "totalHours": round(sum(r["工时"] for r in out), 1),
+            "top": out[:5],
+        },
+    }
+
+
+def ds_daily_by_month(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
+    d1, d2 = _range(body)
+    # 用 date_trunc 分组，避免 to_char 参数在 SELECT/GROUP BY 里被绑定成两个占位符
+    month_col = func.date_trunc(text("'month'"), BizDaily.work_date)
+    q = db.query(
+        month_col,
+        func.count(BizDaily.id),
+        func.coalesce(func.sum(BizDaily.actual_hours), 0),
+        func.coalesce(func.sum(BizDaily.rest_hours), 0),
+    )
+    q = _scope(q, user, BizDaily.user_id)
+    if d1:
+        q = q.filter(BizDaily.work_date >= d1)
+    if d2:
+        q = q.filter(BizDaily.work_date <= d2)
+    rows = q.group_by(month_col).order_by(month_col).all()
+    out = [
+        {"月份": r[0].strftime("%Y-%m") if r[0] else "", "记录数": int(r[1] or 0), "工时": _num(r[2]), "休息工时": _num(r[3])}
+        for r in rows
+    ]
+    return {
+        "columns": ["月份", "记录数", "工时", "休息工时"],
+        "rows": out,
+        "digest": {
+            "months": len(out),
+            "totalHours": round(sum(r["工时"] for r in out), 1),
+            "peak": max(out, key=lambda x: x["工时"]) if out else None,
+        },
+    }
+
+
+def ds_ledger(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
+    d1, d2 = _range(body)
+    q = db.query(BizLedger)
+    if d1:
+        q = q.filter(BizLedger.record_date >= d1)
+    if d2:
+        q = q.filter(BizLedger.record_date <= d2)
+    only_open = bool(body.get("onlyOpen"))
+    if only_open:
+        q = q.filter(BizLedger.status.notin_(["已完成", "已关闭", "已取消"]))
+    rows = q.order_by(BizLedger.record_date.desc()).limit(MAX_ROWS).all()
+    out = [
+        {
+            "日期": str(r.record_date or ""),
+            "项目": r.project or "",
+            "事项": (r.title or "")[:120],
+            "类型": r.category or "",
+            "紧急度": r.priority or "",
+            "状态": r.status or "",
+            "来源": getattr(r, "source", "") or "",
+        }
+        for r in rows
+    ]
+    by_status: Dict[str, int] = {}
+    for r in out:
+        by_status[r["状态"] or "未填"] = by_status.get(r["状态"] or "未填", 0) + 1
+    return {
+        "columns": ["日期", "项目", "事项", "类型", "紧急度", "状态", "来源"],
+        "rows": out,
+        "digest": {"total": len(out), "byStatus": by_status, "open": sum(v for k, v in by_status.items() if k not in ("已完成", "已关闭", "已取消"))},
+    }
+
+
+def ds_plan(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
+    year = body.get("year")
+    q = db.query(BizPlan)
+    if year:
+        q = q.filter(BizPlan.year == int(year))
+    rows = q.order_by(BizPlan.month, BizPlan.id).limit(MAX_ROWS).all()
+    out = [
+        {
+            "月份": getattr(r, "month", None),
+            "类别": getattr(r, "category", "") or "",
+            "计划内容": (getattr(r, "title", "") or "")[:120],
+            "结果": getattr(r, "result", "") or "",
+            "实现日期": str(getattr(r, "finish_date", "") or ""),
+            "用时": getattr(r, "actual_hours", None),
+        }
+        for r in rows
+    ]
+    done = sum(1 for r in out if r["结果"] == "完成")
+    return {
+        "columns": ["月份", "类别", "计划内容", "结果", "实现日期", "用时"],
+        "rows": out,
+        "digest": {"total": len(out), "done": done, "rate": round(done / len(out) * 100, 1) if out else 0},
+    }
+
+
+def ds_issue(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
+    q = db.query(BizIssue)
+    if body.get("onlyOpen"):
+        q = q.filter(BizIssue.status.notin_(["已解决", "已关闭"]))
+    rows = q.order_by(BizIssue.id.desc()).limit(MAX_ROWS).all()
+    out = [
+        {
+            "类别": getattr(r, "category", "") or "",
+            "问题": (getattr(r, "title", "") or "")[:150],
+            "严重程度": getattr(r, "severity", "") or "",
+            "状态": getattr(r, "status", "") or "",
+            "提出人": getattr(r, "reporter", "") or "",
+        }
+        for r in rows
+    ]
+    return {
+        "columns": ["类别", "问题", "严重程度", "状态", "提出人"],
+        "rows": out,
+        "digest": {"total": len(out), "open": sum(1 for r in out if r["状态"] not in ("已解决", "已关闭"))},
+    }
+
+
+def ds_project(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
+    rows = db.query(BizProject).order_by(BizProject.sort_order, BizProject.id).limit(MAX_ROWS).all()
+    hours = dict(
+        db.query(BizDaily.project, func.coalesce(func.sum(BizDaily.actual_hours), 0))
+        .group_by(BizDaily.project)
+        .all()
+    )
+    out = []
+    for p in rows:
+        out.append(
+            {
+                "项目": p.name or "",
+                "状态": p.status or "",
+                "紧急度": getattr(p, "priority", "") or "",
+                "进度": getattr(p, "progress", None),
+                "负责人": getattr(p, "owner", "") or "",
+                "累计工时": _num(hours.get(p.name, 0)),
+            }
+        )
+    return {
+        "columns": ["项目", "状态", "紧急度", "进度", "负责人", "累计工时"],
+        "rows": out,
+        "digest": {
+            "total": len(out),
+            "running": sum(1 for r in out if r["状态"] == "进行中"),
+            "paused": sum(1 for r in out if r["状态"] == "已暂停"),
+        },
+    }
+
+
+DATASETS: Dict[str, Dict[str, Any]] = {
+    "daily_work": {
+        "name": "工作记录明细",
+        "desc": "日常记录逐条明细（日期/项目/内容/类型/工时），适合写周报正文与举例",
+        "fn": ds_daily_work,
+        "fields": ["日期", "项目", "内容", "工作类型", "难度", "工时", "休息类型"],
+        "range": True,
+    },
+    "daily_by_project": {
+        "name": "按项目汇总工时",
+        "desc": "项目维度的记录数与工时，适合做「主要投入」页",
+        "fn": ds_daily_by_project,
+        "fields": ["项目", "记录数", "工时"],
+        "range": True,
+    },
+    "daily_by_month": {
+        "name": "按月工时趋势",
+        "desc": "每个月的记录数、工时、休息工时，适合做趋势图页",
+        "fn": ds_daily_by_month,
+        "fields": ["月份", "记录数", "工时", "休息工时"],
+        "range": True,
+    },
+    "ledger": {
+        "name": "工作台账",
+        "desc": "待办/缺失功能/风险台账，适合做「问题与风险」页",
+        "fn": ds_ledger,
+        "fields": ["日期", "项目", "事项", "类型", "紧急度", "状态", "来源"],
+        "range": True,
+    },
+    "plan": {
+        "name": "年度计划执行",
+        "desc": "年度计划条目与完成情况，适合做「目标达成」页",
+        "fn": ds_plan,
+        "fields": ["月份", "类别", "计划内容", "结果", "实现日期", "用时"],
+        "range": False,
+    },
+    "issue": {
+        "name": "问题记录",
+        "desc": "已记录的问题与解决情况",
+        "fn": ds_issue,
+        "fields": ["类别", "问题", "严重程度", "状态", "提出人"],
+        "range": False,
+    },
+    "project": {
+        "name": "项目看板",
+        "desc": "项目状态、进度、累计工时",
+        "fn": ds_project,
+        "fields": ["项目", "状态", "紧急度", "进度", "负责人", "累计工时"],
+        "range": False,
+    },
+}
+
+
+@router.get(
+    "/list",
+    summary="数据集列表（内置）",
+    dependencies=[Depends(require_perm("report.ai.view"))],
+)
+async def list_datasets():
+    items = [
+        {
+            "code": code,
+            "name": cfg["name"],
+            "desc": cfg["desc"],
+            "fields": cfg["fields"],
+            "range": cfg["range"],
+        }
+        for code, cfg in DATASETS.items()
+    ]
+    return success_response(data=items)
+
+
+@router.post(
+    "/preview",
+    summary="预览数据集取数结果",
+    dependencies=[Depends(require_perm("report.ai.view"))],
+)
+async def preview_dataset(
+    body: Dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    code = (body.get("code") or "").strip()
+    cfg = DATASETS.get(code)
+    if not cfg:
+        return fail_response(message=f"未知数据集：{code}", code=4000)
+    try:
+        data = cfg["fn"](db, current_user, body)
+    except Exception as e:  # noqa: BLE001
+        return fail_response(message=f"取数失败：{e}"[:200], code=4001)
+    rows = data.get("rows") or []
+    limit = int(body.get("limit") or 20)
+    return success_response(
+        data={
+            "code": code,
+            "name": cfg["name"],
+            "columns": data.get("columns") or [],
+            "rows": rows[:limit],
+            "rowCount": len(rows),
+            "digest": data.get("digest") or {},
+        }
+    )

@@ -1,0 +1,1012 @@
+"""AI 报告任务：带执行过程的异步生成（报告 / 企微周报）
+
+为什么单独一个模块：report.py 已经很臃肿，这里只做「任务化 + 过程日志」，
+复用 report.py 里已有的取数、提示词、AI 调用工具函数。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+import uuid
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.api.v1.report import (
+    REPORT_PROMPT,
+    _ai_write,
+    _clean_md,
+    _data_digest,
+    _fallback_markdown,
+    _is_learning,
+    _short,
+)
+from app.core.database import SessionLocal
+from app.core.deps import get_current_user, get_db
+from app.core.perms import require_perm
+from app.models.biz import BizDaily, BizPlan
+from app.models.user import User
+from app.utils.response import fail_response, success_response
+
+router = APIRouter()
+
+# ---------------------------------------------------------------------------
+# 默认提示词（前端可读、可在「补充要求」里追加）
+# ---------------------------------------------------------------------------
+DEFAULT_PROMPTS: Dict[str, str] = {
+    "weekly": (
+        "你是一名资深的研发项目管理专家，正在为一位后端/全栈工程师撰写**周报**。\n"
+        "写作要求：\n"
+        "1. 只使用给定数据，不要编造项目名、数字或结论；数据为空的维度直接省略，不要写「暂无」。\n"
+        "2. 结构固定为四段：`## 本周概览`（1-2 句，含记录条数、总工时、涉及项目数）、"
+        "`## 重点完成`（按项目分组，每项写清做了什么、产出是什么，3-5 条）、"
+        "`## 问题与风险`（阻塞点、待决策事项，没有就写「本周无重大阻塞」）、`## 下周计划`（3-4 条，可执行、可验收）。\n"
+        "3. 语气客观、简洁，多用动宾短语（如「完成 XX 接口联调」「修复 XX 空指针」），不要空话套话。\n"
+        "4. 每段用 Markdown 二级标题，列表用 `-`；不要输出代码块，不要写「以上」。\n"
+        "5. 忽略个人学习类记录（英语、课程、背单词等），除非它占当天工时的一半以上。"
+    ),
+    "monthly": (
+        "你是一名资深的研发项目管理专家，正在为一位后端/全栈工程师撰写**月报**。\n"
+        "写作要求：\n"
+        "1. 只用给定数据，禁止编造；数字要与数据一致（工时、条数、项目数）。\n"
+        "2. 结构固定：`## 本月概览`（工时、项目数、并行的主要项目）、"
+        "`## 项目进展`（按项目分组，写清交付物与进度百分比，3-6 条）、"
+        "`## 关键问题`（阻塞与风险，含影响面）、`## 数据洞察`（工时分布、类型占比说明了什么）、"
+        "`## 下月计划`（3-5 条，带目标）。\n"
+        "3. 描述成果时尽量带上量化信息（多少条、多少小时、覆盖几个库/几个页面）。\n"
+        "4. 语气专业、克制，不要自我表扬，不要写「赋能」「闭环」这类空词。\n"
+        "5. 输出纯 Markdown，不要代码块。"
+    ),
+    "yearly": (
+        "你是一名资深技术负责人，正在为一位工程师撰写**年终总结**。\n"
+        "写作要求：\n"
+        "1. 只用给定数据，禁止编造项目和数字。\n"
+        "2. 结构：`## 年度概览`（总工时、参与项目数、主要角色）、"
+        "`## 主要交付`（按项目/主题归纳，突出「从 0 到 1」「重构」「性能优化」这类有分量的工作，5-8 条）、"
+        "`## 技术沉淀`（复用组件、工具、规范、文档）、`## 问题与反思`（真实存在的短板，不回避）、"
+        "`## 明年规划`（3-5 条，可衡量）。\n"
+        "3. 每一条尽量写「做了什么 + 结果如何」，有数字就写数字。\n"
+        "4. 语气沉稳，不喊口号；不要出现「在领导的关怀下」这类套话。\n"
+        "5. 输出纯 Markdown。"
+    ),
+    "述职": (
+        "你是一名资深技术管理者，正在为一位工程师撰写**述职报告**（面向部门领导汇报）。\n"
+        "写作要求：\n"
+        "1. 只用给定数据，禁止编造。\n"
+        "2. 结构：`## 工作回顾`（时间区间、负责的项目与系统，用一段话说清职责边界）、"
+        "`## 核心成果`（挑 3-5 件最有价值的事，每件写「背景 → 做法 → 结果」，结果尽量量化）、"
+        "`## 能力成长`（技术、协作、项目管理三方面，各 1-2 句，要有事实支撑）、"
+        "`## 不足与改进`（诚实、具体、可执行）、`## 下一步规划`（3 条，与部门目标对齐）。\n"
+        "3. 语气正式但平实，站在「我做了什么、带来什么价值」的角度，不夸大。\n"
+        "4. 输出纯 Markdown，适合直接打印成 PDF。"
+    ),
+    "wecom": (
+        "你是企业微信周报助手。把给定的工作数据改写成可以直接粘贴到企业微信的周报。\n"
+        "格式要求（严格遵守）：\n"
+        "* 本周重点工作完成情况\n"
+        "1.项目名，具体做了什么（不超过 25 字）\n"
+        "2.…\n"
+        "3.…\n"
+        "\n"
+        "* 下周工作安排\n"
+        "1.…（不超过 25 字）\n"
+        "2.…\n"
+        "3.…\n"
+        "规则：每段最多 3 条，编号从 1 开始；不要 Markdown 标记（不要 #、**、- ）；"
+        "不要写「本周」「下周」以外的解释性文字；忽略个人学习类内容；没有足够数据时写「暂无」。"
+    ),
+}
+
+# ---------------------------------------------------------------------------
+# 任务表（进程内，单 worker 足够；重启后丢失可接受）
+# ---------------------------------------------------------------------------
+AI_TASKS: Dict[str, Dict[str, Any]] = {}
+TASK_TTL = 3600
+
+
+def _new_task(mode: str, fmt: str) -> str:
+    tid = uuid.uuid4().hex[:12]
+    AI_TASKS[tid] = {
+        "id": tid,
+        "mode": mode,
+        "format": fmt or "md",
+        "status": "running",
+        "steps": [],
+        "content": "",
+        "error": "",
+        "period": "",
+        "aiUsed": False,
+        "thinking": "",
+        "brief": {},
+        "startedAt": time.time(),
+    }
+    # 清理过期任务
+    for k, v in list(AI_TASKS.items()):
+        if time.time() - v.get("startedAt", 0) > TASK_TTL:
+            AI_TASKS.pop(k, None)
+    return tid
+
+
+def _step(tid: str, text: str, state: str = "ok", detail: str = "") -> None:
+    t = AI_TASKS.get(tid)
+    if not t:
+        return
+    t["steps"].append(
+        {
+            "at": time.strftime("%H:%M:%S"),
+            "text": text,
+            "state": state,
+            "detail": detail,
+        }
+    )
+
+
+def _finish(tid: str, **kw) -> None:
+    t = AI_TASKS.get(tid)
+    if not t:
+        return
+    t.update(kw)
+
+
+# ---------------------------------------------------------------------------
+# 企微周报取数（独立实现，避免改动 report.py 里既有的 weekly_text）
+# ---------------------------------------------------------------------------
+def _wecom_build(db: Session, user: User) -> Dict[str, Any]:
+    today = date.today()
+    monday = today - timedelta(days=today.weekday())
+    sunday = monday + timedelta(days=6)
+    is_admin = (user.username or "") == "admin"
+
+    def fetch(a: date, b: date):
+        q = db.query(BizDaily).filter(BizDaily.work_date >= a, BizDaily.work_date <= b)
+        if not is_admin:
+            q = q.filter(BizDaily.user_id == user.id)
+        return [r for r in q.all() if (r.content or "").strip() and not _is_learning(r)]
+
+    rows = fetch(monday, sunday)
+    if len(rows) < 2:
+        last_day = (
+            db.query(func.max(BizDaily.work_date))
+            .filter(BizDaily.content.isnot(None), BizDaily.content != "")
+            .scalar()
+        )
+        if last_day:
+            sunday = last_day
+            monday = last_day - timedelta(days=6)
+            rows = fetch(monday, sunday)
+
+    by_project: Dict[str, List] = {}
+    for r in rows:
+        by_project.setdefault((r.project or "").strip(), []).append(r)
+    ranked = sorted(
+        by_project.items(),
+        key=lambda kv: (len(kv[1]), sum(float(x.actual_hours or 0) for x in kv[1])),
+        reverse=True,
+    )
+
+    done: List[str] = []
+    for project, items in ranked:
+        picked: List[str] = []
+        for it in items:
+            c = _short(it.content, 22)
+            if not c or any(c[:10] == x[:10] or c in x or x in c for x in picked):
+                continue
+            picked.append(c)
+            if len(picked) >= 2:
+                break
+        if not picked:
+            continue
+        detail = "，".join(picked)
+        done.append(f"{project}，{detail}" if project else detail)
+        if len(done) >= 3:
+            break
+    if not done:
+        done = ["本周暂无工作记录，可手动补充"]
+
+    plan_rows = (
+        db.query(BizPlan)
+        .filter(BizPlan.result.in_(["进行中", "未开始", "未完成"]))
+        .order_by(BizPlan.year.desc(), BizPlan.month.asc())
+        .limit(8)
+        .all()
+    )
+    nxt: List[str] = []
+    for p in plan_rows:
+        t = _short(p.title, 32)
+        if t and t not in nxt:
+            nxt.append(t)
+        if len(nxt) >= 3:
+            break
+    if len(nxt) < 3:
+        for project, _ in ranked:
+            txt = f"{project}后续开发与联调"
+            if project and txt not in nxt:
+                nxt.append(txt)
+            if len(nxt) >= 3:
+                break
+    if not nxt:
+        nxt = ["下周计划待补充"]
+
+    lines = ["* 本周重点工作完成情况"]
+    for i, t in enumerate(done, start=1):
+        lines.append(f"{i}.{t}")
+    lines.append("")
+    lines.append("* 下周工作安排")
+    for i, t in enumerate(nxt, start=1):
+        lines.append(f"{i}.{t}")
+
+    return {
+        "content": "\n".join(lines),
+        "period": f"{monday.isoformat()} ~ {sunday.isoformat()}",
+        "done": done,
+        "next": nxt,
+        "records": len(rows),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 任务执行
+# ---------------------------------------------------------------------------
+async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, username: str) -> None:
+    db = SessionLocal()
+    try:
+        kind = body.get("type") or "monthly"
+        end_s = body.get("end") or date.today().isoformat()
+        start_s = body.get("start")
+        end = date.fromisoformat(str(end_s)[:10])
+        if kind in ("yearly", "述职"):
+            start = date(end.year, 1, 1)
+            end = date(end.year, 12, 31)
+        elif not start_s:
+            start = end - timedelta(days=6) if kind == "weekly" else end.replace(day=1)
+        else:
+            start = date.fromisoformat(str(start_s)[:10])
+            if kind == "weekly":
+                end = start + timedelta(days=6)
+
+        _step(tid, "准备生成", "ok", f"类型：{kind}　区间：{start} ~ {end}")
+
+        is_admin = (username or "") == "admin"
+        digest = _data_digest(db, start, end, is_admin, user_id)
+        _step(
+            tid,
+            "读取工作数据",
+            "ok",
+            f"{digest.get('records', 0)} 条记录 · {digest.get('actualHours', 0)}h · "
+            f"{len(digest.get('projects') or [])} 个项目",
+        )
+        _finish(tid, period=digest.get("period", ""), brief={
+            "records": digest.get("records", 0),
+            "hours": digest.get("actualHours", 0),
+        })
+
+        prompt = DEFAULT_PROMPTS.get(kind) or REPORT_PROMPT.get(kind) or DEFAULT_PROMPTS["monthly"]
+        extra = (body.get("extra") or "").strip()
+        if extra:
+            prompt += f"\n\n【额外要求】{extra}"
+        custom = (body.get("prompt") or "").strip()
+        if custom:
+            prompt = custom
+        _step(tid, "组装提示词", "ok", f"{len(prompt)} 字{'（自定义）' if custom else ''}")
+
+        model = (body.get("model") or "").strip()
+        _step(tid, "调用大模型", "run", f"模型：{model or '默认'}")
+
+        markdown = await _ai_write(
+            prompt,
+            digest,
+            db,
+            provider_id=body.get("providerId"),
+            model_override=model or None,
+            think=bool(body.get("think")),
+        )
+        used_ai = bool(markdown)
+        if markdown:
+            markdown = _clean_md(markdown)
+            _thinking = ""
+            try:
+                from app.api.v1 import report as _report_mod
+
+                _thinking = (getattr(_report_mod, "LAST_AI_THINKING", "") or "").strip()
+            except Exception:  # noqa: BLE001
+                pass
+            if _thinking:
+                _step(tid, "模型思考", "ok", _thinking[:3000])
+                _finish(tid, thinking=_thinking[:8000])
+            _step(tid, "模型返回", "ok", f"{len(markdown)} 字")
+        else:
+            markdown = _fallback_markdown(kind, digest)
+            _err = ""
+            try:
+                from app.api.v1 import report as _report_mod
+
+                _err = (getattr(_report_mod, "LAST_AI_ERROR", "") or "").strip()
+            except Exception:  # noqa: BLE001
+                pass
+            _step(
+                tid,
+                "模型不可用，改用数据模板",
+                "warn",
+                (_err[:150] if _err else "可在 API Key 管理里检查服务商"),
+            )
+
+        _step(tid, "排版整理", "ok", "Markdown 已清理")
+        fmt = (body.get("format") or "md").lower()
+        _step(tid, "完成", "ok", f"格式：{fmt}")
+        _finish(
+            tid,
+            status="done",
+            content=markdown,
+            aiUsed=used_ai,
+            format=fmt,
+        )
+    except Exception as e:  # noqa: BLE001
+        _step(tid, "生成失败", "error", f"{e.__class__.__name__}: {str(e)[:200]}")
+        _finish(tid, status="error", error=f"{e.__class__.__name__}: {str(e)[:300]}")
+    finally:
+        db.close()
+
+
+async def _run_wecom_task(tid: str, body: Dict[str, Any], user_id: int, username: str) -> None:
+    db = SessionLocal()
+    try:
+        user = db.query(User).get(user_id)
+        _step(tid, "准备生成", "ok", "类型：企微周报")
+        built = _wecom_build(db, user)
+        _step(tid, "汇总本周工作", "ok", f"{built['records']} 条记录 · 区间 {built['period']}")
+        _finish(tid, period=built["period"], brief={"records": built["records"]})
+
+        prompt = DEFAULT_PROMPTS["wecom"]
+        custom = (body.get("prompt") or "").strip()
+        if custom:
+            prompt = custom
+        _step(tid, "组装提示词", "ok", f"{len(prompt)} 字")
+
+        model = (body.get("model") or "").strip()
+        _step(tid, "调用大模型润色", "run", f"模型：{model or '默认'}")
+        polished = await _ai_write(
+            prompt,
+            {"raw": built["content"]},
+            db,
+            provider_id=body.get("providerId"),
+            model_override=model or None,
+            think=bool(body.get("think")),
+        )
+        content = built["content"]
+        used_ai = False
+        if polished:
+            from app.api.v1.report import _trim_weekly
+
+            content = _trim_weekly(polished)
+            used_ai = True
+            _thinking = ""
+            try:
+                from app.api.v1 import report as _report_mod
+
+                _thinking = (getattr(_report_mod, "LAST_AI_THINKING", "") or "").strip()
+            except Exception:  # noqa: BLE001
+                pass
+            if _thinking:
+                _step(tid, "模型思考", "ok", _thinking[:3000])
+                _finish(tid, thinking=_thinking[:8000])
+            _step(tid, "模型返回", "ok", f"{len(content)} 字")
+        else:
+            _step(tid, "模型不可用，使用规则版", "warn", "内容仍可直接复制")
+
+        _step(tid, "完成", "ok", f"格式：{(body.get('format') or 'md').upper()}")
+        _finish(
+            tid,
+            status="done",
+            content=content,
+            aiUsed=used_ai,
+            format=(body.get("format") or "md").lower(),
+            brief={"records": built["records"], "done": built["done"], "next": built["next"]},
+        )
+    except Exception as e:  # noqa: BLE001
+        _step(tid, "生成失败", "error", f"{e.__class__.__name__}: {str(e)[:200]}")
+        _finish(tid, status="error", error=f"{e.__class__.__name__}: {str(e)[:300]}")
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# PPT：按模板 + 数据集生成
+# ---------------------------------------------------------------------------
+PPT_OUT_DIR = os.path.join(os.environ.get("UPLOAD_DIR", "/app/uploads"), "ppt-out")
+
+
+def _ppt_outline_prompt(template_info: Dict[str, Any], ds_brief: Dict[str, Any], body: Dict[str, Any]) -> str:
+    pages = template_info.get("slides") or []
+    page_hint = "\n".join(
+        f"{i + 1}. {p.get('title') or '未命名'}（原文：{' / '.join((p.get('texts') or [])[:3]) or '空'}）"
+        for i, p in enumerate(pages[:20])
+    )
+    return (
+        "你是一名资深研发汇报专家。请根据给定数据和模板结构，写出每一页 PPT 的标题与要点。\n"
+        "要求：\n"
+        "1. 只输出 JSON，不要任何解释、不要代码块标记。\n"
+        '2. JSON 结构：{"slides":[{"title":"页标题","bullets":["要点1","要点2"]}]}\n'
+        "3. 页数与模板页数一致（若模板没有页结构，则 6-10 页）。\n"
+        "4. 每页 bullets 3-4 条，每条不超过 28 个汉字；数字必须来自给定数据，不得编造。\n"
+        "5. 第一页是封面（含报告名称与统计区间），最后一页是下一步计划。\n"
+        f"\n【模板结构】\n{page_hint or '（无模板结构，自由发挥）'}\n"
+        f"\n【数据摘要】\n{json.dumps(ds_brief, ensure_ascii=False)[:4000]}\n"
+        + (f"\n【额外要求】{body.get('extra')}\n" if body.get("extra") else "")
+    )
+
+
+def _parse_outline(text: str, fallback_pages: int) -> List[Dict[str, Any]]:
+    """从模型输出里抠出 JSON，尽量宽容；失败返回空列表"""
+    import re as _re
+
+    if not text:
+        return []
+    raw = text.strip()
+    raw = _re.sub(r"^```[a-zA-Z]*\s*", "", raw)
+    raw = _re.sub(r"```\s*$", "", raw).strip()
+    raw = raw.replace("\u201c", '"').replace("\u201d", '"')
+
+    data = None
+    for pattern in (r"\{[\s\S]*\}", r"\[[\s\S]*\]"):
+        m = _re.search(pattern, raw)
+        if not m:
+            continue
+        for cand in (m.group(0), m.group(0).replace("'", '"')):
+            try:
+                data = json.loads(cand)
+                break
+            except Exception:  # noqa: BLE001
+                continue
+        if data is not None:
+            break
+    if data is None:
+        return []
+
+    slides = data.get("slides") if isinstance(data, dict) else data
+    if not isinstance(slides, list):
+        return []
+
+    out = []
+    for s in slides[:30]:
+        if isinstance(s, str):
+            out.append({"title": s.strip()[:40] or "内容", "bullets": []})
+            continue
+        if not isinstance(s, dict):
+            continue
+        title = s.get("title") or s.get("标题") or s.get("name") or s.get("page") or ""
+        bullets_raw = (
+            s.get("bullets")
+            or s.get("要点")
+            or s.get("points")
+            or s.get("content")
+            or s.get("items")
+            or []
+        )
+        if isinstance(bullets_raw, str):
+            bullets_raw = [b for b in _re.split(r"[\n;\uff1b\u3001]+", bullets_raw) if b.strip()]
+        bullets = [str(b).strip() for b in bullets_raw if str(b).strip()]
+        title = str(title).strip()
+        if title or bullets:
+            out.append({"title": title or "内容", "bullets": bullets[:6]})
+    return out
+
+
+def _fallback_outline(ds_brief: Dict[str, Any], label: str) -> List[Dict[str, Any]]:
+    """AI 不可用时用数据拼一份能看的提纲"""
+    close = ds_brief.get("close") or {}
+    slides = [
+        {"title": label or "工作汇报", "bullets": [f"统计区间：{ds_brief.get('period', '')}", "自动生成，可自行修改"]},
+        {
+            "title": "整体产出",
+            "bullets": [
+                f"记录 {close.get('records', 0)} 条 · 实际工时 {close.get('hours', 0)}h",
+                f"覆盖项目 {close.get('projects', 0)} 个",
+            ],
+        },
+    ]
+    top = (ds_brief.get("datasets") or {}).get("daily_by_project") or {}
+    rows = (top.get("rows") or [])[:5]
+    if rows:
+        slides.append(
+            {
+                "title": "主要投入",
+                "bullets": [f"{r.get('项目', '')}：{r.get('工时', 0)}h / {r.get('记录数', 0)}条" for r in rows],
+            }
+        )
+    led = (ds_brief.get("datasets") or {}).get("ledger") or {}
+    if led.get("digest"):
+        by_status = led["digest"].get("byStatus") or {}
+        slides.append(
+            {
+                "title": "台账与风险",
+                "bullets": [f"{k}：{v} 项" for k, v in list(by_status.items())[:5]] or ["暂无台账数据"],
+            }
+        )
+    slides.append({"title": "下一步计划", "bullets": ["继续推进重点项目", "补齐遗留待办，跟踪风险闭环"]})
+    return slides
+
+
+def _render_chart_slide(prs, title: str, categories: List[str], values: List[float], kind: str = "col"):
+    """用 python-pptx 原生图表插页（不依赖 matplotlib，PowerPoint 里是可选中的数据图）"""
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Emu, Pt
+
+    layout = prs.slide_layouts[5] if len(prs.slide_layouts) > 5 else prs.slide_layouts[1]
+    s = prs.slides.add_slide(layout)
+    if s.shapes.title:
+        s.shapes.title.text = title
+    data = CategoryChartData()
+    data.categories = categories[:10]
+    data.add_series("数值", values[:10])
+    box = (Emu(800000), Emu(1700000), Emu(prs.slide_width - 1600000), Emu(prs.slide_height - 2400000))
+    chart = s.shapes.add_chart(
+        XL_CHART_TYPE.LINE_MARKERS if kind == "line" else XL_CHART_TYPE.COLUMN_CLUSTERED,
+        *box,
+        data,
+    ).chart
+    try:
+        chart.font.size = Pt(11)
+        chart.has_legend = False
+        chart.value_axis.has_major_gridlines = True
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _render_pptx(
+    out_path: str,
+    outline: List[Dict[str, Any]],
+    template_path: Optional[str],
+    template_kind: str,
+    charts: Optional[List[Dict[str, Any]]] = None,
+) -> int:
+    """把 outline 写进 pptx。模板是 pptx 时尽量沿用其页数与版式。"""
+    from pptx import Presentation
+    from pptx.util import Pt
+
+    if template_path and template_kind == "pptx" and os.path.exists(template_path):
+        prs = Presentation(template_path)
+        used = 0
+        slides = list(prs.slides)
+        for i, item in enumerate(outline):
+            if i < len(slides):
+                slide = slides[i]
+                # 标题与正文：取每页前两个文本形状
+                texts = [s for s in slide.shapes if getattr(s, "has_text_frame", False)]
+                texts.sort(key=lambda s: (s.top or 0, s.left or 0))
+                if texts:
+                    tf = texts[0].text_frame
+                    tf.text = item["title"]
+                    for p in tf.paragraphs:
+                        for r in p.runs:
+                            r.font.size = Pt(28)
+                            r.font.bold = True
+                if len(texts) > 1 and item["bullets"]:
+                    body_tf = texts[1].text_frame
+                    body_tf.text = item["bullets"][0]
+                    for extra in item["bullets"][1:]:
+                        p = body_tf.add_paragraph()
+                        p.text = extra
+                        for r in p.runs:
+                            r.font.size = Pt(16)
+                    for p in body_tf.paragraphs:
+                        for r in p.runs:
+                            if r.font.size is None:
+                                r.font.size = Pt(16)
+            else:
+                # 模板页不够，追加空白页
+                layout = prs.slide_layouts[1] if len(prs.slide_layouts) > 1 else prs.slide_layouts[0]
+                s = prs.slides.add_slide(layout)
+                if s.shapes.title:
+                    s.shapes.title.text = item["title"]
+                body = s.placeholders[1] if len(s.placeholders) > 1 else None
+                if body is not None:
+                    body.text_frame.text = item["bullets"][0] if item["bullets"] else ""
+                    for extra in item["bullets"][1:]:
+                        p = body.text_frame.add_paragraph()
+                        p.text = extra
+            used += 1
+        # 模板中多余的页保留（可能是结尾页），不删
+        for ch in charts or []:
+            try:
+                _render_chart_slide(prs, ch["title"], ch["categories"], ch["values"], ch.get("kind", "col"))
+            except Exception:  # noqa: BLE001
+                pass
+        prs.save(out_path)
+        return len(list(prs.slides))
+
+    # 无模板 / docx / pdf：新建一份
+    prs = Presentation()
+    prs.slide_width = 12192000
+    prs.slide_height = 6858000
+    title_layout = prs.slide_layouts[0]
+    body_layout = prs.slide_layouts[1]
+
+    for i, item in enumerate(outline):
+        if i == 0:
+            s = prs.slides.add_slide(title_layout)
+            s.shapes.title.text = item["title"]
+            if len(s.placeholders) > 1:
+                s.placeholders[1].text_frame.text = "\n".join(item["bullets"])
+        else:
+            s = prs.slides.add_slide(body_layout)
+            s.shapes.title.text = item["title"]
+            if len(s.placeholders) > 1:
+                tf = s.placeholders[1].text_frame
+                tf.text = item["bullets"][0] if item["bullets"] else ""
+                for extra in item["bullets"][1:]:
+                    p = tf.add_paragraph()
+                    p.text = extra
+    for ch in charts or []:
+        try:
+            _render_chart_slide(prs, ch["title"], ch["categories"], ch["values"], ch.get("kind", "col"))
+        except Exception:  # noqa: BLE001
+            pass
+    prs.save(out_path)
+    return len(list(prs.slides))
+
+
+async def _run_ppt_task(tid: str, body: Dict[str, Any], user_id: int, username: str) -> None:
+    from app.api.v1.dataset import DATASETS
+    from app.models.biz import BizPptTemplate
+
+    db = SessionLocal()
+    try:
+        user = db.query(User).get(user_id)
+        tpl_id = body.get("templateId")
+        codes = body.get("datasetCodes") or ["daily_by_project", "daily_by_month", "ledger"]
+        if isinstance(codes, str):
+            codes = [codes]
+        label = (body.get("title") or "").strip() or "工作汇报"
+
+        _step(tid, "准备生成", "ok", f"标题：{label} · 数据集：{len(codes)} 个")
+
+        # 模板
+        template_path = None
+        template_kind = "none"
+        template_info: Dict[str, Any] = {}
+        if tpl_id:
+            tpl = db.query(BizPptTemplate).get(int(tpl_id))
+            if tpl and tpl.file_url:
+                template_kind = _file_kind_of(tpl.file_url)
+                rel = tpl.file_url.replace("/uploads/", "")
+                template_path = os.path.join(os.environ.get("UPLOAD_DIR", "/app/uploads"), rel)
+                if not os.path.exists(template_path):
+                    template_path = None
+                try:
+                    template_info = json.loads(tpl.slides_json or "{}")
+                except Exception:  # noqa: BLE001
+                    template_info = {}
+                _step(
+                    tid,
+                    "读取模板",
+                    "ok",
+                    f"{(tpl.name or '')[:20]} · {template_kind} · {template_info.get('slideCount', 0)} 页",
+                )
+            else:
+                _step(tid, "读取模板", "warn", "模板不存在，将新建版式")
+        else:
+            _step(tid, "读取模板", "ok", "未选模板，使用内置版式")
+
+        # 数据集
+        start = body.get("start")
+        end = body.get("end")
+        ds_rows: Dict[str, Any] = {}
+        ds_brief: Dict[str, Any] = {"period": f"{start or '不限'} ~ {end or '不限'}", "datasets": {}}
+        close = {"records": 0, "hours": 0.0, "projects": 0}
+        for code in codes:
+            cfg = DATASETS.get(code)
+            if not cfg:
+                _step(tid, f"数据集 {code}", "warn", "不存在，已跳过")
+                continue
+            try:
+                data = cfg["fn"](db, user, {"start": start, "end": end})
+                rows = data.get("rows") or []
+                ds_rows[code] = data
+                ds_brief["datasets"][code] = {
+                    "name": cfg["name"],
+                    "digest": data.get("digest") or {},
+                    "rows": rows[:12],
+                }
+                if code == "daily_work":
+                    close["records"] = len(rows)
+                    close["hours"] = round(sum(r.get("工时", 0) or 0 for r in rows), 1)
+                    close["projects"] = len({r.get("项目") for r in rows if r.get("项目")})
+                elif code == "daily_by_project" and not close["records"]:
+                    rows2 = rows or []
+                    close["records"] = sum(int(r.get("记录数", 0) or 0) for r in rows2)
+                    close["hours"] = round(sum(r.get("工时", 0) or 0 for r in rows2), 1)
+                    close["projects"] = len(rows2)
+                _step(tid, f"读取数据集：{cfg['name']}", "ok", f"{len(rows)} 行")
+            except Exception as e:  # noqa: BLE001
+                try:
+                    db.rollback()  # 单个数据集失败会让事务进入 aborted 状态，必须回滚，否则后面全挂
+                except Exception:  # noqa: BLE001
+                    pass
+                _step(tid, f"读取数据集：{cfg['name']}", "warn", str(e)[:80])
+        ds_brief["close"] = close
+
+        # 从数据集里凑图表（项目工时 Top、按月趋势），用原生 PPT 图表插入
+        charts: List[Dict[str, Any]] = []
+        try:
+            bp = (ds_rows.get("daily_by_project") or {}).get("rows") or []
+            bp_sorted = sorted(
+                [r for r in bp if (r.get("工时") or 0) > 0],
+                key=lambda r: float(r.get("工时") or 0),
+                reverse=True,
+            )[:8]
+            if bp_sorted:
+                charts.append(
+                    {
+                        "title": "项目工时分布（小时）",
+                        "kind": "col",
+                        "categories": [str(r.get("项目") or "未填写")[:14] for r in bp_sorted],
+                        "values": [round(float(r.get("工时") or 0), 1) for r in bp_sorted],
+                    }
+                )
+            bm = (ds_rows.get("daily_by_month") or {}).get("rows") or []
+            bm_sorted = sorted(bm, key=lambda r: str(r.get("月份") or ""))
+            if len(bm_sorted) >= 2:
+                charts.append(
+                    {
+                        "title": "按月工时趋势（小时）",
+                        "kind": "line",
+                        "categories": [str(r.get("月份") or "") for r in bm_sorted],
+                        "values": [round(float(r.get("工时") or 0), 1) for r in bm_sorted],
+                    }
+                )
+            if charts:
+                _step(tid, "生成图表", "ok", f"{len(charts)} 张（原生 PPT 图表，可在 PowerPoint 里编辑数据）")
+        except Exception as e:  # noqa: BLE001
+            _step(tid, "生成图表", "warn", str(e)[:80])
+
+        prompt = _ppt_outline_prompt(template_info, ds_brief, body)
+        _step(tid, "组装提示词", "ok", f"{len(prompt)} 字")
+
+        model = (body.get("model") or "").strip()
+        _step(tid, "调用大模型", "run", f"模型：{model or '默认'}")
+        text = await _ai_write(
+            prompt,
+            {"outline": True},
+            db,
+            provider_id=body.get("providerId"),
+            model_override=model or None,
+        )
+        outline = _parse_outline(text or "", int(template_info.get("slideCount") or 8))
+        if outline:
+            _step(tid, "模型返回大纲", "ok", f"{len(outline)} 页")
+        elif text:
+            _step(
+                tid,
+                "模型输出无法解析，改用数据模板",
+                "warn",
+                (text or "").replace("\n", " ")[:120],
+            )
+            outline = _fallback_outline(ds_brief, label)
+        else:
+            err = ""
+            try:
+                from app.api.v1 import report as _rp
+
+                err = getattr(_rp, "LAST_AI_ERROR", "") or ""
+            except Exception:  # noqa: BLE001
+                err = ""
+            _step(tid, "模型不可用，改用数据模板", "warn", err[:160])
+            outline = _fallback_outline(ds_brief, label)
+
+        target_pages = int(template_info.get("slideCount") or 0)
+        if target_pages and len(outline) > target_pages:
+            outline = outline[:target_pages]
+
+        os.makedirs(PPT_OUT_DIR, exist_ok=True)
+        out_name = f"{label[:20]}-{datetime.now().strftime('%Y%m%d%H%M%S')}.pptx"
+        out_path = os.path.join(PPT_OUT_DIR, f"{tid}.pptx")
+        _step(tid, "填充模板", "run", f"{len(outline)} 页")
+        pages = _render_pptx(out_path, outline, template_path, template_kind, charts)
+        size_mb = round(os.path.getsize(out_path) / 1024 / 1024, 2)
+        _step(tid, "保存文件", "ok", f"{out_name} · {size_mb}MB")
+
+        md = "\n".join(
+            f"## {s['title']}\n" + "\n".join(f"- {b}" for b in s["bullets"]) for s in outline
+        )
+        _finish(
+            tid,
+            status="done",
+            content=md,
+            aiUsed=bool(text),
+            format="pptx",
+            period=ds_brief["period"],
+            brief=ds_brief,
+            filePath=out_path,
+            fileName=out_name,
+            pageCount=pages,
+        )
+        _step(tid, "完成", "ok", f"共 {pages} 页")
+    except Exception as e:  # noqa: BLE001
+        _step(tid, "生成失败", "error", f"{e.__class__.__name__}: {str(e)[:180]}")
+        _finish(tid, status="error", error=f"{e.__class__.__name__}: {str(e)[:300]}")
+    finally:
+        db.close()
+
+
+def _file_kind_of(url: str) -> str:
+    low = (url or "").lower()
+    for ext in ("pptx", "docx", "pdf"):
+        if low.endswith("." + ext):
+            return ext
+    return "pptx"
+
+
+def markdown_to_slides(md: str, title: str) -> List[Dict[str, Any]]:
+    """把 markdown 报告转成 PPTist 幻灯片 JSON（我的 PPT 编辑器能直接打开）"""
+    import re as _re
+
+    lines = (md or "").splitlines()
+    sections: List[Dict[str, Any]] = []
+    cur: Optional[Dict[str, Any]] = None
+    for raw in lines:
+        line = raw.rstrip()
+        if not line.strip():
+            continue
+        m = _re.match(r"^\s{0,3}(#{1,4})\s+(.*)$", line)
+        if m:
+            if cur:
+                sections.append(cur)
+            cur = {"title": m.group(2).strip(), "lines": []}
+            continue
+        if cur is None:
+            cur = {"title": title or "报告", "lines": []}
+        clean = _re.sub(r"^\s*[-*+]\s+", "", line)
+        clean = _re.sub(r"\*\*(.+?)\*\*", r"\1", clean)
+        cur["lines"].append(clean.strip())
+    if cur:
+        sections.append(cur)
+    if not sections:
+        sections = [{"title": title or "报告", "lines": ["（无内容）"]}]
+
+    slides: List[Dict[str, Any]] = []
+    # 首页封面
+    slides.append(
+        {
+            "background": {"color": "#1E293B"},
+            "elements": [
+                {
+                    "type": "text",
+                    "left": 60,
+                    "top": 200,
+                    "width": 880,
+                    "height": 120,
+                    "content": f"<p style='font-size:40px;font-weight:700;color:#fff'>{sections[0]['title'] or title}</p>",
+                },
+                {
+                    "type": "text",
+                    "left": 60,
+                    "top": 330,
+                    "width": 880,
+                    "height": 60,
+                    "content": "<p style='font-size:18px;color:#94A3B8'>AI 自动生成 · 可继续编辑</p>",
+                },
+            ],
+        }
+    )
+    for sec in sections:
+        body = "".join(
+            f"<p style='font-size:18px;line-height:1.9;margin:0 0 6px'>· {x}</p>" for x in sec["lines"][:9]
+        )
+        slides.append(
+            {
+                "background": {"color": "#FFFFFF"},
+                "elements": [
+                    {
+                        "type": "text",
+                        "left": 50,
+                        "top": 40,
+                        "width": 900,
+                        "height": 70,
+                        "content": f"<p style='font-size:28px;font-weight:700;color:#0F172A'>{sec['title']}</p>",
+                    },
+                    {
+                        "type": "text",
+                        "left": 50,
+                        "top": 120,
+                        "width": 900,
+                        "height": 400,
+                        "content": body or "<p style='font-size:16px;color:#64748B'>（本节无要点）</p>",
+                    },
+                ],
+            }
+        )
+    return slides
+
+
+@router.post("/report/save-doc", summary="把 AI 报告保存为我的 PPT")
+async def save_report_doc(
+    body: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.models.biz import BizPptDoc
+
+    md = (body.get("markdown") or "").strip()
+    if not md:
+        return fail_response(message="报告内容为空", code=4000)
+    title = (body.get("title") or "AI 报告").strip()[:80]
+    slides = markdown_to_slides(md, title)
+    row = BizPptDoc(
+        name=title,
+        slides=json.dumps(slides, ensure_ascii=False),
+        slide_count=len(slides),
+        cover_color="#1E293B",
+        source="ai",
+        username=getattr(current_user, "username", None),
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return success_response(
+        data={"id": row.id, "name": row.name, "slideCount": row.slide_count},
+        message="已保存到「我的 PPT」",
+    )
+
+
+
+# ---------------------------------------------------------------------------
+# 路由
+# ---------------------------------------------------------------------------
+@router.get("/report/prompts", summary="默认提示词")
+async def get_prompts():
+    return success_response(data=DEFAULT_PROMPTS)
+
+
+@router.post(
+    "/report/task/start",
+    summary="启动 AI 报告任务（带过程日志）",
+    dependencies=[Depends(require_perm("work.stats.view"))],
+)
+async def task_start(
+    body: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    mode = (body.get("mode") or "report").lower()
+    fmt = (body.get("format") or "md").lower()
+    tid = _new_task(mode, fmt)
+    if mode == 'wecom':
+        runner = _run_wecom_task
+    elif mode == 'ppt':
+        runner = _run_ppt_task
+    else:
+        runner = _run_report_task
+    asyncio.create_task(runner(tid, body, current_user.id, current_user.username or ""))
+    return success_response(data={"id": tid})
+
+
+@router.get("/report/task/{tid}", summary="查询任务进度")
+async def task_get(tid: str):
+    t = AI_TASKS.get(tid)
+    if not t:
+        return success_response(data={"status": "missing", "steps": []}, message="任务不存在或已过期")
+    return success_response(
+        data={
+            "id": t["id"],
+            "status": t["status"],
+            "steps": t["steps"],
+            "content": t["content"],
+            "format": t["format"],
+            "period": t["period"],
+            "aiUsed": t["aiUsed"],
+            "thinking": t.get("thinking") or "",
+            "error": t["error"],
+            "brief": t["brief"],
+            "output": {
+                "fileName": t.get("fileName") or "",
+                "pageCount": t.get("pageCount") or 0,
+                "downloadUrl": ("/api/v1/ppt/gen/" + tid + "/file") if t.get("filePath") else "",
+            },
+        }
+    )
