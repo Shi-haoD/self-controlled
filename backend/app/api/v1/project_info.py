@@ -98,9 +98,9 @@ def list_info(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    # 项目信息知识库要显示全部项目（包括「已废弃」），只有下拉选项里才隐藏
     projects = (
         db.query(BizProject)
-        .filter((BizProject.status.is_(None)) | (BizProject.status != "已废弃"))
         .order_by(
             (BizProject.sort_order.is_(None)) | (BizProject.sort_order == 0),
             BizProject.sort_order,

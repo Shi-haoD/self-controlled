@@ -93,6 +93,11 @@ function previewDoc(doc: any) {
   router.push({ path: '/report/ppt/preview', query: { id: doc.id } });
 }
 
+/** 模板预览用 templateId（模板存在 slides_json 字段，和文档不是同一张表） */
+function previewTemplate(t: any) {
+  router.push({ path: '/report/ppt/preview', query: { templateId: t.id } });
+}
+
 function slideTitle(s: any): string {
   const els = s?.elements || [];
   const texts = els
@@ -263,7 +268,7 @@ onMounted(load);
             </div>
             <div class="absolute inset-0 hidden items-center justify-center gap-2 bg-black/45 group-hover:flex">
               <el-button size="small" type="primary" @click.stop="openEditor(undefined, t)">用这套</el-button>
-              <el-button size="small" @click.stop="previewDoc(t)">预览</el-button>
+              <el-button size="small" @click.stop="previewTemplate(t)">预览</el-button>
               <el-button v-if="t.file_url" size="small" @click.stop="downloadTemplate(t)">下载</el-button>
             </div>
           </div>
