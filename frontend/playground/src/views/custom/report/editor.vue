@@ -139,6 +139,43 @@ const result = computed(() => {
 
 const showTotalCol = computed(() => bucket.cols.length > 0);
 
+/** 占比：当前值 / 总计 */
+const showPct = ref(false);
+function pctOf(v: number) {
+  const total = result.value.grandTotals?.[0] ?? 0;
+  if (!total) return '0%';
+  return `${((v / total) * 100).toFixed(1)}%`;
+}
+
+/** 图表视图（纯 CSS 条形，不引额外依赖） */
+const chartView = ref(false);
+const barRows = computed(() =>
+  result.value.rowKeys
+    .map((rk) => ({ key: rk, v: result.value.rowTotals[rk]?.[0] ?? 0 }))
+    .sort((a, b) => b.v - a.v)
+    .slice(0, 15),
+);
+const barMax = computed(() => Math.max(1, ...barRows.value.map((r) => r.v)));
+
+/** 导出当前透视结果为 CSV */
+function exportCsv() {
+  const head = [bucket.rows.join(' / ') || '全部', ...result.value.colKeys];
+  if (showTotalCol) head.push('合计');
+  const lines = [head.map((h) => `"${h}"`).join(',')];
+  pagedKeys.value.forEach((rk) => {
+    const cells = result.value.colKeys.map((ck) => result.value.cells[rk]?.[ck]?.[0] ?? 0);
+    const row = [rk, ...cells];
+    if (showTotalCol) row.push(result.value.rowTotals[rk]?.[0] ?? 0);
+    lines.push(row.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','));
+  });
+  const blob = new Blob([`\uFEFF${lines.join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${name.value || 'report'}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
 // 普通表分页数据
 const plainRows = computed(() => {
   const start = (page.value - 1) * pageSize.value;
@@ -640,8 +677,40 @@ onMounted(async () => {
           </table>
         </div>
 
+        <!-- 透视表工具条 -->
         <div
-          v-else
+          v-if="variant === 'pivot'"
+          class="flex flex-wrap items-center gap-3 rounded-lg border bg-white px-2 py-1 text-[11px] dark:border-gray-700 dark:bg-gray-900"
+        >
+          <el-checkbox v-model="showPct" size="small">显示占比</el-checkbox>
+          <el-checkbox v-model="chartView" size="small">图表视图</el-checkbox>
+          <el-button class="ml-auto" size="small" text @click="exportCsv">导出 CSV</el-button>
+        </div>
+
+        <!-- 图表视图：CSS 条形 -->
+        <div
+          v-if="variant === 'pivot' && chartView"
+          class="min-h-0 flex-1 overflow-auto rounded-lg border bg-white p-3 dark:border-gray-700 dark:bg-gray-900"
+        >
+          <div v-for="b in barRows" :key="b.key" class="mb-1.5">
+            <div class="flex items-center justify-between text-[11px] text-gray-600 dark:text-gray-300">
+              <span class="truncate">{{ b.key }}</span>
+              <span class="ml-2 shrink-0 tabular-nums">{{ fmtNum(b.v) }}</span>
+            </div>
+            <div class="mt-0.5 h-2 w-full rounded bg-gray-100 dark:bg-gray-800">
+              <div
+                class="h-2 rounded bg-[#2563EB]"
+                :style="{ width: `${Math.max(2, (b.v / barMax) * 100)}%` }"
+              />
+            </div>
+          </div>
+          <div v-if="!barRows.length" class="py-8 text-center text-[11px] text-gray-400">
+            配置行维度与值后显示图表
+          </div>
+        </div>
+
+        <div
+          v-else-if="variant === 'pivot'"
           class="min-h-0 flex-1 overflow-auto rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
         >
           <table class="w-full border-collapse text-[11px]">
@@ -664,12 +733,21 @@ onMounted(async () => {
                 <td class="border px-2 py-1">{{ rk }}</td>
                 <td v-for="ck in result.colKeys" :key="ck" class="border px-2 py-1 text-right">
                   {{ fmtNum(result.cells[rk]?.[ck]?.[0] ?? 0) }}
+                  <span v-if="showPct" class="ml-1 text-gray-400">
+                    ({{ pctOf(result.cells[rk]?.[ck]?.[0] ?? 0) }})
+                  </span>
                 </td>
                 <td v-if="showTotalCol" class="border px-2 py-1 text-right font-medium">
                   {{ fmtNum(result.rowTotals[rk]?.[0] ?? 0) }}
+                  <span v-if="showPct" class="ml-1 text-gray-400">
+                    ({{ pctOf(result.rowTotals[rk]?.[0] ?? 0) }})
+                  </span>
                 </td>
                 <td v-if="!showTotalCol" class="border px-2 py-1 text-right font-medium">
                   {{ fmtNum(result.rowTotals[rk]?.[0] ?? 0) }}
+                  <span v-if="showPct" class="ml-1 text-gray-400">
+                    ({{ pctOf(result.rowTotals[rk]?.[0] ?? 0) }})
+                  </span>
                 </td>
               </tr>
               <tr v-if="!result.rowKeys.length">
