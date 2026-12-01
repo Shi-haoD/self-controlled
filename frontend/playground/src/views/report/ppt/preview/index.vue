@@ -1,6 +1,8 @@
 <script lang="ts" setup>
 /**
- * PPT 预览（全屏）：真实渲染（PPTist 放映组件），带缩略图与翻页
+ * PPT 预览（全屏）
+ *  - 文档（?id=）/ 编辑页草稿（?seed=1）：用 PPTist 放映组件真实渲染
+ *  - 模板（?templateId=）：模板里存的是「结构」（每页标题/文字），渲染成结构预览卡
  */
 import { onMounted, ref } from 'vue';
 
@@ -18,6 +20,12 @@ const name = ref('PPT 预览');
 const src = ref('');
 const docId = ref<number | null>(null);
 
+/** 模板结构预览 */
+const mode = ref<'slides' | 'struct'>('slides');
+const structSlides = ref<any[]>([]);
+const structSize = ref('');
+const tplFileUrl = ref('');
+
 function parseSlides(v: any): any[] {
   if (!v) return [];
   try {
@@ -25,6 +33,16 @@ function parseSlides(v: any): any[] {
     return Array.isArray(arr) ? arr : [];
   } catch {
     return [];
+  }
+}
+
+function parseStructure(v: any): any {
+  if (!v) return null;
+  try {
+    const obj = typeof v === 'string' ? JSON.parse(v) : v;
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch {
+    return null;
   }
 }
 
@@ -48,17 +66,39 @@ async function boot() {
       title = doc?.name || title;
       slides = parseSlides(doc?.slides);
     } else if (route.query.templateId) {
-      const tpl: any = await requestClient.get(`/biz/pptTemplates/${route.query.templateId}`);
+      const tpl: any = await requestClient.get(
+        `/biz/pptTemplates/${route.query.templateId}`,
+      );
       title = tpl?.name || title;
+      tplFileUrl.value = tpl?.file_url || '';
+      const st = parseStructure(tpl?.slides_json);
+      if (st && Array.isArray(st.slides)) {
+        mode.value = 'struct';
+        structSlides.value = st.slides;
+        structSize.value = st.size
+          ? `${st.size.width} × ${st.size.height}（${st.size.ratio || ''}）`
+          : '';
+        name.value = title;
+        loading.value = false;
+        return;
+      }
       slides = parseSlides(tpl?.slides_json);
     }
 
     name.value = title;
     localStorage.setItem('sc_ppt_preview', JSON.stringify({ title, slides }));
+    if (slides.length === 0) {
+      // 没有逐页内容时不要塞空 iframe，否则用户只看到一片白
+      mode.value = 'struct';
+      structSlides.value = [];
+      loading.value = false;
+      return;
+    }
     src.value = `/ppt/preview?v=${Date.now()}`;
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.message || '预览数据加载失败');
-    src.value = `/ppt/preview?v=${Date.now()}`;
+    mode.value = 'struct';
+    structSlides.value = [];
   } finally {
     loading.value = false;
   }
@@ -67,9 +107,16 @@ async function boot() {
 function back() {
   if (docId.value) {
     router.push({ path: '/report/ppt/edit', query: { id: docId.value } });
+  } else if (route.query.templateId) {
+    router.push('/report/ppt');
   } else {
     router.push('/report/ppt');
   }
+}
+
+function textsOf(s: any): string[] {
+  const arr = s?.texts || [];
+  return Array.isArray(arr) ? arr.filter(Boolean).slice(0, 8) : [];
 }
 
 onMounted(boot);
@@ -82,11 +129,78 @@ onMounted(boot);
     >
       <el-button size="small" @click="back">← 返回</el-button>
       <span class="text-sm font-medium">{{ name }}</span>
-      <span class="text-xs text-gray-400">← → 翻页 · 点底部缩略图跳转</span>
-      <el-button class="ml-auto" size="small" type="primary" plain @click="back">去编辑</el-button>
+      <span v-if="mode === 'slides'" class="text-xs text-gray-400">
+        ← → 翻页 · 点底部缩略图跳转
+      </span>
+      <span v-else class="text-xs text-gray-400">
+        模板结构预览（{{ structSlides.length }} 页{{ structSize ? ' · ' + structSize : '' }}）
+        · 生成时会按这个页数和结构填充内容
+      </span>
+      <a
+        v-if="tplFileUrl"
+        class="ml-auto text-xs text-blue-600 hover:underline"
+        :href="tplFileUrl"
+        target="_blank"
+      >
+        下载模板文件
+      </a>
+      <el-button
+        class="ml-auto"
+        size="small"
+        type="primary"
+        plain
+        @click="router.push('/report/ppt')"
+      >
+        去 PPT 列表
+      </el-button>
     </div>
-    <div v-loading="loading" class="min-h-0 flex-1">
-      <iframe v-if="src" :src="src" class="h-full w-full" style="border: none"></iframe>
+
+    <!-- 真实放映 -->
+    <div v-if="mode === 'slides'" v-loading="loading" class="min-h-0 flex-1">
+      <iframe v-if="src" :src="src" class="h-full w-full" style="border: none" />
+    </div>
+
+    <!-- 模板结构 -->
+    <div v-else v-loading="loading" class="min-h-0 flex-1 overflow-auto bg-gray-50 p-4">
+      <div
+        v-if="!structSlides.length"
+        class="flex h-full flex-col items-center justify-center gap-2 text-center"
+      >
+        <div class="text-3xl">📄</div>
+        <div class="text-sm text-gray-600">这个 PPT 还没有可预览的页面</div>
+        <div class="text-xs text-gray-400">
+          文档版本可能是空的；模板只有上传时的结构信息时也在这里显示大纲
+        </div>
+        <div v-if="tplFileUrl" class="mt-2">
+          <a class="text-xs text-blue-600 hover:underline" :href="tplFileUrl" target="_blank">
+            下载原始文件查看
+          </a>
+        </div>
+      </div>
+
+      <div v-else class="grid grid-cols-2 gap-4 xl:grid-cols-3">
+        <div
+          v-for="(s, i) in structSlides"
+          :key="i"
+          class="rounded-lg border bg-white p-3 shadow-sm dark:border-gray-700 dark:bg-gray-900"
+        >
+          <div class="mb-1 flex items-center gap-2">
+            <span class="rounded bg-gray-100 px-1.5 text-[11px] text-gray-500">
+              第 {{ s.index || i + 1 }} 页
+            </span>
+            <span class="truncate text-sm font-semibold">{{ s.title || '（无标题）' }}</span>
+          </div>
+          <div class="text-[11px] text-gray-400">
+            {{ s.layout || '' }}
+            <span v-if="s.pictures"> · 图 {{ s.pictures }}</span>
+            <span v-if="s.tables"> · 表 {{ s.tables }}</span>
+            <span v-if="s.charts"> · 图表 {{ s.charts }}</span>
+          </div>
+          <ul class="mt-2 space-y-1 text-xs text-gray-600 dark:text-gray-300">
+            <li v-for="(t, j) in textsOf(s)" :key="j" class="truncate">· {{ t }}</li>
+          </ul>
+        </div>
+      </div>
     </div>
   </div>
 </template>
