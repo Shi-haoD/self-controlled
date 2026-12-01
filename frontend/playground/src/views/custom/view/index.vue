@@ -269,7 +269,19 @@ onBeforeUnmount(() => {
         >
           <div v-for="f in pageFilters" :key="f.field" class="flex flex-col gap-1">
             <span class="text-[11px] text-gray-500">{{ f.label || f.field }}</span>
+            <el-select
+              v-if="f.control === 'select'"
+              v-model="filterValues[f.field]"
+              size="small"
+              style="width: 180px"
+              clearable
+              filterable
+              placeholder="全部"
+            >
+              <el-option v-for="o in f.options || []" :key="o" :label="o" :value="o" />
+            </el-select>
             <el-input
+              v-else
               v-model="filterValues[f.field]"
               size="small"
               style="width: 160px"

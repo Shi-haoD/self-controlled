@@ -132,17 +132,29 @@ const result = computed(() => {
   if (!bucket.cols.length) r.colKeys = [];
   // 行按合计值降序，便于阅读
   if (bucket.values.length) {
-    r.rowKeys.sort((a, b) => (r.rowTotals[b]?.[0] ?? 0) - (r.rowTotals[a]?.[0] ?? 0));
+    r.rowKeys.sort(
+      (a, b) =>
+        (r.rowTotals[b]?.[activeValue.value] ?? 0) - (r.rowTotals[a]?.[activeValue.value] ?? 0),
+    );
   }
   return r;
 });
 
 const showTotalCol = computed(() => bucket.cols.length > 0);
 
+/** 多值度量时，预览显示哪一个（0 起） */
+const activeValue = ref(0);
+watch(
+  () => bucket.values.length,
+  (n) => {
+    if (activeValue.value >= n) activeValue.value = 0;
+  },
+);
+
 /** 占比：当前值 / 总计 */
 const showPct = ref(false);
 function pctOf(v: number) {
-  const total = result.value.grandTotals?.[0] ?? 0;
+  const total = result.value.grandTotals?.[activeValue.value] ?? 0;
   if (!total) return '0%';
   return `${((v / total) * 100).toFixed(1)}%`;
 }
@@ -151,11 +163,25 @@ function pctOf(v: number) {
 const chartView = ref(false);
 const barRows = computed(() =>
   result.value.rowKeys
-    .map((rk) => ({ key: rk, v: result.value.rowTotals[rk]?.[0] ?? 0 }))
+    .map((rk) => ({ key: rk, v: result.value.rowTotals[rk]?.[activeValue.value] ?? 0 }))
     .sort((a, b) => b.v - a.v)
     .slice(0, 15),
 );
 const barMax = computed(() => Math.max(1, ...barRows.value.map((r) => r.v)));
+
+/** 页面筛选项：下拉时取真实候选值 */
+async function loadFilterOptions(f: any) {
+  if (!connId.value || !f.field) return;
+  try {
+    const res: any = await requestClient.get(`/custom/conns/${connId.value}/distinct`, {
+      params: { table: table.value, column: f.field, limit: 200 },
+    });
+    f.options = res?.values || [];
+    ElMessage.success(`取到 ${f.options.length} 个候选值`);
+  } catch (e: any) {
+    ElMessage.error(e?.message || '取候选值失败');
+  }
+}
 
 /** 导出当前透视结果为 CSV */
 function exportCsv() {
@@ -618,6 +644,15 @@ onMounted(async () => {
               <el-option label="下拉选择" value="select" />
               <el-option label="文本输入" value="input" />
             </el-select>
+            <el-button
+              v-if="f.control === 'select'"
+              size="small"
+              text
+              type="primary"
+              @click="loadFilterOptions(f)"
+            >
+              取候选值（{{ (f.options || []).length }}）
+            </el-button>
             <a class="text-[11px] text-gray-400 hover:text-rose-500" @click="pageFilters.splice(i, 1)">删除</a>
           </div>
         </div>
@@ -684,6 +719,9 @@ onMounted(async () => {
         >
           <el-checkbox v-model="showPct" size="small">显示占比</el-checkbox>
           <el-checkbox v-model="chartView" size="small">图表视图</el-checkbox>
+          <el-radio-group v-if="bucket.values.length > 1" v-model="activeValue" size="small">
+            <el-radio-button v-for="(v, vi) in bucket.values" :key="v" :value="vi">{{ v }}</el-radio-button>
+          </el-radio-group>
           <el-button class="ml-auto" size="small" text @click="exportCsv">导出 CSV</el-button>
         </div>
 
@@ -723,7 +761,7 @@ onMounted(async () => {
                   {{ ck }}
                 </th>
                 <th v-if="!showTotalCol" class="border px-2 py-1 text-right font-normal">
-                  {{ bucket.values[0] }}{{ bucket.values.length ? ' · ' + aggLabel : '' }}
+                  {{ bucket.values[activeValue] }}{{ bucket.values.length ? ' · ' + aggLabel : '' }}
                 </th>
                 <th v-if="showTotalCol" class="border px-2 py-1 text-right font-normal">合计</th>
               </tr>
@@ -732,21 +770,21 @@ onMounted(async () => {
               <tr v-for="rk in pagedKeys" :key="rk">
                 <td class="border px-2 py-1">{{ rk }}</td>
                 <td v-for="ck in result.colKeys" :key="ck" class="border px-2 py-1 text-right">
-                  {{ fmtNum(result.cells[rk]?.[ck]?.[0] ?? 0) }}
+                  {{ fmtNum(result.cells[rk]?.[ck]?.[activeValue] ?? 0) }}
                   <span v-if="showPct" class="ml-1 text-gray-400">
-                    ({{ pctOf(result.cells[rk]?.[ck]?.[0] ?? 0) }})
+                    ({{ pctOf(result.cells[rk]?.[ck]?.[activeValue] ?? 0) }})
                   </span>
                 </td>
                 <td v-if="showTotalCol" class="border px-2 py-1 text-right font-medium">
-                  {{ fmtNum(result.rowTotals[rk]?.[0] ?? 0) }}
+                  {{ fmtNum(result.rowTotals[rk]?.[activeValue] ?? 0) }}
                   <span v-if="showPct" class="ml-1 text-gray-400">
-                    ({{ pctOf(result.rowTotals[rk]?.[0] ?? 0) }})
+                    ({{ pctOf(result.rowTotals[rk]?.[activeValue] ?? 0) }})
                   </span>
                 </td>
                 <td v-if="!showTotalCol" class="border px-2 py-1 text-right font-medium">
-                  {{ fmtNum(result.rowTotals[rk]?.[0] ?? 0) }}
+                  {{ fmtNum(result.rowTotals[rk]?.[activeValue] ?? 0) }}
                   <span v-if="showPct" class="ml-1 text-gray-400">
-                    ({{ pctOf(result.rowTotals[rk]?.[0] ?? 0) }})
+                    ({{ pctOf(result.rowTotals[rk]?.[activeValue] ?? 0) }})
                   </span>
                 </td>
               </tr>
@@ -758,9 +796,9 @@ onMounted(async () => {
               <tr v-else class="bg-gray-50 font-medium">
                 <td class="border px-2 py-1">合计</td>
                 <td v-for="ck in result.colKeys" :key="ck" class="border px-2 py-1 text-right">
-                  {{ fmtNum(result.colTotals[ck]?.[0] ?? 0) }}
+                  {{ fmtNum(result.colTotals[ck]?.[activeValue] ?? 0) }}
                 </td>
-                <td class="border px-2 py-1 text-right">{{ fmtNum(result.grandTotals[0] ?? 0) }}</td>
+                <td class="border px-2 py-1 text-right">{{ fmtNum(result.grandTotals[activeValue] ?? 0) }}</td>
               </tr>
             </tbody>
           </table>
