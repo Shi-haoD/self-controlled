@@ -1,0 +1,339 @@
+<script lang="ts" setup>
+/**
+ * 汇报中心 · PPT（我的 PPT / 我的模板 / 公共模板，合一）
+ */
+import { computed, onMounted, reactive, ref } from 'vue';
+
+import { useRouter } from 'vue-router';
+
+import { ElMessage, ElMessageBox } from 'element-plus';
+
+import { requestClient } from '#/api/request';
+
+const router = useRouter();
+
+const tab = ref<'mine' | 'template' | 'public'>('mine');
+const loading = ref(false);
+const docs = ref<any[]>([]);
+const templates = ref<any[]>([]);
+
+const previewOpen = ref(false);
+const previewSlides = ref<any[]>([]);
+const previewName = ref('');
+
+const uploadOpen = ref(false);
+const uploading = ref(false);
+const uploadForm = reactive({ name: '', category: '通用', desc: '' });
+const pickedFile = ref<File | null>(null);
+
+const COLOR_PRESETS = ['#3B82F6', '#6366F1', '#8B5CF6', '#EC4899', '#EF4444', '#F59E0B', '#10B981', '#0EA5E9'];
+
+async function load() {
+  loading.value = true;
+  try {
+    const [d, t] = await Promise.all([
+      requestClient.get('/biz/pptDocs', { params: { page: 1, pageSize: 500 } }),
+      requestClient.get('/biz/pptTemplates', { params: { page: 1, pageSize: 500 } }),
+    ]);
+    docs.value = (d as any)?.items || [];
+    templates.value = (t as any)?.items || [];
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || '加载失败');
+  } finally {
+    loading.value = false;
+  }
+}
+
+const myTemplates = computed(() => templates.value.filter((t) => !t.is_builtin));
+const publicTemplates = computed(() => templates.value.filter((t) => t.is_builtin));
+
+function parseSlides(v: any): any[] {
+  if (!v) return [];
+  try {
+    const arr = typeof v === 'string' ? JSON.parse(v) : v;
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function slideCount(item: any) {
+  if (item.slide_count) return item.slide_count;
+  return parseSlides(item.slides || item.slides_json).length;
+}
+
+/** 首页缩略图数据：取第一页的标题 + 前两行文本 */
+function thumbOf(item: any) {
+  const slides = parseSlides(item.slides || item.slides_json);
+  const first = slides[0];
+  const els = first?.elements || [];
+  const texts = els
+    .filter((e: any) => e.type === 'text')
+    .map((e: any) => String(e.content || '').replace(/<[^>]+>/g, '').trim())
+    .filter(Boolean);
+  const title = texts[0]?.slice(0, 24) || item.name || '未命名';
+  const lines = texts.slice(1, 3).map((t: string) => t.slice(0, 20));
+  const bg = first?.background?.color || item.cover_color || '#3B82F6';
+  return { title, lines, bg: typeof bg === 'string' ? bg : '#3B82F6', count: slides.length };
+}
+
+function openEditor(doc?: any, template?: any) {
+  if (template) {
+    router.push({ path: '/report/ppt/edit', query: { templateId: template.id } });
+    return;
+  }
+  if (doc) {
+    router.push({ path: '/report/ppt/edit', query: { id: doc.id } });
+    return;
+  }
+  router.push({ path: '/report/ppt/edit' });
+}
+
+function previewDoc(doc: any) {
+  router.push({ path: '/report/ppt/preview', query: { id: doc.id } });
+}
+
+function slideTitle(s: any): string {
+  const els = s?.elements || [];
+  const texts = els
+    .filter((e: any) => e.type === 'text')
+    .map((e: any) => (e.content || '').replace(/<[^>]+>/g, '').trim())
+    .filter(Boolean);
+  return texts[0]?.slice(0, 40) || '（无标题）';
+}
+
+function slideTexts(s: any): string[] {
+  const els = s?.elements || [];
+  return els
+    .filter((e: any) => e.type === 'text')
+    .map((e: any) => (e.content || '').replace(/<[^>]+>/g, '').trim())
+    .filter(Boolean)
+    .slice(1, 5);
+}
+
+async function removeDoc(doc: any) {
+  try {
+    await ElMessageBox.confirm(`删除「${doc.name}」？`, '删除确认', { type: 'warning' });
+  } catch {
+    return;
+  }
+  await requestClient.delete(`/biz/pptDocs/${doc.id}`);
+  ElMessage.success('已删除');
+  await load();
+}
+
+async function removeTemplate(t: any) {
+  try {
+    await ElMessageBox.confirm(`删除模板「${t.name}」？`, '删除确认', { type: 'warning' });
+  } catch {
+    return;
+  }
+  await requestClient.delete(`/biz/pptTemplates/${t.id}`);
+  ElMessage.success('已删除');
+  await load();
+}
+
+function onPickFile(e: Event) {
+  pickedFile.value = (e.target as HTMLInputElement).files?.[0] || null;
+  const f = pickedFile.value;
+  if (f && !uploadForm.name) uploadForm.name = f.name.replace(/\.(pptx|ppt)$/i, '');
+}
+
+async function doUpload() {
+  if (!pickedFile.value) return ElMessage.warning('请选择 .pptx / .docx / .pdf 文件');
+  uploading.value = true;
+  try {
+    const fd = new FormData();
+    fd.append('file', pickedFile.value);
+    fd.append('name', uploadForm.name || pickedFile.value.name);
+    fd.append('category', uploadForm.category || '通用');
+    fd.append('desc', uploadForm.desc || '');
+    const token = JSON.parse(localStorage.getItem('undefined-5.5.9-prod-access') || '{}')?.accessToken;
+    const base = (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
+    const resp = await fetch(`${base}/ppt/upload`, {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      body: fd,
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.code !== 0) throw new Error(data?.message || '上传失败');
+    ElMessage.success('已上传模板');
+    uploadOpen.value = false;
+    pickedFile.value = null;
+    uploadForm.name = '';
+    await load();
+  } catch (e: any) {
+    ElMessage.error(e.message || '上传失败');
+  } finally {
+    uploading.value = false;
+  }
+}
+
+function downloadTemplate(t: any) {
+  if (t.file_url) window.open(t.file_url, '_blank');
+  else ElMessage.info('这个模板没有源文件');
+}
+
+onMounted(load);
+</script>
+
+<template>
+  <div class="flex h-full w-full min-w-0 flex-col gap-2 p-2">
+    <!-- 顶栏 -->
+    <div
+      class="flex flex-wrap items-center gap-2 rounded-lg border bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900"
+    >
+      <span class="text-sm font-medium">PPT</span>
+      <el-radio-group v-model="tab" size="small">
+        <el-radio-button value="mine">我的 PPT（{{ docs.length }}）</el-radio-button>
+        <el-radio-button value="template">我的模板（{{ myTemplates.length }}）</el-radio-button>
+        <el-radio-button value="public">公共模板（{{ publicTemplates.length }}）</el-radio-button>
+      </el-radio-group>
+      <div class="ml-auto flex gap-2">
+        <el-button size="small" @click="load">刷新</el-button>
+        <el-button v-if="tab === 'mine'" size="small" type="primary" @click="openEditor()">
+          + 新建 PPT
+        </el-button>
+        <el-button v-else size="small" type="primary" @click="uploadOpen = true">
+          + 上传模板
+        </el-button>
+      </div>
+    </div>
+
+    <div v-loading="loading" class="min-h-0 w-full flex-1 overflow-auto">
+      <!-- 我的 PPT -->
+      <div v-if="tab === 'mine'" class="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+        <div
+          v-for="d in docs"
+          :key="d.id"
+          class="group flex cursor-pointer flex-col overflow-hidden rounded-lg border bg-white shadow-sm transition hover:shadow-md dark:border-gray-700 dark:bg-gray-900"
+          @click="openEditor(d)"
+        >
+          <!-- 首页缩略图 -->
+          <div class="relative aspect-[16/9] w-full overflow-hidden" :style="{ background: thumbOf(d).bg }">
+            <div class="flex h-full flex-col justify-center px-3 text-white">
+              <div class="line-clamp-2 text-sm font-semibold drop-shadow">{{ thumbOf(d).title }}</div>
+              <div v-for="(l, i) in thumbOf(d).lines" :key="i" class="mt-1 truncate text-[10px] opacity-80">
+                {{ l }}
+              </div>
+            </div>
+            <div class="absolute bottom-1 right-2 rounded bg-black/40 px-1 text-[10px] text-white">
+              {{ slideCount(d) }} 页
+            </div>
+            <div class="absolute inset-0 hidden items-center justify-center gap-2 bg-black/45 group-hover:flex">
+              <el-button size="small" type="primary" @click.stop="openEditor(d)">编辑</el-button>
+              <el-button size="small" @click.stop="previewDoc(d)">预览</el-button>
+            </div>
+          </div>
+          <div class="flex items-center gap-1 p-2 text-xs">
+            <span class="truncate">{{ d.name }}</span>
+            <span class="ml-auto text-[10px] text-gray-400">{{ (d.update_time || '').slice(5, 10) }}</span>
+            <span class="cursor-pointer text-red-500" @click.stop="removeDoc(d)">删</span>
+          </div>
+        </div>
+        <div v-if="!docs.length" class="col-span-full py-24 text-center text-sm text-gray-400">
+          还没有 PPT，点右上角「+ 新建 PPT」开始
+        </div>
+      </div>
+
+      <!-- 模板 -->
+      <div v-else class="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+        <div
+          v-for="t in tab === 'template' ? myTemplates : publicTemplates"
+          :key="t.id"
+          class="group flex flex-col overflow-hidden rounded-lg border bg-white shadow-sm transition hover:shadow-md dark:border-gray-700 dark:bg-gray-900"
+        >
+          <div class="relative aspect-[16/9] w-full overflow-hidden" :style="thumbOf(t).bg ? { background: thumbOf(t).bg } : {}">
+            <!-- 有封面图优先，其次首页缩略图，最后占位 -->
+            <img
+              v-if="t.cover_url"
+              :src="t.cover_url"
+              class="h-full w-full object-cover"
+              :alt="t.name"
+              @error="(e) => ((e.target as HTMLImageElement).style.display = 'none')"
+            />
+            <div v-else class="flex h-full flex-col justify-center px-3 text-white">
+              <div class="line-clamp-2 text-sm font-semibold">{{ thumbOf(t).title }}</div>
+              <div v-for="(l, i) in thumbOf(t).lines" :key="i" class="mt-1 truncate text-[10px] opacity-80">
+                {{ l }}
+              </div>
+            </div>
+            <div class="absolute bottom-1 right-2 rounded bg-black/40 px-1 text-[10px] text-white">
+              {{ thumbOf(t).count || '?' }} 页
+            </div>
+            <div class="absolute inset-0 hidden items-center justify-center gap-2 bg-black/45 group-hover:flex">
+              <el-button size="small" type="primary" @click.stop="openEditor(undefined, t)">用这套</el-button>
+              <el-button size="small" @click.stop="previewDoc(t)">预览</el-button>
+              <el-button v-if="t.file_url" size="small" @click.stop="downloadTemplate(t)">下载</el-button>
+            </div>
+          </div>
+          <div class="flex items-center gap-1 p-2 text-xs">
+            <span class="truncate">{{ t.name }}</span>
+            <span class="ml-auto text-[10px] text-gray-400">{{ t.category }}</span>
+            <span v-if="tab === 'template'" class="cursor-pointer text-red-500" @click.stop="removeTemplate(t)">
+              删
+            </span>
+          </div>
+        </div>
+        <div
+          v-if="!(tab === 'template' ? myTemplates : publicTemplates).length"
+          class="col-span-full py-24 text-center text-sm text-gray-400"
+        >
+          这里还没有模板{{ tab === 'template' ? '，点右上角「+ 上传模板」' : '' }}
+        </div>
+      </div>
+    </div>
+
+    <!-- 预览 -->
+    <el-dialog v-model="previewOpen" :title="`预览 · ${previewName}`" width="880px" draggable append-to-body>
+      <div class="grid max-h-[70vh] grid-cols-2 gap-3 overflow-auto md:grid-cols-3">
+        <div
+          v-for="(s, i) in previewSlides"
+          :key="i"
+          class="overflow-hidden rounded border bg-white dark:border-gray-700"
+        >
+          <div class="relative aspect-[16/9] bg-white p-3 dark:bg-gray-900">
+            <div class="absolute left-2 top-1 text-[10px] text-gray-400">{{ i + 1 }}</div>
+            <div class="mt-3 text-center text-xs font-semibold text-gray-800 dark:text-gray-100">
+              {{ slideTitle(s) }}
+            </div>
+            <div class="mt-2 space-y-1 px-2 text-[10px] text-gray-500">
+              <div v-for="(tx, j) in slideTexts(s)" :key="j" class="truncate">· {{ tx }}</div>
+            </div>
+          </div>
+        </div>
+        <div v-if="!previewSlides.length" class="col-span-full py-16 text-center text-xs text-gray-400">
+          这个文档还没有可预览的页面
+        </div>
+      </div>
+    </el-dialog>
+
+    <!-- 上传模板 -->
+    <el-dialog v-model="uploadOpen" title="上传模板（PPT / Word / PDF）" width="520px" draggable append-to-body>
+      <el-form label-width="88px" size="small">
+        <el-form-item label="模板文件" required>
+          <input type="file" accept=".pptx,.docx,.pdf" class="hidden" id="tpl-file" @change="onPickFile" />
+          <el-button size="small" onclick="document.getElementById('tpl-file').click()">
+            选择 .pptx
+          </el-button>
+          <span class="ml-2 text-xs text-gray-500">{{ pickedFile?.name || '未选择' }}</span>
+        </el-form-item>
+        <el-form-item label="名称">
+          <el-input v-model="uploadForm.name" placeholder="默认取文件名" />
+        </el-form-item>
+        <el-form-item label="分类">
+          <el-select v-model="uploadForm.category" style="width: 160px">
+            <el-option v-for="c in ['通用', '述职', '周报', '月报', '项目汇报']" :key="c" :label="c" :value="c" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="说明">
+          <el-input v-model="uploadForm.desc" type="textarea" :rows="2" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button size="small" @click="uploadOpen = false">取消</el-button>
+        <el-button size="small" type="primary" :loading="uploading" @click="doUpload">上传</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>

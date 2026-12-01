@@ -1,0 +1,1052 @@
+"""
+业务与系统管理通用 CRUD
+
+设计目标：一套通用增删改查 + 少量专用接口，覆盖
+  日常记录 / 维护项目 / 项目 / 年度计划 / 问题Bug / 学习记录 / 项目配置
+  用户 / 角色 / 部门 / 菜单
+
+路由：
+  /api/v1/biz/{entity}        biz 实体
+  /api/v1/admin/{entity}      系统管理实体
+  /api/v1/biz/stats/*         统计
+  /api/v1/biz/options         下拉选项聚合
+"""
+
+from datetime import date, datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy import Date as SADate
+from sqlalchemy import DateTime as SADateTime
+from sqlalchemy import Boolean as SABoolean
+from sqlalchemy import Float as SAFloat
+from sqlalchemy import Integer as SAInteger
+from sqlalchemy import String as SAString
+from sqlalchemy import func, or_
+from sqlalchemy.orm import Session
+
+from app.core.deps import get_current_user, get_db
+from app.core.perms import get_user_permissions, require_perm
+from app.core.security import get_password_hash
+from app.models.biz import (
+    BizProjLink,
+    BizBug,
+    BizLedger,
+    BizDaily,
+    BizIssue,
+    BizLearn,
+    BizMaintain,
+    BizPlan,
+    BizProject,
+    BizPptTemplate,
+    BizMindmap,
+    BizPptDoc,
+    BizStudy,
+    SysDict,
+    SysDictItem,
+)
+from app.models.department import Department
+from app.models.system import Menu
+from app.models.user import Role, User
+from app.utils.response import fail_response, success_response
+
+router = APIRouter()
+
+# ---------------------------------------------------------------------------
+# 实体注册表：(模型, 中文名, 可搜索字段, 默认排序列, 是否按用户隔离)
+# ---------------------------------------------------------------------------
+BIZ_ENTITIES: Dict[str, Tuple] = {
+    "daily": (BizDaily, "日常记录", ["content", "project", "work_type"], BizDaily.work_date, True),
+    "maintains": (BizMaintain, "维护项目", ["name", "remark", "online_url"], BizMaintain.id, False),
+    "projects": (BizProject, "项目", ["name", "code", "owner", "tags"], BizProject.id, False),
+    "plans": (BizPlan, "年度计划", ["title", "goal", "remark"], BizPlan.id, False),
+    "ledgers": (BizLedger, "工作台账", ["project", "title", "detail"], BizLedger.id, False),
+    "issues": (BizIssue, "问题/Bug", ["title", "project", "root_cause"], BizIssue.id, False),
+    "pptDocs": (BizPptDoc, "PPT", ["name"], BizPptDoc.update_time, True),
+    "mindmaps": (BizMindmap, "思维导图", ["name", "kind"], BizMindmap.update_time, True),
+    "pptTemplates": (BizPptTemplate, "PPT模板", ["name", "category", "desc"], BizPptTemplate.sort_order, False),
+    "learns": (BizLearn, "学习资料", ["title", "category", "tags"], BizLearn.sort_order, False),
+    "studies": (BizStudy, "学习记录", ["title", "category", "remark"], BizStudy.study_date, True),
+    "projLinks": (BizProjLink, "项目链接", ["name", "online_url", "test_url", "svn_url", "remark"], BizProjLink.id, False),
+}
+
+ADMIN_ENTITIES: Dict[str, Tuple] = {
+    "users": (User, "用户", ["username", "real_name", "email", "phone"], User.id, False),
+    "roles": (Role, "角色", ["role_name", "role_code"], Role.id, False),
+    "depts": (Department, "部门", ["dept_name", "dept_code"], Department.id, False),
+    "menus": (Menu, "菜单", ["name", "path"], Menu.sort_order, False),
+}
+
+HIDDEN_FIELDS = {"password"}
+
+# 实体 -> 权限页面码（按钮级权限由 页面码.动作 组成）
+ENTITY_PERM: Dict[str, str] = {
+    "daily": "work.daily",
+    "maintains": "work.maintain",
+    "projects": "project.list",
+    "plans": "work.plan",
+    "ledgers": "work.ledger",
+    "issues": "work.issue",
+    "pptTemplates": "work.daily",
+    "mindmaps": "work.daily",
+    "pptDocs": "work.daily",
+    "learns": "study.doc",
+    "studies": "work.study",
+    "projLinks": "project.link",
+    "users": "system.user",
+    "roles": "system.role",
+    "depts": "system.dept",
+    "menus": "system.menu",
+}
+
+
+def _ensure(db: Session, user: User, code: str):
+    """按钮级权限校验：无权限直接 403"""
+    from app.core.perms import get_user_permissions
+
+    if code not in get_user_permissions(db, user):
+        raise HTTPException(status_code=403, detail=f"无权限：{code}")
+
+
+# ---------------------------------------------------------------------------
+# 序列化 / 取值转换
+# ---------------------------------------------------------------------------
+def _to_json(col, value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
+    return value
+
+
+def _dict(obj) -> Dict[str, Any]:
+    out = {}
+    for col in obj.__table__.columns:
+        if col.name in HIDDEN_FIELDS:
+            continue
+        out[col.name] = _to_json(col, getattr(obj, col.name))
+    return out
+
+
+def _coerce(col, value):
+    if value is None:
+        return None
+    if isinstance(value, str) and value.strip() == "":
+        return None
+    t = col.type
+    try:
+        if isinstance(t, SADateTime):
+            if isinstance(value, (int, float)):
+                return datetime.fromtimestamp(value)
+            s = str(value).replace("T", " ").replace("Z", "")
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                try:
+                    return datetime.strptime(s[: len(fmt) + 4].strip(), fmt)
+                except ValueError:
+                    continue
+            return datetime.fromisoformat(s)
+        if isinstance(t, SADate):
+            s = str(value)[:10]
+            return date.fromisoformat(s)
+        if isinstance(t, SABoolean):
+            if isinstance(value, str):
+                return value.lower() in ("1", "true", "yes", "on")
+            return bool(value)
+        if isinstance(t, SAFloat):
+            return float(value)
+        if isinstance(t, SAInteger):
+            return int(float(value))
+        if isinstance(t, SAString):
+            return str(value)
+    except (ValueError, TypeError):
+        return None
+    return value
+
+
+def _writable_columns(model):
+    return [
+        c
+        for c in model.__table__.columns
+        if c.name not in ("id", "create_time", "update_time")
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 通用查询
+# ---------------------------------------------------------------------------
+def _apply_filters(query, model, params, searchable, user: Optional[User], scoped: bool):
+    cols = {c.name: c for c in model.__table__.columns}
+
+    for key, raw in params.items():
+        if key in ("page", "pageSize", "keyword", "orderBy", "orderDir", "dateFrom", "dateTo"):
+            continue
+        if key not in cols:
+            continue
+        col = cols[key]
+        if raw in (None, ""):
+            continue
+        if isinstance(col.type, SAString):
+            query = query.filter(col == raw)
+        else:
+            query = query.filter(col == _coerce(col, raw))
+
+    keyword = params.get("keyword")
+    if keyword and searchable:
+        like = f"%{keyword}%"
+        conds = [cols[f].ilike(like) for f in searchable if f in cols]
+        if conds:
+            query = query.filter(or_(*conds))
+
+    # 日期区间
+    date_col = None
+    for name in ("work_date", "study_date", "found_date", "start_date", "create_time"):
+        if name in cols:
+            date_col = cols[name]
+            break
+    if date_col is not None:
+        if params.get("dateFrom"):
+            query = query.filter(date_col >= _coerce(date_col, params["dateFrom"]))
+        if params.get("dateTo"):
+            query = query.filter(date_col <= _coerce(date_col, params["dateTo"]))
+
+    if scoped and user is not None and "user_id" in cols:
+        # 日常记录/学习记录默认只看自己；管理员看全部
+        if getattr(user, "username", "") != "admin":
+            query = query.filter(cols["user_id"] == user.id)
+
+    return query
+
+
+
+ENRICH_KEY = {
+    "sys_user": "users",
+    "sys_role": "roles",
+    "sys_department": "depts",
+    "sys_menu": "menus",
+}
+
+
+def _enrich(entity: str, items: List[Dict[str, Any]], db: Session) -> List[Dict[str, Any]]:
+    """给系统管理实体补充关联名称 / 统计，让页面不显示裸 ID"""
+    if not items:
+        return items
+
+    if entity == "users":
+        roles = {r.id: r for r in db.query(Role).all()}
+        depts = {d.id: d for d in db.query(Department).all()}
+        for it in items:
+            r = roles.get(it.get("role_id"))
+            d = depts.get(it.get("dept_id"))
+            it["roleName"] = r.role_name if r else None
+            it["roleCode"] = r.role_code if r else None
+            it["deptName"] = d.dept_name if d else None
+        return items
+
+    if entity == "roles":
+        counts = dict(
+            db.query(User.role_id, func.count(User.id)).group_by(User.role_id).all()
+        )
+        for it in items:
+            it["userCount"] = counts.get(it.get("id"), 0)
+            perms = it.get("permissions")
+            it["permCount"] = len(perms) if isinstance(perms, list) else 0
+        return items
+
+    if entity == "depts":
+        counts = dict(
+            db.query(User.dept_id, func.count(User.id)).group_by(User.dept_id).all()
+        )
+        depts = {d.id: d for d in db.query(Department).all()}
+        users = {u.id: u for u in db.query(User).all()}
+        for it in items:
+            it["userCount"] = counts.get(it.get("id"), 0)
+            parent = depts.get(it.get("parent_id"))
+            it["parentName"] = parent.dept_name if parent else None
+            mgr = users.get(it.get("manager_id"))
+            it["managerName"] = (mgr.real_name or mgr.username) if mgr else None
+        return items
+
+    if entity == "menus":
+        rows = db.query(Menu).all()
+        by_id = {m.id: m for m in rows}
+        for it in items:
+            parent = by_id.get(it.get("pid"))
+            it["parentName"] = parent.name if parent else None
+        return items
+
+    return items
+
+
+def _list_entity(model, searchable, order_col, scoped, db, user, request: Request):
+    params = dict(request.query_params)
+    page = int(params.get("page") or 1)
+    page_size = min(int(params.get("pageSize") or 20), 5000)
+
+    query = db.query(model)
+    query = _apply_filters(query, model, params, searchable, user, scoped)
+
+    order_by = params.get("orderBy")
+    if order_by and hasattr(model, order_by):
+        col = getattr(model, order_by)
+        query = query.order_by(col.desc() if params.get("orderDir") != "asc" else col.asc())
+    else:
+        query = query.order_by(order_col.desc() if hasattr(order_col, "desc") else order_col)
+
+    total = query.count()
+    rows = query.offset((page - 1) * page_size).limit(page_size).all()
+    items = _enrich(ENRICH_KEY.get(getattr(model, "__tablename__", ""), ""), [_dict(r) for r in rows], db)
+    return success_response(
+        data={"total": total, "page": page, "pageSize": page_size, "items": items}
+    )
+
+
+# ---------------------------------------------------------------------------
+# 通用 CRUD 路由（biz 与 admin 共用同一套实现）
+# ---------------------------------------------------------------------------
+def _sync_project_names(db: Session, obj):
+    """owner_ids / dept_ids → owner / dept 文本，方便看板与统计"""
+    import json as _json
+
+    def names(raw, model, id_col, name_col):
+        try:
+            ids = _json.loads(raw) if raw else []
+        except Exception:
+            return None
+        ids = [int(x) for x in ids] if isinstance(ids, list) else []
+        if not ids:
+            return ""
+        rows = db.query(model).filter(id_col.in_(ids)).all()
+        return "、".join([getattr(r, name_col) or "" for r in rows if getattr(r, name_col)])
+
+    if getattr(obj, "owner_ids", None) is not None:
+        v = names(obj.owner_ids, User, User.id, "real_name")
+        if v is not None:
+            obj.owner = v
+    if getattr(obj, "dept_ids", None) is not None:
+        v = names(obj.dept_ids, Department, Department.id, "dept_name")
+        if v is not None:
+            obj.dept = v
+
+
+def _register(prefix: str, entities: Dict[str, Tuple], tag: str):
+    @router.get(f"/{prefix}/{{entity}}", tags=[tag], summary="列表")
+    def list_items(
+        entity: str,
+        request: Request,
+        db: Session = Depends(get_db),
+        current_user: User = Depends(get_current_user),
+    ):
+        if entity not in entities:
+            return fail_response(message=f"未知实体 {entity}", code=4004)
+        _ensure(db, current_user, f"{ENTITY_PERM.get(entity, entity)}.view")
+        model, _, searchable, order_col, scoped = entities[entity]
+        return _list_entity(model, searchable, order_col, scoped, db, current_user, request)
+
+    @router.get(f"/{prefix}/{{entity}}/{{item_id}}", tags=[tag], summary="详情")
+    def get_item(
+        entity: str,
+        item_id: int,
+        db: Session = Depends(get_db),
+        current_user: User = Depends(get_current_user),
+    ):
+        if entity not in entities:
+            return fail_response(message=f"未知实体 {entity}", code=4004)
+        _ensure(db, current_user, f"{ENTITY_PERM.get(entity, entity)}.view")
+        model = entities[entity][0]
+        obj = db.query(model).filter(model.id == item_id).first()
+        if not obj:
+            return fail_response(message="记录不存在", code=4004)
+        return success_response(data=_dict(obj))
+
+    @router.post(f"/{prefix}/{{entity}}", tags=[tag], summary="新增")
+    def create_item(
+        entity: str,
+        body: Dict[str, Any],
+        db: Session = Depends(get_db),
+        current_user: User = Depends(get_current_user),
+    ):
+        if entity not in entities:
+            return fail_response(message=f"未知实体 {entity}", code=4004)
+        _ensure(db, current_user, f"{ENTITY_PERM.get(entity, entity)}.create")
+        model = entities[entity][0]
+        obj = model()
+
+        for col in _writable_columns(model):
+            if col.name in body:
+                setattr(obj, col.name, _coerce(col, body[col.name]))
+
+        # 项目：多选负责人/部门 → 同步成名称字符串（看板/统计按名称匹配）
+        if model is BizProject:
+            _sync_project_names(db, obj)
+                    # 用户：密码加密
+        if model is User:
+            pwd = body.get("password") or "123456"
+            obj.password = get_password_hash(pwd)
+            if not obj.real_name:
+                obj.real_name = obj.username
+        # 日常记录：自动补填报人 + 计算工时差
+        if model is BizDaily:
+            obj.user_id = current_user.id
+            obj.user_name = current_user.real_name or current_user.username
+            obj.diff_hours = round((obj.actual_hours or 0) - (obj.plan_hours or 0), 2)
+        if model is BizStudy and not obj.user_id:
+            obj.user_id = current_user.id
+
+        try:
+            db.add(obj)
+            db.commit()
+            db.refresh(obj)
+        except Exception as e:  # noqa: BLE001
+            db.rollback()
+            return fail_response(message=f"保存失败: {e}", code=4001)
+        return success_response(data=_dict(obj), message="新增成功")
+
+    @router.put(f"/{prefix}/{{entity}}/{{item_id}}", tags=[tag], summary="修改")
+    def update_item(
+        entity: str,
+        item_id: int,
+        body: Dict[str, Any],
+        db: Session = Depends(get_db),
+        current_user: User = Depends(get_current_user),
+    ):
+        if entity not in entities:
+            return fail_response(message=f"未知实体 {entity}", code=4004)
+        _ensure(db, current_user, f"{ENTITY_PERM.get(entity, entity)}.update")
+        model = entities[entity][0]
+        obj = db.query(model).filter(model.id == item_id).first()
+        if not obj:
+            return fail_response(message="记录不存在", code=4004)
+
+        old_name = None
+        if model is BizProject:
+            old_name = obj.name
+
+        for col in _writable_columns(model):
+            if col.name in body and col.name != "password":
+                setattr(obj, col.name, _coerce(col, body[col.name]))
+
+        if model is User and body.get("password"):
+            obj.password = get_password_hash(body["password"])
+        if model is BizDaily:
+            obj.diff_hours = round((obj.actual_hours or 0) - (obj.plan_hours or 0), 2)
+        if model is BizProject:
+            _sync_project_names(db, obj)
+            # RENAME_SYNC：项目改名后，把按名称关联的表一起改掉（否则统计/看板会对不上）
+            new_name = (obj.name or "").strip()
+            if old_name and new_name and old_name != new_name:
+                changed = 0
+                for m, col in (
+                    (BizDaily, BizDaily.project),
+                    (BizLedger, BizLedger.project),
+                    (BizBug, BizBug.project_name),
+                    (BizPlan, None),
+                ):
+                    if col is None:
+                        continue
+                    changed += db.query(m).filter(col == old_name).update(
+                        {col: new_name}, synchronize_session=False
+                    )
+                if changed:
+                    print(f"[rename] {old_name} -> {new_name}, 同步 {changed} 条关联记录")
+
+        try:
+            db.commit()
+            db.refresh(obj)
+        except Exception as e:  # noqa: BLE001
+            db.rollback()
+            return fail_response(message=f"保存失败: {e}", code=4001)
+        return success_response(data=_dict(obj), message="修改成功")
+
+    @router.delete(f"/{prefix}/{{entity}}/{{item_id}}", tags=[tag], summary="删除")
+    def delete_item(
+        entity: str,
+        item_id: int,
+        db: Session = Depends(get_db),
+        current_user: User = Depends(get_current_user),
+    ):
+        if entity not in entities:
+            return fail_response(message=f"未知实体 {entity}", code=4004)
+        _ensure(db, current_user, f"{ENTITY_PERM.get(entity, entity)}.delete")
+        model = entities[entity][0]
+        obj = db.query(model).filter(model.id == item_id).first()
+        if not obj:
+            return fail_response(message="记录不存在", code=4004)
+        db.delete(obj)
+        db.commit()
+        return success_response(message="已删除")
+
+
+# ---------------------------------------------------------------------------
+# 项目配置：字典
+# ---------------------------------------------------------------------------
+@router.get("/biz/dicts", tags=["Biz"], summary="字典类型列表", dependencies=[Depends(require_perm("project.config.view"))])
+def list_dicts(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    rows = db.query(SysDict).order_by(SysDict.id).all()
+    result = []
+    for d in rows:
+        count = db.query(SysDictItem).filter(SysDictItem.dict_code == d.code).count()
+        item = _dict(d)
+        item["itemCount"] = count
+        result.append(item)
+    return success_response(data=result)
+
+
+@router.get("/biz/dicts/{code}/items", tags=["Biz"], summary="字典项列表", dependencies=[Depends(require_perm("project.config.view"))])
+def list_dict_items(
+    code: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+):
+    rows = (
+        db.query(SysDictItem)
+        .filter(SysDictItem.dict_code == code)
+        .order_by(SysDictItem.sort, SysDictItem.id)
+        .all()
+    )
+    return success_response(data=[_dict(r) for r in rows])
+
+
+@router.post("/biz/dicts", tags=["Biz"], summary="新增字典", dependencies=[Depends(require_perm("project.config.manage"))])
+def create_dict(
+    body: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if not body.get("name") or not body.get("code"):
+        return fail_response(message="名称和编码不能为空", code=4000)
+    if db.query(SysDict).filter(SysDict.code == body["code"]).first():
+        return fail_response(message="编码已存在", code=4001)
+    row = SysDict(name=body["name"], code=body["code"], remark=body.get("remark"))
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return success_response(data=_dict(row), message="新增成功")
+
+
+@router.delete("/biz/dicts/{dict_id}", tags=["Biz"], summary="删除字典", dependencies=[Depends(require_perm("project.config.manage"))])
+def delete_dict(
+    dict_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+):
+    row = db.query(SysDict).filter(SysDict.id == dict_id).first()
+    if not row:
+        return fail_response(message="字典不存在", code=4004)
+    db.query(SysDictItem).filter(SysDictItem.dict_code == row.code).delete()
+    db.delete(row)
+    db.commit()
+    return success_response(message="已删除")
+
+
+@router.post("/biz/dict-items", tags=["Biz"], summary="新增字典项", dependencies=[Depends(require_perm("project.config.manage"))])
+def create_dict_item(
+    body: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if not body.get("dict_code") or not body.get("label"):
+        return fail_response(message="字典编码和文本不能为空", code=4000)
+    row = SysDictItem(
+        dict_code=body["dict_code"],
+        label=body["label"],
+        value=str(body.get("value") or body["label"]),
+        sort=int(body.get("sort") or 0),
+        status=int(body.get("status", 1)),
+        remark=body.get("remark"),
+        bg_color=body.get("bg_color"),
+        fg_color=body.get("fg_color"),
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return success_response(data=_dict(row), message="新增成功")
+
+
+@router.put("/biz/dict-items/{item_id}", tags=["Biz"], summary="修改字典项", dependencies=[Depends(require_perm("project.config.manage"))])
+def update_dict_item(
+    item_id: int,
+    body: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = db.query(SysDictItem).filter(SysDictItem.id == item_id).first()
+    if not row:
+        return fail_response(message="字典项不存在", code=4004)
+    for k in ("label", "value", "sort", "status", "remark", "bg_color", "fg_color"):
+        if k in body:
+            setattr(row, k, body[k])
+    db.commit()
+    return success_response(data=_dict(row), message="修改成功")
+
+
+@router.delete("/biz/dict-items/{item_id}", tags=["Biz"], summary="删除字典项", dependencies=[Depends(require_perm("project.config.manage"))])
+def delete_dict_item(
+    item_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+):
+    row = db.query(SysDictItem).filter(SysDictItem.id == item_id).first()
+    if not row:
+        return fail_response(message="字典项不存在", code=4004)
+    db.delete(row)
+    db.commit()
+    return success_response(message="已删除")
+
+
+# ---------------------------------------------------------------------------
+# 下拉选项聚合：字典 + 实际数据里的去重值
+# ---------------------------------------------------------------------------
+@router.get("/biz/options", tags=["Biz"], summary="下拉选项集合")
+def options(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    def dict_values(code: str) -> List[str]:
+        return [
+            r.label
+            for r in db.query(SysDictItem)
+            .filter(SysDictItem.dict_code == code, SysDictItem.status == 1)
+            .order_by(SysDictItem.sort)
+            .all()
+        ]
+
+    def distinct(col, limit=200) -> List[str]:
+        rows = db.query(col).filter(col.isnot(None)).distinct().limit(limit).all()
+        return sorted({r[0] for r in rows if r[0]})
+
+    # 已废弃的项目不出现在任何下拉里（其它地方查不到）
+    active_names = [
+        r[0]
+        for r in db.query(BizProject.name)
+        .filter(BizProject.name.isnot(None))
+        .filter((BizProject.status.is_(None)) | (BizProject.status != "已废弃"))
+        .all()
+        if r[0]
+    ]
+    projects = sorted(set(active_names)) or distinct(BizDaily.project)
+
+    # 字典项配色：{ 字典code: { label: {bg, fg} } }
+    color_rows = (
+        db.query(SysDictItem)
+        .filter(SysDictItem.status == 1)
+        .filter((SysDictItem.bg_color.isnot(None)) | (SysDictItem.fg_color.isnot(None)))
+        .all()
+    )
+    # 字典 code -> 下拉 key 的别名（前端用的是复数 key）
+    DICT_TO_OPTION_KEY = {
+        "work_type": "workTypes",
+        "difficulty": "difficulties",
+        "urgency": "urgencies",
+        "rest_type": "restTypes",
+        "plan_category": "planCategories",
+        "plan_result": "planResults",
+        "issue_status": "issueStatus",
+        "issue_severity": "issueSeverities",
+        "issue_category": "issueCategories",
+        "project_status": "projectStatus",
+        "maintain_status": "maintainStatus",
+    }
+    colors: Dict[str, Dict[str, Dict[str, str]]] = {}
+    for r in color_rows:
+        item = {"bg": r.bg_color or "", "fg": r.fg_color or ""}
+        colors.setdefault(r.dict_code, {})[r.label] = item
+        alias = DICT_TO_OPTION_KEY.get(r.dict_code)
+        if alias:
+            colors.setdefault(alias, {})[r.label] = item
+    return success_response(
+        data={
+            "projects": projects,
+            "_colors": colors,
+            "workTypes": dict_values("work_type")
+            or ["维护任务", "新增需求", "需求变更", "bug修复", "学习", "文档编辑", "会议", "其他"],
+            "difficulties": dict_values("difficulty") or ["简单", "一般", "困难", "从零开始"],
+            "urgencies": dict_values("urgency") or ["低", "中", "高"],
+            "restTypes": dict_values("rest_type")
+            or [
+                "双休", "单休", "请假", "请假一天", "请假半天", "请假4小时", "请假2小时", "请假1小时",
+                "元旦放假", "过年放假", "法定放假", "工会团建(一天)", "工会团建(半天)", "工会团建(2小时)",
+                "提前下班2小时", "外出4小时", "外出小时", "补班",
+            ],
+            "planCategories": dict_values("plan_category") or ["学习计划", "工作计划", "个人计划"],
+            "planResults": dict_values("plan_result") or ["未开始", "进行中", "完成", "放弃"],
+            "issueStatus": dict_values("issue_status")
+            or ["待处理", "处理中", "已解决", "已关闭", "重复"],
+            "issueSeverities": dict_values("issue_severity") or ["致命", "严重", "一般", "轻微"],
+            "issueCategories": dict_values("issue_category")
+            or ["功能", "性能", "界面", "数据", "安全", "其他"],
+            "projectStatus": dict_values("project_status") or ["规划中", "进行中", "已完成", "暂停"],
+            "maintainStatus": dict_values("maintain_status") or ["维护中", "暂停", "已归档"],
+            "ledgerCategories": dict_values("ledger_category")
+            or ["缺失功能", "功能优化", "技术债", "已知问题", "风险", "文档缺失"],
+            "ledgerSources": dict_values("ledger_source")
+            or ["自测", "客户反馈", "评审", "复盘", "领导安排"],
+            "ledgerStatus": dict_values("ledger_status") or ["待处理", "处理中", "已完成", "已搁置"],
+            "ledgerPriorities": dict_values("ledger_priority") or ["高", "中", "低"],
+            "ledgerOwners": [
+                r[0] for r in db.query(User.real_name).filter(User.real_name.isnot(None)).distinct().all() if r[0]
+            ] or ["刘世豪"],
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# 统计
+# ---------------------------------------------------------------------------
+@router.get("/biz/stats/work", tags=["Biz"], summary="工作统计", dependencies=[Depends(require_perm("work.stats.view"))])
+def work_stats(
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    group_by: str = "project",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    q = db.query(BizDaily)
+    if date_from:
+        q = q.filter(BizDaily.work_date >= date.fromisoformat(date_from[:10]))
+    if date_to:
+        q = q.filter(BizDaily.work_date <= date.fromisoformat(date_to[:10]))
+    if getattr(current_user, "username", "") != "admin":
+        q = q.filter(BizDaily.user_id == current_user.id)
+
+    rows = q.all()
+    total_actual = round(sum(r.actual_hours or 0 for r in rows), 2)
+    total_rest = round(sum(r.rest_hours or 0 for r in rows), 2)
+
+    field_map = {
+        "project": BizDaily.project,
+        "workType": BizDaily.work_type,
+        "work_type": BizDaily.work_type,
+        "difficulty": BizDaily.difficulty,
+        "urgency": BizDaily.urgency,
+        "user": BizDaily.user_name,
+    }
+    # 纯休息行（只要有休息、没有工作类型、没有工作内容）不参与工作维度统计
+    work_rows = [
+        r
+        for r in rows
+        if not (
+            (r.rest_type or (r.rest_hours or 0) > 0)
+            and not (r.work_type or "").strip()
+            and not (r.content or "").strip()
+        )
+    ]
+
+    groups: List[Dict[str, Any]] = []
+    col = field_map.get(group_by, BizDaily.project)
+    bucket: Dict[str, Dict[str, float]] = {}
+    for r in work_rows:
+        key = getattr(r, col.key if hasattr(col, "key") else "project") or "未填写"
+        key = str(key).strip()
+        if key in ("", "未填写", "未填", "未分类"):
+            continue
+        b = bucket.setdefault(key, {"actual": 0.0, "count": 0})
+        b["actual"] += r.actual_hours or 0
+        b["count"] += 1
+    for k, v in sorted(bucket.items(), key=lambda x: -x[1]["actual"]):
+        groups.append(
+            {"name": k, "actual": round(v["actual"], 2), "count": v["count"]}
+        )
+
+    # 按工作类型（固定维度，方便前端做「类型分布」）
+    type_bucket: Dict[str, Dict[str, float]] = {}
+    for r in work_rows:
+        key = (r.work_type or "未填写").strip() or "未填写"
+        b = type_bucket.setdefault(key, {"actual": 0.0, "count": 0})
+        b["actual"] += r.actual_hours or 0
+        b["count"] += 1
+    by_type = [
+        {
+            "name": k,
+            "hours": round(v["actual"], 2),
+            "count": int(v["count"]),
+            "percent": round(v["count"] * 100 / len(work_rows), 1) if work_rows else 0,
+        }
+        for k, v in sorted(type_bucket.items(), key=lambda x: -x[1]["count"])
+    ]
+
+    by_day: Dict[str, float] = {}
+    for r in rows:
+        if r.work_date:
+            k = r.work_date.strftime("%Y-%m-%d")
+            by_day[k] = round(by_day.get(k, 0) + (r.actual_hours or 0), 2)
+
+    by_month: Dict[str, float] = {}
+    for r in rows:
+        if r.work_date:
+            k = r.work_date.strftime("%Y-%m")
+            by_month[k] = round(by_month.get(k, 0) + (r.actual_hours or 0), 2)
+
+    return success_response(
+        data={
+            "total": {
+                "records": len(rows),
+                "actualHours": total_actual,
+                "restHours": total_rest,
+                "avgPerRecord": round(total_actual / len(rows), 2) if rows else 0,
+            },
+            "groups": groups,
+            "byType": by_type,
+            "byDay": [{"day": k, "hours": v} for k, v in sorted(by_day.items())],
+            "byMonth": [{"month": k, "hours": v} for k, v in sorted(by_month.items())],
+        }
+    )
+
+
+@router.get("/biz/stats/overview", tags=["Biz"], summary="全局看板", dependencies=[Depends(require_perm("work.stats.view"))])
+def overview(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    today = date.today()
+    month_start = today.replace(day=1)
+
+    def count(model, *conds):
+        q = db.query(func.count(model.id))
+        for c in conds:
+            q = q.filter(c)
+        return q.scalar() or 0
+
+    month_hours = (
+        db.query(func.coalesce(func.sum(BizDaily.actual_hours), 0))
+        .filter(BizDaily.work_date >= month_start)
+        .scalar()
+        or 0
+    )
+
+    return success_response(
+        data={
+            "projects": count(BizProject),
+            "projectsActive": count(BizProject, BizProject.status == "进行中"),
+            "maintains": count(BizMaintain),
+            "issuesOpen": count(BizIssue, BizIssue.status.in_(["待处理", "处理中"])),
+            "issuesTotal": count(BizIssue),
+            "plansThisYear": count(BizPlan, BizPlan.year == today.year),
+            "plansDone": count(BizPlan, BizPlan.year == today.year, BizPlan.result == "完成"),
+            "studyHours": round(
+                db.query(func.coalesce(func.sum(BizStudy.hours), 0)).scalar() or 0, 2
+            ),
+            "monthHours": round(float(month_hours), 2),
+            "dailyRecords": count(BizDaily),
+            "users": count(User),
+        }
+    )
+
+
+@router.get("/biz/stats/plan", tags=["Biz"], summary="年度计划统计", dependencies=[Depends(require_perm("work.stats.view"))])
+def plan_stats(
+    year: int = Query(default=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if not year:
+        year = date.today().year
+    rows = db.query(BizPlan).filter(BizPlan.year == year).all()
+    by_month: Dict[int, Dict[str, int]] = {}
+    by_category: Dict[str, Dict[str, int]] = {}
+    by_result: Dict[str, int] = {}
+    for r in rows:
+        m = by_month.setdefault(r.month or 0, {"total": 0, "done": 0})
+        m["total"] += 1
+        m["done"] += 1 if r.result == "完成" else 0
+        c = by_category.setdefault(r.category or "未分类", {"total": 0, "done": 0})
+        c["total"] += 1
+        c["done"] += 1 if r.result == "完成" else 0
+        by_result[r.result or "未开始"] = by_result.get(r.result or "未开始", 0) + 1
+
+    total = len(rows)
+    done = by_result.get("完成", 0)
+    return success_response(
+        data={
+            "year": year,
+            "total": total,
+            "done": done,
+            "rate": round(done / total * 100, 1) if total else 0,
+            "byMonth": [
+                {"month": k, "total": v["total"], "done": v["done"]}
+                for k, v in sorted(by_month.items())
+            ],
+            "byCategory": [
+                {"name": k, "total": v["total"], "done": v["done"]} for k, v in by_category.items()
+            ],
+            "byResult": [{"name": k, "value": v} for k, v in by_result.items()],
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# 系统管理：菜单树 / 用户改密
+# ---------------------------------------------------------------------------
+@router.get("/admin/menus/tree", tags=["Admin"], summary="菜单树", dependencies=[Depends(require_perm("system.menu.view"))])
+def menu_tree(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    rows = db.query(Menu).order_by(Menu.sort_order, Menu.id).all()
+    nodes = {r.id: {**_dict(r), "children": []} for r in rows}
+    roots = []
+    for r in rows:
+        node = nodes[r.id]
+        if r.pid and r.pid in nodes:
+            nodes[r.pid]["children"].append(node)
+        else:
+            roots.append(node)
+    return success_response(data=roots)
+
+
+@router.post("/admin/users/{user_id}/password", tags=["Admin"], summary="重置密码", dependencies=[Depends(require_perm("system.user.resetPwd"))])
+def reset_password(
+    user_id: int,
+    body: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = db.query(User).filter(User.id == user_id).first()
+    if not row:
+        return fail_response(message="用户不存在", code=4004)
+    pwd = body.get("password") or "123456"
+    row.password = get_password_hash(pwd)
+    db.commit()
+    return success_response(message="密码已重置")
+
+
+
+
+# ---------------------------------------------------------------------------
+# 权限管理：权限树 / 角色授权
+# ---------------------------------------------------------------------------
+@router.get(
+    "/admin/permissions/tree",
+    tags=["Admin"],
+    summary="权限树",
+    dependencies=[Depends(require_perm("system.role.view"))],
+)
+def permission_tree():
+    from app.core.perms import tree_with_counts
+
+    return success_response(data=tree_with_counts())
+
+
+@router.get(
+    "/admin/roles/{role_id}/permissions",
+    tags=["Admin"],
+    summary="角色已授权限码",
+    dependencies=[Depends(require_perm("system.role.view"))],
+)
+def get_role_permissions(
+    role_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    role = db.query(Role).filter(Role.id == role_id).first()
+    if not role:
+        return fail_response(message="角色不存在", code=4004)
+    codes = role.permissions if isinstance(role.permissions, list) else []
+    return success_response(data={"roleId": role_id, "roleCode": role.role_code, "codes": codes})
+
+
+@router.put(
+    "/admin/roles/{role_id}/permissions",
+    tags=["Admin"],
+    summary="保存角色权限",
+    dependencies=[Depends(require_perm("system.role.assign"))],
+)
+def set_role_permissions(
+    role_id: int,
+    body: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.core.perms import ALL_CODES
+
+    role = db.query(Role).filter(Role.id == role_id).first()
+    if not role:
+        return fail_response(message="角色不存在", code=4004)
+    raw = body.get("codes") or []
+    codes = sorted({c for c in raw if c in ALL_CODES})
+    role.permissions = codes
+    db.commit()
+    return success_response(data={"roleId": role_id, "codes": codes}, message="权限已保存")
+
+
+
+
+# ---------------------------------------------------------------------------
+# 系统管理：关联选项 / 树 / 成员
+# ---------------------------------------------------------------------------
+@router.get("/admin/options", tags=["Admin"], summary="角色/部门/用户下拉")
+def admin_options(
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+):
+    roles = db.query(Role).order_by(Role.id).all()
+    depts = db.query(Department).order_by(Department.sort_order, Department.id).all()
+    users = db.query(User).order_by(User.id).all()
+    menus = db.query(Menu).order_by(Menu.sort_order, Menu.id).all()
+    return success_response(
+        data={
+            "roles": [{"label": r.role_name, "value": r.id, "code": r.role_code} for r in roles],
+            "depts": [{"label": d.dept_name, "value": d.id} for d in depts],
+            "users": [
+                {"label": f"{u.real_name or u.username}（{u.username}）", "value": u.id}
+                for u in users
+            ],
+            "menus": [{"label": m.name, "value": m.id} for m in menus],
+        }
+    )
+
+
+@router.get("/admin/depts/tree", tags=["Admin"], summary="部门树")
+def dept_tree(
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+):
+    rows = db.query(Department).order_by(Department.sort_order, Department.id).all()
+    counts = dict(db.query(User.dept_id, func.count(User.id)).group_by(User.dept_id).all())
+    nodes = {}
+    for d in rows:
+        item = _dict(d)
+        item["userCount"] = counts.get(d.id, 0)
+        item["children"] = []
+        nodes[d.id] = item
+    roots = []
+    for d in rows:
+        node = nodes[d.id]
+        if d.parent_id and d.parent_id in nodes:
+            nodes[d.parent_id]["children"].append(node)
+        else:
+            roots.append(node)
+    return success_response(data=roots)
+
+
+@router.get("/admin/roles/{role_id}/users", tags=["Admin"], summary="角色下的用户")
+def role_users(
+    role_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rows = db.query(User).filter(User.role_id == role_id).order_by(User.id).all()
+    return success_response(
+        data=[
+            {
+                "id": u.id,
+                "username": u.username,
+                "realName": u.real_name,
+                "email": u.email,
+                "status": u.status,
+            }
+            for u in rows
+        ]
+    )
+
+
+@router.get("/admin/depts/{dept_id}/users", tags=["Admin"], summary="部门下的用户")
+def dept_users(
+    dept_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rows = db.query(User).filter(User.dept_id == dept_id).order_by(User.id).all()
+    return success_response(
+        data=[
+            {
+                "id": u.id,
+                "username": u.username,
+                "realName": u.real_name,
+                "position": u.position,
+                "status": u.status,
+            }
+            for u in rows
+        ]
+    )
+
+
+# ---------------------------------------------------------------------------
+# 通用 CRUD 放在最后注册：/biz/{entity} 会吞掉后面的具体路径
+# ---------------------------------------------------------------------------
+_register('biz', BIZ_ENTITIES, 'Biz')
+_register('admin', ADMIN_ENTITIES, 'Admin')

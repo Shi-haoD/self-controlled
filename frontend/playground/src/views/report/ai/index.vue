@@ -1,0 +1,948 @@
+<script lang="ts" setup>
+import { computed, onMounted, ref, watch } from 'vue';
+
+import { message } from 'ant-design-vue';
+
+import ModelPicker from '#/components/model-picker/index.vue';
+import { requestClient } from '#/api/request';
+import { pptApi } from '#/api/ppt';
+import { reportApi } from '#/api/report';
+
+const today = new Date();
+/** 本地时区的 YYYY-MM-DD（避免 toISOString 的 UTC 偏移） */
+const fmt = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+const type = ref('monthly');
+const start = ref(fmt(new Date(today.getFullYear(), today.getMonth(), 1)));
+const end = ref(fmt(today));
+const extra = ref('');
+const loading = ref(false);
+const result = ref<any>(null);
+
+/* ---------------- 企微周报 ---------------- */
+const weeklyOpen = ref(false);
+const weeklyLoading = ref(false);
+const weeklyText = ref('');
+const weeklyPeriod = ref('');
+const weeklyByAI = ref(false);
+const weeklyAiError = ref('');
+const weeklySteps = ref<any[]>([]);
+const weeklyFormat = ref<'docx' | 'md' | 'pdf' | 'pptx'>('md');
+
+/* ---------------- 任务执行过程 ---------------- */
+const steps = ref<any[]>([]);
+const taskStatus = ref('');
+const format = ref<'docx' | 'md' | 'pdf' | 'pptx'>('md');
+const think = ref(false); // 深度思考（推理模型会先思考，慢）
+const FORMATS = [
+  { value: 'md', label: 'Markdown' },
+  { value: 'docx', label: 'Word' },
+  { value: 'pptx', label: 'PPT' },
+  { value: 'pdf', label: 'PDF' },
+];
+const stepTimer = ref<any>(null);
+
+/* ---------------- PPT 模板 / 数据集（生成格式选 PPT 时才用） ---------------- */
+const pptTemplates = ref<any[]>([]);
+const pptTemplateId = ref<any>(undefined);
+const dsList = ref<any[]>([]);
+const dsSel = ref<string[]>(['daily_work', 'daily_by_project']);
+const pptUploading = ref(false);
+const pptOut = ref<any>(null);
+
+async function loadPptMeta() {
+  try {
+    const r: any = await requestClient.get('/biz/pptTemplates', { params: { page: 1, pageSize: 100 } });
+    const body = r?.data ?? r;
+    pptTemplates.value = body?.items ?? body?.rows ?? (Array.isArray(body) ? body : []);
+  } catch {
+    pptTemplates.value = [];
+  }
+  try {
+    const d: any = await pptApi.datasets();
+    dsList.value = Array.isArray(d) ? d : (d?.data ?? []);
+  } catch {
+    dsList.value = [];
+  }
+}
+
+async function uploadPptTemplate(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  pptUploading.value = true;
+  try {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('name', file.name.replace(/\.[^.]+$/, ''));
+    const r: any = await requestClient.post('/ppt/templates/upload', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120_000,
+    });
+    const id = r?.data?.id ?? r?.id;
+    await loadPptMeta();
+    if (id) pptTemplateId.value = id;
+    message.success('模板已上传');
+  } catch (e: any) {
+    message.error(e?.message || '上传失败');
+  } finally {
+    pptUploading.value = false;
+    input.value = '';
+  }
+}
+
+// 执行过程步骤的展开/收起（key 形如 'r0' / 'w2'）
+const openStep = ref<Record<string, boolean>>({});
+function toggleStep(key: string) {
+  openStep.value = { ...openStep.value, [key]: !openStep.value[key] };
+}
+
+const stepIcon = (s: string) =>
+  s === 'error' ? '✕' : s === 'warn' ? '!' : s === 'run' ? '◐' : '✓';
+const stepClass = (s: string) =>
+  s === 'error'
+    ? 'text-rose-600'
+    : s === 'warn'
+      ? 'text-amber-600'
+      : s === 'run'
+        ? 'text-blue-600 animate-pulse'
+        : 'text-emerald-600';
+
+function stopPoll() {
+  if (stepTimer.value) {
+    clearInterval(stepTimer.value);
+    stepTimer.value = null;
+  }
+}
+
+/** 轮询任务，onStep 每轮回调，onDone 拿到结果 */
+async function pollTask(
+  id: string,
+  target: typeof steps,
+  onDone: (d: any) => void,
+  onFail?: (msg: string) => void,
+) {
+  stopPoll();
+  return new Promise<void>((resolve) => {
+    stepTimer.value = setInterval(async () => {
+      try {
+        const d: any = await reportApi.taskGet(id);
+        if (d?.steps) target.value = d.steps;
+        taskStatus.value = d?.status || '';
+        if (d?.status === 'done') {
+          stopPoll();
+          taskStatus.value = 'done';
+          target.value = d.steps || target.value;
+          onDone(d);
+          resolve();
+        } else if (d?.status === 'error' || d?.status === 'missing') {
+          stopPoll();
+          taskStatus.value = 'error';
+          onFail?.(d?.error || '生成失败');
+          resolve();
+        }
+      } catch {
+        /* 网络抖动继续轮询 */
+      }
+    }, 800);
+  });
+}
+
+async function genWeekly() {
+  if (!model.value) {
+    message.warning('请先选择模型');
+    void import('vue').then(({ nextTick }) => nextTick());
+  }
+  weeklyOpen.value = true;
+  weeklyLoading.value = true;
+  weeklySteps.value = [];
+  weeklyText.value = '';
+  weeklyByAI.value = false;
+  weeklyAiError.value = '';
+  try {
+    const r: any = await reportApi.taskStart({
+      mode: 'wecom',
+      providerId: providerId.value || undefined,
+      model: model.value || undefined,
+      format: weeklyFormat.value,
+      think: think.value ? 1 : 0,
+    });
+    await pollTask(
+      r.id,
+      weeklySteps,
+      (d) => {
+        weeklyText.value = d.content || '';
+        weeklyPeriod.value = d.period || '';
+        weeklyByAI.value = !!d.aiUsed;
+        message.success(`已生成（${d.period || ''}）${d.aiUsed ? ' · AI 润色' : ''}`);
+        if (weeklyFormat.value !== 'md' && weeklyText.value) {
+          void exportText(weeklyFormat.value, weeklyText.value, '企微周报 ' + (d.period || ''));
+        }
+      },
+      (m) => {
+        weeklyAiError.value = m;
+        message.error(m);
+      },
+    );
+  } catch (e: any) {
+    message.error(e?.response?.data?.message || '生成失败');
+  } finally {
+    weeklyLoading.value = false;
+  }
+}
+
+/** 把纯文本或 markdown 按所选格式导出 */
+async function exportText(f: 'docx' | 'pdf' | 'pptx', text: string, title: string) {
+  try {
+    await reportApi.exportReport({ format: f, template: template.value, title, markdown: text });
+    message.success(`已导出 ${f.toUpperCase()}`);
+  } catch (e: any) {
+    message.error(e?.message || '导出失败');
+  }
+}
+
+async function copyWeekly() {
+  try {
+    await navigator.clipboard.writeText(weeklyText.value);
+    message.success('已复制，可直接粘到企业微信');
+  } catch {
+    message.error('复制失败，请手动全选复制');
+  }
+}
+const digest = computed(() => result.value?.digest || {});
+
+/** 按报告类型给出默认区间：述职/年终 = 整年不跨年 */
+function rangeOf(k: string): [string, string] {
+  const now = new Date();
+  const y = now.getFullYear();
+  if (k === 'weekly') {
+    const dow = (now.getDay() + 6) % 7; // 周一=0
+    const mon = new Date(y, now.getMonth(), now.getDate() - dow);
+    const sun = new Date(mon.getFullYear(), mon.getMonth(), mon.getDate() + 6);
+    return [fmt(mon), fmt(sun)];
+  }
+  if (k === 'monthly') {
+    const first = new Date(y, now.getMonth(), 1);
+    const last = new Date(y, now.getMonth() + 1, 0);
+    return [fmt(first), fmt(last)];
+  }
+  // 年终总结 / 述职：本年 1/1 - 12/31，固定整年
+  return [`${y}-01-01`, `${y}-12-31`];
+}
+
+function applyTypeRange(k: string) {
+  const [a, b] = rangeOf(k);
+  start.value = a;
+  end.value = b;
+}
+
+watch(type, (k) => applyTypeRange(k));
+
+const providerId = ref<number | null>(null);
+const model = ref('');
+
+const modelLabel = computed(() => model.value || '默认模型（后端配置）');
+
+const types = [
+  { key: 'weekly', label: '周报' },
+  { key: 'monthly', label: '月报' },
+  { key: 'yearly', label: '年终总结' },
+  { key: '述职', label: '述职报告' },
+];
+
+/** 极简 Markdown -> HTML（标题/列表/粗体/段落） */
+function md2html(md: string) {
+  const esc = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const lines = (md || '').split('\n');
+  const out: string[] = [];
+  let inList = false;
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (/^###\s+/.test(line)) {
+      if (inList) { out.push('</ul>'); inList = false; }
+      out.push(`<h3>${esc(line.replace(/^###\s+/, ''))}</h3>`);
+    } else if (/^##\s+/.test(line)) {
+      if (inList) { out.push('</ul>'); inList = false; }
+      out.push(`<h2>${esc(line.replace(/^##\s+/, ''))}</h2>`);
+    } else if (/^#\s+/.test(line)) {
+      if (inList) { out.push('</ul>'); inList = false; }
+      out.push(`<h1>${esc(line.replace(/^#\s+/, ''))}</h1>`);
+    } else if (/^[-*]\s+/.test(line)) {
+      if (!inList) { out.push('<ul>'); inList = true; }
+      out.push(`<li>${esc(line.replace(/^[-*]\s+/, ''))}</li>`);
+    } else if (line === '') {
+      if (inList) { out.push('</ul>'); inList = false; }
+    } else {
+      if (inList) { out.push('</ul>'); inList = false; }
+      out.push(`<p>${esc(line)}</p>`);
+    }
+  }
+  if (inList) out.push('</ul>');
+  return out
+    .join('\n')
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+}
+
+const html = computed(() => md2html(result.value?.markdown || ''));
+const rightTab = ref<'steps' | 'preview'>('steps');
+const previewFmt = ref<'docx' | 'md' | 'pdf' | 'pptx'>('md');
+const editMode = ref(false);
+const editMd = ref('');
+
+function switchFmt(f: 'docx' | 'md' | 'pdf' | 'pptx') {
+  previewFmt.value = f;
+}
+
+function applyEdit() {
+  if (result.value) result.value.markdown = editMd.value;
+}
+
+async function saveToPpt() {
+  if (!result.value?.markdown) return;
+  try {
+    const r: any = await requestClient.post('/report/save-doc', {
+      title: `${type.value}报告 ${result.value.period || ''}`.trim(),
+      markdown: result.value.markdown,
+      period: result.value.period,
+    });
+    message.success(`已保存到「我的 PPT」：${r?.name || ''}（${r?.slideCount || 0} 页）`);
+  } catch (e: any) {
+    message.error('保存失败：' + (e?.message || '未知错误'));
+  }
+}
+
+/** 导出模板 */
+const template = ref<'color' | 'formal' | 'simple'>('simple');
+const templates = [
+  { value: 'simple', label: '简约（无封面）' },
+  { value: 'formal', label: '正式（含封面）' },
+  { value: 'color', label: '彩色（含封面）' },
+];
+const exporting = ref('');
+
+async function doExport(format: 'docx' | 'pdf' | 'pptx') {
+  if (!result.value) return;
+  exporting.value = format;
+  try {
+    await reportApi.exportReport({
+      format,
+      template: template.value,
+      title: `${type.value}报告 ${result.value.period}`,
+      markdown: result.value.markdown || '',
+    });
+    message.success(`已导出 ${format.toUpperCase()}`);
+  } catch (e: any) {
+    message.error(e?.message || '导出失败');
+  } finally {
+    exporting.value = '';
+  }
+}
+
+async function generate() {
+  if (!model.value) {
+    message.warning('请先选择模型');
+    return;
+  }
+  loading.value = true;
+  steps.value = [];
+  result.value = null;
+  pptOut.value = null;
+  taskStatus.value = 'running';
+
+  // 选了 PPT：走「按模板 + 数据集生成 PPT」的任务
+  if (format.value === 'pptx') {
+    try {
+      const r: any = await pptApi.genStart({
+        title: `${type.value}报告 ${end.value}`,
+        templateId: pptTemplateId.value || undefined,
+        datasets: dsSel.value,
+        start: start.value,
+        end: end.value,
+        extra: extra.value,
+        providerId: providerId.value || undefined,
+        model: model.value || undefined,
+      });
+      await pollTask(
+        r.id,
+        steps,
+        (d) => {
+          result.value = {
+            type: type.value,
+            period: d.period,
+            markdown: d.content,
+            aiUsed: d.aiUsed,
+            digest: d.brief || {},
+          };
+          pptOut.value = d.output || null;
+          rightTab.value = 'preview';
+          message.success(`PPT 已生成${d.output?.pageCount ? `（${d.output.pageCount} 页）` : ''}`);
+        },
+        (m) => message.error(m),
+      );
+    } catch (e: any) {
+      message.error(e?.response?.data?.message || '生成失败');
+    } finally {
+      loading.value = false;
+    }
+    return;
+  }
+
+  try {
+    const r: any = await reportApi.taskStart({
+      mode: 'report',
+      type: type.value,
+      start: start.value,
+      end: end.value,
+      extra: extra.value,
+      providerId: providerId.value || undefined,
+      model: model.value || undefined,
+      format: format.value,
+      think: think.value ? 1 : 0,
+    });
+    await pollTask(
+      r.id,
+      steps,
+      (d) => {
+        result.value = {
+          type: type.value,
+          period: d.period,
+          markdown: d.content,
+          aiUsed: d.aiUsed,
+          digest: d.brief || {},
+        };
+        editMd.value = d.content || '';
+        previewFmt.value = format.value;
+        rightTab.value = 'preview';
+        message.success(d.aiUsed ? 'AI 已生成' : 'AI 不可用，已用数据模板生成');
+        if (format.value !== 'md' && d.content) {
+          void exportText(format.value, d.content, `${type.value}报告 ${d.period || ''}`);
+        }
+      },
+      (m) => message.error(m),
+    );
+  } catch (e: any) {
+    message.error(e?.response?.data?.message || '生成失败');
+  } finally {
+    loading.value = false;
+  }
+}
+
+/** 打开打印窗口：A4 样式，直接"另存为 PDF" */
+function printPdf() {
+  if (!result.value) return;
+  const title = `${type.value}报告 ${result.value.period}`;
+  const w = window.open('', '_blank');
+  if (!w) return;
+  w.document.write(`
+    <html><head><meta charset="utf-8"><title>${title}</title>
+    <style>
+      @page { size: A4; margin: 18mm 16mm; }
+      body{font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#0f172a;line-height:1.75;font-size:14px}
+      h1{font-size:22px;border-bottom:2px solid #2b6cf6;padding-bottom:8px;margin:0 0 16px}
+      h2{font-size:16px;margin:18px 0 8px;color:#1e293b}
+      h3{font-size:14px;margin:12px 0 6px}
+      ul{margin:6px 0 6px 20px;padding:0}
+      li{margin:3px 0}
+      .meta{color:#64748b;font-size:12px;margin-bottom:18px}
+      .kpi{display:flex;gap:12px;margin:12px 0 18px}
+      .kpi div{flex:1;border:1px solid #e2e8f0;border-radius:8px;padding:8px;text-align:center}
+      .kpi b{display:block;font-size:18px;color:#2b6cf6}
+      .kpi span{font-size:11px;color:#64748b}
+    </style></head><body>
+    <h1>${title}</h1>
+    <div class="meta">生成时间：${new Date().toLocaleString('zh-CN')} · 数据区间 ${result.value.period}${result.value.aiUsed ? ' · AI 撰写' : ' · 数据模板'}</div>
+    <div class="kpi">
+      <div><b>${digest.value.records ?? 0}</b><span>工作记录</span></div>
+      <div><b>${digest.value.actualHours ?? 0}h</b><span>实际工时</span></div>
+      <div><b>${digest.value.issues?.open ?? 0}</b><span>未关闭问题</span></div>
+      <div><b>${digest.value.study?.hours ?? 0}h</b><span>学习时长</span></div>
+    </div>
+    ${html.value}
+    </body></html>`);
+  w.document.close();
+  w.focus();
+  setTimeout(() => w.print(), 500);
+}
+
+function downloadMd() {
+  if (!result.value) return;
+  const blob = new Blob([result.value.markdown], { type: 'text/markdown;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${type.value}报告-${result.value.period}.md`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+async function copyMd() {
+  if (!result.value) return;
+  await navigator.clipboard.writeText(result.value.markdown);
+  message.success('已复制到剪贴板');
+}
+
+onMounted(() => {
+  applyTypeRange(type.value);
+  void loadPptMeta();
+});
+</script>
+
+<template>
+  <div class="flex h-full gap-3 p-3">
+    <!-- 左侧配置 -->
+    <div class="w-[360px] shrink-0 space-y-3">
+      <div class="rounded-lg border bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
+        <h3 class="mb-3 text-sm font-medium">生成设置</h3>
+
+        <label class="mb-1 block text-xs text-gray-500">报告类型</label>
+        <div class="mb-3 flex items-stretch gap-1">
+          <button
+            v-for="t in types"
+            :key="t.key"
+            class="flex-1 rounded px-1 py-1.5 text-xs"
+            :class="type === t.key ? 'bg-primary text-white' : 'border dark:border-gray-600'"
+            @click="type = t.key"
+          >
+            {{ t.label }}
+          </button>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2">
+          <div>
+            <label class="mb-1 block text-xs text-gray-500">开始</label>
+            <input
+              v-model="start"
+              type="date"
+              class="w-full rounded border bg-transparent p-1.5 text-xs dark:border-gray-600"
+            />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs text-gray-500">结束</label>
+            <input
+              v-model="end"
+              type="date"
+              class="w-full rounded border bg-transparent p-1.5 text-xs dark:border-gray-600"
+            />
+          </div>
+        </div>
+
+        <div class="mt-1 text-[11px] text-gray-400">
+          区间：{{ start }} ~ {{ end }}
+          <span v-if="type === '述职' || type === 'yearly'" class="ml-1 text-amber-600">整年，不跨年</span>
+        </div>
+
+        <label class="mb-1 mt-3 block text-xs text-gray-500">模型（谁写）</label>
+        <ModelPicker v-model:provider-id="providerId" v-model:model="model" placeholder="选择模型（必选）" auto-default />
+        <div class="mt-1 text-[11px] text-gray-400">
+          当前：{{ modelLabel }}<span v-if="providerId"> · 服务商 #{{ providerId }}</span>
+        </div>
+
+        <label class="mb-1 mt-3 block text-xs text-gray-500">补充要求（可选）</label>
+        <textarea
+          v-model="extra"
+          rows="3"
+          class="w-full resize-none rounded border bg-transparent p-2 text-xs dark:border-gray-600"
+          placeholder="例如：重点突出 AI 能力和项目管理；语气正式；面向部门领导"
+        ></textarea>
+
+        <!-- 选 PPT 格式时，才需要模板与数据集 -->
+        <template v-if="format === 'pptx'">
+          <div class="mb-1 mt-3 flex items-center justify-between">
+            <span class="text-xs text-gray-500">PPT 模板</span>
+            <label class="cursor-pointer text-[11px] text-primary hover:underline">
+              {{ pptUploading ? '上传中…' : '上传模板' }}
+              <input
+                type="file"
+                accept=".pptx,.docx,.pdf"
+                class="hidden"
+                @change="uploadPptTemplate"
+              />
+            </label>
+          </div>
+          <select
+            v-model="pptTemplateId"
+            class="w-full rounded border bg-transparent p-1.5 text-xs dark:border-gray-600 dark:bg-gray-900"
+          >
+            <option :value="undefined">不选则用内置版式</option>
+            <option v-for="t in pptTemplates" :key="t.id" :value="t.id">
+              {{ t.name }}（{{ t.category || t.kind || 'pptx' }}）
+            </option>
+          </select>
+
+          <div class="mb-1 mt-3 text-xs text-gray-500">数据集（可多选）</div>
+          <div class="max-h-40 space-y-1 overflow-y-auto rounded border p-2 dark:border-gray-600">
+            <label
+              v-for="d in dsList"
+              :key="d.code"
+              class="flex cursor-pointer items-start gap-1 text-[11px]"
+            >
+              <input v-model="dsSel" type="checkbox" :value="d.code" class="mt-0.5 h-3 w-3" />
+              <span>
+                <span class="text-gray-700 dark:text-gray-200">{{ d.name }}</span>
+                <span class="ml-1 text-gray-400">{{ (d.fields || []).join(' / ') }}</span>
+              </span>
+            </label>
+          </div>
+        </template>
+
+        <label class="mb-1 mt-3 block text-xs text-gray-500">生成格式</label>
+        <div class="flex flex-wrap gap-1">
+          <button
+            v-for="f in FORMATS"
+            :key="f.value"
+            class="rounded border px-2 py-1 text-xs"
+            :class="format === f.value ? 'border-primary bg-primary/10 text-primary' : 'dark:border-gray-600'"
+            @click="format = f.value as any"
+          >
+            {{ f.label }}
+          </button>
+        </div>
+        <div class="mt-1 text-[11px] text-gray-400">
+          {{ format === 'md' ? '只在页面展示，不自动导出文件' : '生成完成后自动下载该格式文件' }}
+        </div>
+        <label class="mt-2 flex cursor-pointer items-center gap-1 text-[11px] text-gray-500">
+          <input v-model="think" type="checkbox" class="h-3 w-3" />
+          深度思考（较慢，会展示模型思考过程）
+        </label>
+
+        <button
+          class="mt-3 w-full rounded bg-primary px-4 py-2 text-sm text-white disabled:opacity-50"
+          :disabled="loading"
+          @click="generate"
+        >
+          {{ loading ? '生成中…（AI 约需 10-30 秒）' : '生成报告' }}
+        </button>
+
+
+        <button
+          class="mt-2 flex w-full items-center justify-center gap-1 rounded border border-primary px-4 py-2 text-sm text-primary disabled:opacity-50 dark:border-blue-500"
+          :disabled="weeklyLoading"
+          @click="genWeekly"
+        >
+          <span v-if="weeklyLoading" class="animate-pulse">生成中…</span>
+          <span v-else>生成企微周报</span>
+        </button>
+
+        <div class="mt-3 rounded-lg border p-2 dark:border-gray-700">
+          <div class="mb-2 text-xs font-medium text-gray-500">导出（可选模板）</div>
+          <select
+            v-model="template"
+            class="mb-2 w-full rounded border bg-transparent p-1.5 text-xs dark:border-gray-600"
+          >
+            <option v-for="t in templates" :key="t.value" :value="t.value">
+              {{ t.label }}
+            </option>
+          </select>
+          <div class="flex gap-2">
+            <button
+              class="flex-1 rounded border px-2 py-1.5 text-xs disabled:opacity-40 dark:border-gray-600"
+              :disabled="!result || !!exporting"
+              @click="doExport('docx')"
+            >
+              {{ exporting === 'docx' ? '…' : 'Word' }}
+            </button>
+            <button
+              class="flex-1 rounded border px-2 py-1.5 text-xs disabled:opacity-40 dark:border-gray-600"
+              :disabled="!result || !!exporting"
+              @click="doExport('pptx')"
+            >
+              {{ exporting === 'pptx' ? '…' : 'PPT' }}
+            </button>
+            <button
+              class="flex-1 rounded border px-2 py-1.5 text-xs disabled:opacity-40 dark:border-gray-600"
+              :disabled="!result || !!exporting"
+              @click="doExport('pdf')"
+            >
+              {{ exporting === 'pdf' ? '…' : 'PDF' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div
+        v-if="result"
+        class="rounded-lg border bg-white p-4 text-xs dark:border-gray-700 dark:bg-gray-900"
+      >
+        <div class="mb-2 text-sm font-medium">数据摘要</div>
+        <div class="space-y-1 text-gray-500">
+          <div>区间：{{ result.period }}</div>
+          <div>记录：{{ digest.records }} 条</div>
+          <div>工时：{{ digest.actualHours }}h</div>
+          <div>问题：新增 {{ digest.issues?.total }}，未关闭 {{ digest.issues?.open }}</div>
+          <div>学习：{{ digest.study?.hours }}h</div>
+          <div>计划：{{ digest.plans?.done }}/{{ digest.plans?.total }} 完成</div>
+          <div class="pt-1">
+            来源：<span :class="result.aiUsed ? 'text-green-600' : 'text-orange-500'">
+              {{ result.aiUsed ? 'AI 撰写' : '数据模板' }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 企微周报 -->
+    <el-dialog v-model="weeklyOpen" title="企微周报（直接复制粘贴）" width="720px" draggable append-to-body>
+      <div class="mb-2 flex flex-wrap items-center gap-2 text-xs text-gray-400">
+        <span>统计区间：{{ weeklyPeriod || '本周' }}</span>
+        <el-tag v-if="weeklyByAI" size="small" type="success">AI 润色</el-tag>
+        <el-tag v-else-if="!weeklyLoading" size="small" type="info">按本周数据生成</el-tag>
+        <span class="ml-auto">可自行修改后再复制</span>
+      </div>
+
+      <!-- AI 执行过程 -->
+      <div class="mb-3 rounded-lg border bg-gray-50 p-2 dark:border-gray-700 dark:bg-gray-800/40">
+        <div class="mb-1 flex items-center gap-2 text-xs font-medium text-gray-500">
+          <span>AI 执行过程</span>
+          <span v-if="weeklyLoading" class="animate-pulse text-blue-600">进行中…</span>
+          <span v-else-if="weeklyText" class="text-emerald-600">已完成</span>
+          <span v-else-if="weeklyAiError" class="text-rose-600">失败</span>
+        </div>
+        <div class="max-h-56 space-y-1 overflow-auto">
+          <div
+            v-for="(s, i) in weeklySteps"
+            :key="i"
+            class="text-[11px] leading-5"
+          >
+            <div
+              class="flex items-start gap-2"
+              :class="s.detail ? 'cursor-pointer select-none hover:bg-gray-100 dark:hover:bg-gray-700/40' : ''"
+              @click="toggleStep('w' + i)"
+            >
+              <span :class="stepClass(s.state)" class="mt-0.5 w-3 shrink-0">{{ stepIcon(s.state) }}</span>
+              <span class="w-14 shrink-0 text-gray-400">{{ s.at }}</span>
+              <span class="min-w-0 flex-1 text-gray-600 dark:text-gray-300">
+                {{ s.text }}
+                <span v-if="s.detail && !openStep['w' + i]" class="text-gray-400">· {{ String(s.detail).slice(0, 40) }}…</span>
+              </span>
+              <span v-if="s.detail" class="shrink-0 text-[10px] text-gray-400">{{ openStep['w' + i] ? '收起' : '展开' }}</span>
+            </div>
+            <div
+              v-if="s.detail && openStep['w' + i]"
+              class="ml-[72px] mt-0.5 whitespace-pre-wrap break-all rounded border bg-white px-2 py-1 text-[11px] leading-5 text-gray-600 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300"
+            >{{ s.detail }}</div>
+          </div>
+          <div v-if="!weeklySteps.length" class="text-[11px] text-gray-400">等待开始…</div>
+        </div>
+      </div>
+
+      <div class="mb-2 flex items-center gap-2 text-xs">
+        <span class="text-gray-500">生成格式</span>
+        <button
+          v-for="f in FORMATS"
+          :key="f.value"
+          class="rounded border px-2 py-0.5 text-xs"
+          :class="weeklyFormat === f.value ? 'border-primary bg-primary/10 text-primary' : 'dark:border-gray-600'"
+          @click="weeklyFormat = f.value as any"
+        >
+          {{ f.label }}
+        </button>
+        <label class="ml-2 flex cursor-pointer items-center gap-1 text-[11px] text-gray-500">
+          <input v-model="think" type="checkbox" class="h-3 w-3" />
+          深度思考
+        </label>
+      </div>
+
+      <div v-if="weeklyAiError" class="mb-2 rounded bg-amber-50 px-2 py-1 text-xs text-amber-700 dark:bg-amber-900/20">
+        AI 未生效（已用规则生成）：{{ weeklyAiError }}
+      </div>
+      <textarea
+        v-model="weeklyText"
+        rows="14"
+        class="w-full resize-y rounded border bg-gray-50 p-3 text-sm leading-7 dark:border-gray-600 dark:bg-gray-800"
+        style="font-family: 'Microsoft YaHei', 'PingFang SC', sans-serif"
+        :placeholder="weeklyLoading ? 'AI 正在写…' : '点「重新生成」获取本周周报'"
+      ></textarea>
+      <template #footer>
+        <el-button size="small" @click="weeklyOpen = false">关闭</el-button>
+        <el-button size="small" @click="genWeekly" :loading="weeklyLoading">重新生成</el-button>
+        <el-button
+          v-if="weeklyFormat !== 'md'"
+          size="small"
+          @click="exportText(weeklyFormat as any, weeklyText, '企微周报 ' + weeklyPeriod)"
+        >
+          导出 {{ weeklyFormat.toUpperCase() }}
+        </el-button>
+        <el-button size="small" type="primary" @click="copyWeekly">复制</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 右侧预览 -->
+    <div class="flex min-w-0 flex-1 flex-col rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
+      <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
+        <div class="flex overflow-hidden rounded border text-xs dark:border-gray-600">
+          <button
+            class="px-3 py-1"
+            :class="rightTab === 'steps' ? 'bg-primary text-white' : 'text-gray-500'"
+            @click="rightTab = 'steps'"
+          >
+            AI 执行过程
+            <span v-if="loading" class="ml-1 animate-pulse">●</span>
+          </button>
+          <button
+            class="px-3 py-1"
+            :class="rightTab === 'preview' ? 'bg-primary text-white' : 'text-gray-500'"
+            @click="rightTab = 'preview'"
+          >
+            报告预览
+          </button>
+        </div>
+        <span v-if="result" class="text-xs text-gray-400">{{ result.period }}</span>
+        <div class="ml-auto flex gap-2">
+          <button
+            class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600"
+            :disabled="!result"
+            @click="copyMd"
+          >
+            复制
+          </button>
+          <button
+            class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600"
+            :disabled="!result"
+            @click="saveToPpt"
+          >
+            保存到我的 PPT
+          </button>
+          <button
+            class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600"
+            :disabled="!result"
+            @click="downloadMd"
+          >
+            下载 .md
+          </button>
+          <button
+            class="rounded bg-primary px-3 py-1 text-xs text-white disabled:opacity-40"
+            :disabled="!result"
+            @click="printPdf"
+          >
+            打印 / 导出 PDF
+          </button>
+          <button
+            v-if="pptOut"
+            class="rounded bg-emerald-600 px-3 py-1 text-xs text-white"
+            @click="pptApi.genDownload(pptOut.downloadUrl, pptOut.fileName)"
+          >
+            下载 PPT{{ pptOut.pageCount ? `（${pptOut.pageCount} 页）` : '' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="min-h-0 flex-1 overflow-auto p-5">
+        <!-- 执行过程 -->
+        <div v-if="rightTab === 'steps'" class="rounded-lg border bg-gray-50 p-3 dark:border-gray-700 dark:bg-gray-800/40">
+          <div class="mb-2 flex items-center gap-2 text-xs font-medium text-gray-500">
+            <span>AI 执行过程</span>
+            <span v-if="loading" class="animate-pulse text-blue-600">进行中…</span>
+            <span v-else-if="taskStatus === 'done'" class="text-emerald-600">已完成</span>
+            <span v-else-if="taskStatus === 'error'" class="text-rose-600">失败</span>
+          </div>
+          <div class="max-h-56 space-y-1 overflow-auto">
+            <div v-for="(s, i) in steps" :key="i" class="text-[11px] leading-5">
+              <div
+                class="flex items-start gap-2"
+                :class="s.detail ? 'cursor-pointer select-none hover:bg-gray-100 dark:hover:bg-gray-700/40' : ''"
+                @click="toggleStep('r' + i)"
+              >
+                <span :class="stepClass(s.state)" class="mt-0.5 w-3 shrink-0">{{ stepIcon(s.state) }}</span>
+                <span class="w-14 shrink-0 text-gray-400">{{ s.at }}</span>
+                <span class="min-w-0 flex-1 text-gray-600 dark:text-gray-300">
+                  {{ s.text }}
+                  <span v-if="s.detail && !openStep['r' + i]" class="text-gray-400">· {{ String(s.detail).slice(0, 40) }}…</span>
+                </span>
+                <span v-if="s.detail" class="shrink-0 text-[10px] text-gray-400">{{ openStep['r' + i] ? '收起' : '展开' }}</span>
+              </div>
+              <div
+                v-if="s.detail && openStep['r' + i]"
+                class="ml-[72px] mt-0.5 whitespace-pre-wrap break-all rounded border bg-white px-2 py-1 text-[11px] leading-5 text-gray-600 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300"
+              >{{ s.detail }}</div>
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-if="rightTab === 'preview' && !result"
+          class="py-20 text-center text-sm text-gray-400"
+        >
+          <template v-if="loading">AI 正在撰写，切到「AI 执行过程」看进度</template>
+          <template v-else>
+            左侧选择报告类型和时间范围，点「生成报告」<br />
+            <span class="text-xs">AI 会读取工作数据，写成周报/月报/述职，可直接打印成 PDF</span>
+          </template>
+        </div>
+        <template v-else-if="rightTab === 'preview' && result">
+          <!-- 格式切换 + 编辑/预览 -->
+          <div class="mb-3 flex flex-wrap items-center gap-2">
+            <div class="flex overflow-hidden rounded border text-xs dark:border-gray-600">
+              <button
+                v-for="f in FORMATS"
+                :key="f.value"
+                class="px-2 py-1"
+                :class="previewFmt === f.value ? 'bg-primary text-white' : 'text-gray-500'"
+                @click="switchFmt(f.value)"
+              >
+                {{ f.label }}
+              </button>
+            </div>
+            <button
+              class="rounded border px-2 py-1 text-xs dark:border-gray-600"
+              @click="editMode = !editMode"
+            >
+              {{ editMode ? '完成编辑' : '编辑内容' }}
+            </button>
+            <span v-if="!editMode" class="text-[11px] text-gray-400">点「编辑内容」可直接改，改完自动生效</span>
+            <span v-else class="text-[11px] text-amber-600">编辑中：Markdown 语法，标题用 ##</span>
+          </div>
+
+          <!-- Word / PPT / PDF：浏览器无法内嵌，给下载 + 大纲 -->
+          <div v-if="previewFmt !== 'md'" class="mb-3 rounded bg-blue-50 px-3 py-2 text-xs text-blue-700 dark:bg-blue-900/20">
+            已按 {{ previewFmt.toUpperCase() }} 生成，点右侧「打印 / 导出 PDF」或下方按钮下载；下方是它的内容大纲（可编辑）。
+            <button class="ml-2 underline" @click="exportText(previewFmt as any, result.markdown, `${result.title || '报告'} ${result.period}`)">
+              下载 {{ previewFmt.toUpperCase() }}
+            </button>
+          </div>
+
+          <textarea
+            v-if="editMode"
+            v-model="editMd"
+            class="h-[60vh] w-full resize-y rounded border p-3 font-mono text-[13px] leading-6 dark:border-gray-600 dark:bg-gray-800"
+            @input="applyEdit"
+          ></textarea>
+          <article v-else class="report-body" v-html="html"></article>
+        </template>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.report-body :deep(h1) {
+  font-size: 22px;
+  font-weight: 600;
+  margin: 0 0 16px;
+  padding-bottom: 8px;
+  border-bottom: 2px solid #2b6cf6;
+}
+.report-body :deep(h2) {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 18px 0 8px;
+}
+.report-body :deep(h3) {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 12px 0 6px;
+}
+.report-body :deep(p) {
+  margin: 6px 0;
+  line-height: 1.85;
+}
+.report-body :deep(ul) {
+  margin: 6px 0 6px 20px;
+  padding: 0;
+  list-style: disc;
+}
+.report-body :deep(li) {
+  margin: 3px 0;
+  line-height: 1.8;
+}
+</style>

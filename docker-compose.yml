@@ -1,0 +1,92 @@
+# 使用前请复制 .env.example 为 .env 并填写真实值：
+#   cp .env.example .env
+# 仓库中不包含任何真实口令、密钥或域名。
+services:
+  # PostgreSQL 数据库
+  postgres:
+    image: postgres:16-alpine
+    container_name: self_postgres
+    restart: always
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-self_controlled}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/sql/database_ddl.sql:/docker-entrypoint-initdb.d/01-init.sql
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    networks:
+      - self_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-self_controlled}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # 后端服务（连接 Docker 中的 PostgreSQL）
+  backend:
+    build:
+      context: ./backend
+      dockerfile: ../docker/backend/Dockerfile
+    container_name: self_backend
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-self_controlled}
+      JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置 JWT_SECRET（openssl rand -hex 32）}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-1440}
+      INIT_ADMIN_PASSWORD: ${INIT_ADMIN_PASSWORD:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
+      APP_ENV: ${APP_ENV:-production}
+      DEBUG: ${DEBUG:-false}
+      HOST: 0.0.0.0
+      PORT: 8000
+      LOG_LEVEL: ${LOG_LEVEL:-WARNING}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    networks:
+      - self_network
+    command: >
+      sh -c "cd /app/sql && python init_database.py && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"
+
+  # 前端服务
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: ../docker/frontend/Dockerfile
+    container_name: self_frontend
+    restart: always
+    depends_on:
+      - backend
+    environment:
+      VITE_GLOB_API_URL: ${VITE_GLOB_API_URL:-/api}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "${FRONTEND_PORT:-8080}:8080"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    networks:
+      - self_network
+
+volumes:
+  postgres_data:
+    driver: local
+
+networks:
+  self_network:
+    driver: bridge

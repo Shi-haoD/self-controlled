@@ -1,0 +1,156 @@
+
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+import logging
+import sys
+from app.core.database import init_db, engine
+from app.models.base import Base as ModelBase
+from app.api.v1 import automation, screen, connmeta, auth, user, menu, timezone, worklog, system, ai, biz, report, export, ppt, calendar, mindmap, bug, plan, apikey, project_info, custom, projlink, ai_task, dataset, prompt as prompt_api
+from app.utils.response import fail_response
+
+# 上传文件（PPT 模板 / 封面）走静态目录
+import os as _os
+from fastapi.staticfiles import StaticFiles as _StaticFiles
+
+_UPLOAD_DIR = _os.environ.get("UPLOAD_DIR", "/app/uploads")
+try:
+    _os.makedirs(_UPLOAD_DIR, exist_ok=True)
+except Exception:  # noqa: BLE001
+    pass
+
+# 配置日志
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger(__name__)
+
+# 初始化数据库表结构
+# init_db()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """启动时补齐缺失的数据表（幂等，不影响已有表）"""
+    try:
+        ModelBase.metadata.create_all(bind=engine)
+        logger.info("数据表检查/创建完成")
+        try:
+            import asyncio as _asyncio
+
+            from app.api.v1.automation import scheduler_loop
+            from app.core.database import SessionLocal
+
+            _asyncio.create_task(scheduler_loop(SessionLocal))
+            logger.info("自动化调度已启动（每分钟检查）")
+        except Exception as _e:  # noqa: BLE001
+            logger.error(f"自动化调度启动失败: {_e}")
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"建表失败: {e}")
+    yield
+
+
+# 初始化应用，关闭调试模式（生产环境必填）
+app = FastAPI(
+    title="Self Controlled Backend",
+    version="0.1.0",
+    debug=True,  # 关闭调试，禁止暴露异常堆栈
+    lifespan=lifespan,
+)
+# 允许的前端域名列表【在这里添加所有前端】
+# 上传文件静态目录（在 app 创建之后挂载）
+if _os.path.isdir(_UPLOAD_DIR):
+    app.mount("/uploads", _StaticFiles(directory=_UPLOAD_DIR), name="uploads")
+
+# 允许的前端域名列表：通过环境变量 CORS_ORIGINS 配置（逗号分隔）
+# 例：CORS_ORIGINS=https://self.example.com,https://admin.example.com
+_DEFAULT_ORIGINS = "http://localhost:8080,http://127.0.0.1:8080,http://localhost:3000,http://localhost:5173"
+ALLOWED_ORIGINS = [
+    o.strip() for o in _os.environ.get("CORS_ORIGINS", _DEFAULT_ORIGINS).split(",") if o.strip()
+]
+# 跨域配置
+app.add_middleware(
+    CORSMiddleware,
+    # allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# -------------------------- 全局异常处理器 --------------------------
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """统一拦截所有未捕获的异常，返回标准化响应"""
+    logger.error(f"全局异常捕获: {str(exc)}", exc_info=True)
+    # 返回规范格式，不暴露底层堆栈
+    return JSONResponse(
+        status_code=200,  # 接口层返回200，业务码标识错误
+        content=fail_response(message="服务器异常，请稍后重试", code=5000)
+    )
+
+@app.exception_handler(ValueError)
+async def value_error_handler(request: Request, exc: ValueError):
+    """拦截参数校验类异常"""
+    logger.warning(f"参数异常: {str(exc)}")
+    return JSONResponse(
+        status_code=200,
+        content=fail_response(message=str(exc), code=4000)
+    )
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    """权限不足等 HTTP 异常，统一成业务响应格式"""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=fail_response(message=str(exc.detail), code=4003),
+    )
+
+# 注册路由
+app.include_router(auth.router, prefix="/api/v1/auth", tags=["Auth"])
+# 如果user路由未实现，注释下一行即可
+app.include_router(user.router, prefix="/api/v1/user", tags=["User"])
+# 新增路由
+app.include_router(menu.router, prefix="/api/v1/menu", tags=["Menu"])
+app.include_router(timezone.router, prefix="/api/v1/timezone", tags=["Timezone"])
+app.include_router(worklog.router, prefix="/api/v1/worklog", tags=["Worklog"])
+app.include_router(system.router, prefix="/api/v1/system", tags=["System"])
+# AI 能力（对话 / 配置 / Key 管理 / 用量）
+app.include_router(ai.router, prefix="/api/v1/ai", tags=["AI"])
+# 业务模块（日常记录 / 维护项目 / 项目 / 计划 / 问题 / 学习 / 配置）+ 系统管理
+app.include_router(biz.router, prefix="/api/v1", tags=["Biz"])
+# 汇报中心（看板数据 / 思维导图 / AI 报告 / CSV 导出）
+app.include_router(report.router, prefix="/api/v1/report", tags=["Report"])
+app.include_router(ai_task.router, prefix="/api/v1", tags=["ReportTask"])
+# 报告导出（Word / PDF / PPT）
+app.include_router(export.router, prefix="/api/v1/report", tags=["ReportExport"])
+# PPT 模板库
+app.include_router(ppt.router, prefix="/api/v1/ppt", tags=["PPT"])
+# 日历 / 全局提醒
+app.include_router(calendar.router, prefix="/api/v1/calendar", tags=["Calendar"])
+# 思维导图
+app.include_router(mindmap.router, prefix="/api/v1/mindmap", tags=["Mindmap"])
+# Bug 管理 + 项目看板
+app.include_router(bug.router, prefix="/api/v1/bug", tags=["Bug"])
+# 年度计划：按年拆分导出 + AI 建议
+app.include_router(plan.router, prefix="/api/v1/plan", tags=["Plan"])
+# 自定义页面（数据连接等）
+app.include_router(custom.router, prefix="/api/v1", tags=["Custom"])
+# 数据连接：表浏览 / 表预览 / SQL 执行
+app.include_router(connmeta.router, prefix="/api/v1", tags=["ConnMeta"])
+# AI 助手 · 自动化（定时任务）
+app.include_router(automation.router, prefix="/api/v1", tags=["Automation"])
+# 项目链接台账
+app.include_router(projlink.router, prefix="/api/v1/project", tags=["ProjectLink"])
+# API Key 管理
+app.include_router(apikey.router, prefix="/api/v1/apikey", tags=["ApiKey"])
+# 项目信息知识库
+app.include_router(project_info.router, prefix="/api/v1/project", tags=["ProjectInfo"])
+app.include_router(screen.router, prefix="/api/v1", tags=["Screen"])
+app.include_router(dataset.router, prefix="/api/v1/dataset", tags=["Dataset"])
+app.include_router(prompt_api.router, prefix="/api/v1/prompt", tags=["Prompt"])

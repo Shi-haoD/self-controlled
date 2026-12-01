@@ -1,0 +1,378 @@
+"""日历：月视图（工作日/周末/法定节假日 + 日常记录 + 日程）+ 全局提醒"""
+
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.core.deps import get_current_user, get_db
+from app.core.perms import require_perm
+from app.models.biz import BizCalendarEvent, BizDaily
+from app.models.user import User
+from app.utils.response import fail_response, success_response
+
+router = APIRouter()
+
+WEEK_NAMES = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+
+# chinese_calendar 返回的是英文节日名，转成中文
+HOLIDAY_CN = {
+    "New Year's Day": "元旦",
+    "Spring Festival": "春节",
+    "Tomb-sweeping Day": "清明节",
+    "Labour Day": "劳动节",
+    "Dragon Boat Festival": "端午节",
+    "Mid-autumn Festival": "中秋节",
+    "National Day": "国庆节",
+    "National Day and Mid-autumn Festival": "国庆节、中秋节",
+    "National Day and Mid-Autumn Festival": "国庆节、中秋节",
+}
+
+
+def _cn_holiday(name: str) -> str:
+    if not name:
+        return ""
+    return HOLIDAY_CN.get(name, name)
+
+
+def _day_kind(d: date) -> Dict[str, Any]:
+    """判断某天是工作日 / 周末 / 法定节假日 / 调休补班"""
+    is_holiday = False
+    is_workday = True
+    name = ""
+    try:
+        import chinese_calendar as cn
+
+        is_holiday = cn.is_holiday(d)
+        is_workday = cn.is_workday(d)
+        if is_holiday:
+            try:
+                detail = cn.get_holiday_detail(d)
+                name = _cn_holiday(detail[1] or "")
+            except Exception:
+                name = ""
+    except Exception:
+        is_holiday = d.weekday() >= 5
+        is_workday = not is_holiday
+
+    weekend = d.weekday() >= 5
+    if is_workday and weekend:
+        kind = "makeup"                       # 调休补班（周末上班）
+    elif weekend and not is_workday:
+        # 周末：有节日名才算节假日，否则就是普通周末
+        kind = "holiday" if name else "weekend"
+    elif is_holiday and not is_workday:
+        kind = "holiday"                      # 工作日的法定节假日
+    else:
+        kind = "work"                         # 工作日
+
+    return {
+        "date": d.isoformat(),
+        "day": d.day,
+        "weekday": d.weekday(),
+        "weekName": WEEK_NAMES[d.weekday()],
+        "kind": kind,
+        "holidayName": name,
+        "isWorkday": bool(is_workday),
+    }
+
+
+@router.get("/month", summary="日历月视图", dependencies=[Depends(require_perm("work.daily.view"))])
+async def month_view(
+    year: int = Query(None),
+    month: int = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    today = date.today()
+    y = year or today.year
+    m = month or today.month
+
+    first = date(y, m, 1)
+    if m == 12:
+        last = date(y, 12, 31)
+    else:
+        last = date(y, m + 1, 1) - timedelta(days=1)
+
+    days: List[Dict[str, Any]] = []
+    d = first
+    while d <= last:
+        days.append(_day_kind(d))
+        d += timedelta(days=1)
+
+    # 日常记录按天汇总
+    rows = (
+        db.query(BizDaily)
+        .filter(BizDaily.work_date >= first, BizDaily.work_date <= last)
+        .all()
+    )
+    by_day: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        if not r.work_date:
+            continue
+        key = r.work_date.isoformat()
+        item = by_day.setdefault(
+            key,
+            {"hours": 0.0, "restHours": 0.0, "count": 0, "projects": [], "items": [], "restTypes": [], "restSources": []},
+        )
+        item["hours"] = round(item["hours"] + float(r.actual_hours or 0), 1)
+        item["restHours"] = round(item["restHours"] + float(r.rest_hours or 0), 1)
+        item["count"] += 1
+        if r.rest_type:
+            item.setdefault("restTypes", [])
+            if r.rest_type not in item["restTypes"]:
+                item["restTypes"].append(r.rest_type)
+            src = "手填"
+            rm = (r.remark or "")
+            if "自动化" in rm:
+                src = "自动补"
+            elif "导入" in rm:
+                src = "导入"
+            if src not in item["restSources"]:
+                item["restSources"].append(src)
+        if r.project and r.project not in item["projects"]:
+            item["projects"].append(r.project)
+        item["items"].append(
+            {
+                "id": r.id,
+                "project": r.project,
+                "content": r.content,
+                "hours": float(r.actual_hours or 0),
+                "restType": r.rest_type,
+                "restHours": float(r.rest_hours or 0),
+                "workType": r.work_type,
+                "difficulty": r.difficulty,
+                "urgency": r.urgency,
+                "planHours": float(r.plan_hours or 0),
+                "remark": r.remark,
+            }
+        )
+
+    # 日程
+    events = (
+        db.query(BizCalendarEvent)
+        .filter(BizCalendarEvent.event_date >= first, BizCalendarEvent.event_date <= last)
+        .order_by(BizCalendarEvent.event_date, BizCalendarEvent.start_time)
+        .all()
+    )
+    ev_by_day: Dict[str, List[Dict[str, Any]]] = {}
+    for e in events:
+        key = e.event_date.isoformat()
+        ev_by_day.setdefault(key, []).append(
+            {
+                "id": e.id,
+                "title": e.title,
+                "color": e.color or "#3B82F6",
+                "category": e.category,
+                "startTime": e.start_time,
+                "endTime": e.end_time,
+                "desc": e.desc,
+                "remindAt": e.remind_at.isoformat() if e.remind_at else None,
+                "remindDone": bool(e.remind_done),
+            }
+        )
+
+    for day in days:
+        key = day["date"]
+        rec = by_day.get(key, {})
+        day["record"] = {
+            "hours": rec.get("hours", 0.0),
+            "restHours": rec.get("restHours", 0.0),
+            "count": rec.get("count", 0),
+            "projects": rec.get("projects", [])[:3],
+            "restTypes": rec.get("restTypes", []),
+            "restSource": (rec.get("restSources") or [""])[0] if rec.get("restSources") else "",
+            "restSources": rec.get("restSources", []),
+        }
+        day["items"] = rec.get("items", [])
+        day["events"] = ev_by_day.get(key, [])
+        day["isToday"] = key == today.isoformat()
+
+    return success_response(
+        data={
+            "year": y,
+            "month": m,
+            "days": days,
+            "summary": {
+                "workDays": sum(1 for x in days if x["kind"] == "work"),
+                "weekendDays": sum(1 for x in days if x["kind"] == "weekend"),
+                "holidayDays": sum(1 for x in days if x["kind"] == "holiday"),
+                "makeupDays": sum(1 for x in days if x["kind"] == "makeup"),
+                "hours": round(sum(x["record"]["hours"] for x in days), 1),
+                "restHours": round(sum(x["record"]["restHours"] for x in days), 1),
+                "eventCount": len(events),
+                "restDays": sum(1 for x in days if x["record"].get("restTypes")),
+                "leaveDays": sum(
+                    1 for x in days if any("请假" in t for t in x["record"].get("restTypes") or [])
+                ),
+            },
+        }
+    )
+
+
+@router.post(
+    "/events",
+    summary="新增日程",
+    dependencies=[Depends(require_perm("work.daily.create"))],
+)
+async def create_event(
+    body: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if not body.get("title") or not body.get("event_date"):
+        return fail_response(message="标题和日期不能为空", code=4000)
+    remind_at = None
+    if body.get("remindAt"):
+        try:
+            remind_at = datetime.fromisoformat(str(body["remindAt"]).replace("Z", ""))
+        except Exception:
+            remind_at = None
+    row = BizCalendarEvent(
+        title=str(body["title"])[:200],
+        event_date=date.fromisoformat(str(body["event_date"])[:10]),
+        start_time=body.get("startTime") or None,
+        end_time=body.get("endTime") or None,
+        color=body.get("color") or "#3B82F6",
+        category=body.get("category") or "日程",
+        desc=body.get("desc") or None,
+        remind_at=remind_at,
+        remind_advance=int(body.get("remindAdvance") or 0),
+        remind_done=False,
+        username=getattr(current_user, "username", None),
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return success_response(data={"id": row.id}, message="已添加")
+
+
+@router.put(
+    "/events/{eid}",
+    summary="修改日程",
+    dependencies=[Depends(require_perm("work.daily.update"))],
+)
+async def update_event(
+    eid: int,
+    body: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = db.query(BizCalendarEvent).filter(BizCalendarEvent.id == eid).first()
+    if not row:
+        return fail_response(message="日程不存在", code=4004)
+    for k in ("title", "start_time", "end_time", "color", "category", "desc"):
+        if k in body:
+            setattr(row, k, body[k] or None)
+    if "event_date" in body and body["event_date"]:
+        row.event_date = date.fromisoformat(str(body["event_date"])[:10])
+    if "remindAt" in body:
+        if body["remindAt"]:
+            try:
+                row.remind_at = datetime.fromisoformat(str(body["remindAt"]).replace("Z", ""))
+                row.remind_done = False
+            except Exception:
+                row.remind_at = None
+        else:
+            row.remind_at = None
+    db.commit()
+    return success_response(data={"id": row.id}, message="已保存")
+
+
+@router.delete(
+    "/events/{eid}",
+    summary="删除日程",
+    dependencies=[Depends(require_perm("work.daily.delete"))],
+)
+async def delete_event(
+    eid: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = db.query(BizCalendarEvent).filter(BizCalendarEvent.id == eid).first()
+    if not row:
+        return fail_response(message="日程不存在", code=4004)
+    db.delete(row)
+    db.commit()
+    return success_response(message="已删除")
+
+
+@router.get("/reminders/due", summary="到期提醒（全局轮询）")
+async def due_reminders(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    now = datetime.now()
+    rows = (
+        db.query(BizCalendarEvent)
+        .filter(
+            BizCalendarEvent.remind_at.isnot(None),
+            BizCalendarEvent.remind_at <= now,
+            BizCalendarEvent.remind_done.is_(False),
+        )
+        .order_by(BizCalendarEvent.remind_at)
+        .limit(20)
+        .all()
+    )
+    return success_response(
+        data=[
+            {
+                "id": r.id,
+                "title": r.title,
+                "date": r.event_date.isoformat() if r.event_date else "",
+                "startTime": r.start_time,
+                "color": r.color,
+                "category": r.category,
+                "desc": r.desc,
+                "remindAt": r.remind_at.isoformat() if r.remind_at else None,
+            }
+            for r in rows
+        ]
+    )
+
+
+@router.post("/reminders/{eid}/ack", summary="标记提醒已读")
+async def ack_reminder(
+    eid: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = db.query(BizCalendarEvent).filter(BizCalendarEvent.id == eid).first()
+    if not row:
+        return fail_response(message="不存在", code=4004)
+    row.remind_done = True
+    db.commit()
+    return success_response(message="ok")
+
+
+@router.get("/reminders/upcoming", summary="未来 30 天提醒列表")
+async def upcoming(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    today = date.today()
+    rows = (
+        db.query(BizCalendarEvent)
+        .filter(
+            BizCalendarEvent.remind_at.isnot(None),
+            BizCalendarEvent.remind_done.is_(False),
+            BizCalendarEvent.event_date >= today,
+        )
+        .order_by(BizCalendarEvent.remind_at)
+        .limit(50)
+        .all()
+    )
+    return success_response(
+        data=[
+            {
+                "id": r.id,
+                "title": r.title,
+                "date": r.event_date.isoformat(),
+                "remindAt": r.remind_at.isoformat() if r.remind_at else None,
+                "color": r.color,
+            }
+            for r in rows
+        ]
+    )

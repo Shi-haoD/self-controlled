@@ -1,0 +1,1564 @@
+<script lang="ts" setup>
+/**
+ * Excel 风格表格 —— Univer（dream-num/univer，Apache-2.0）
+ * 真正的电子表格引擎：公式栏、单元格编辑、区域选择、复制粘贴、
+ * 列宽拖拽、冻结、右键菜单、撤销重做
+ */
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+
+import { ElMessage, ElMessageBox } from 'element-plus';
+
+import { useAccess } from '@vben/access';
+
+import { bizApi } from '#/api/biz';
+
+export interface FieldDef {
+  key: string;
+  label: string;
+  type?: 'date' | 'number' | 'select' | 'switch' | 'text' | 'textarea';
+  optionsKey?: string;
+  options?: string[];
+  required?: boolean;
+  showInTable?: boolean;
+  showInForm?: boolean;
+  width?: any;
+  placeholder?: string;
+  /** select 是否允许多选（单元格里可用「、」分隔多个值） */
+  multiple?: boolean;
+  defaultValue?: any;
+}
+
+const props = withDefaults(
+  defineProps<{
+    title: string;
+    entity: string;
+    prefix?: string;
+    fields: FieldDef[];
+    options?: Record<string, string[]>;
+    keywordSearch?: boolean;
+    filters?: FieldDef[];
+    dateField?: string;
+    permPage?: string;
+    optionItems?: Record<string, Array<{ label: string; value: any }>>;
+    /** 排序字段（第一个为主键，倒序；例如 ['category','found_date']） */
+    sortKeys?: string[];
+  }>(),
+  {
+    prefix: 'biz',
+    options: () => ({}),
+    keywordSearch: true,
+    filters: () => [],
+    permPage: '',
+    optionItems: () => ({}),
+    sortKeys: () => [],
+  },
+);
+
+const { hasAccessByCodes } = useAccess();
+const canCreate = computed(() => !props.permPage || hasAccessByCodes([`${props.permPage}.create`]));
+const canDelete = computed(() => !props.permPage || hasAccessByCodes([`${props.permPage}.delete`]));
+const canUpdate = computed(() => !props.permPage || hasAccessByCodes([`${props.permPage}.update`]));
+
+const host = ref<HTMLElement>();
+const rows = ref<any[]>([]);
+const total = ref(0);
+const loading = ref(false);
+const libLoading = ref(true);
+const libError = ref('');
+const denied = ref(false);
+const keyword = ref('');
+const filterValues = reactive<Record<string, any>>({});
+const dateRange = ref<[string, string] | null>(null);
+const hostHeight = ref(560);
+
+const tableFields = computed(() =>
+  props.fields.filter((f) => f.showInTable !== false && f.showInForm !== false),
+);
+
+let univerAPI: any = null;
+
+/* ---------------- 日期列：双击弹出原生日期控件 ---------------- */
+const datePicker = reactive({
+  visible: false,
+  x: 0,
+  y: 0,
+  row: -1,
+  col: -1,
+  value: '' as any,
+  guardUntil: 0,
+  openedAt: 0,
+});
+
+/** 失焦关闭：刚打开时忽略（Univer 会抢焦点），避免一闪而过 */
+function onPickerBlur() {
+  if (Date.now() - datePicker.openedAt < 500) return;
+  closeDatePicker();
+}
+
+function activeCellPos(): { row: number; col: number } | null {
+  try {
+    const sheet = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+    if (!sheet) return null;
+    const range = sheet.getSelection?.()?.getActiveRange?.() ?? sheet.getActiveRange?.();
+    const row = range?.getRow?.() ?? range?.row;
+    const col = range?.getColumn?.() ?? range?.col;
+    if (typeof row === 'number' && typeof col === 'number') return { row, col };
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** 点击浮层外部就关闭 */
+function closePickerOnOutside(ev: Event) {
+  if (!datePicker.visible) return;
+  const el = document.querySelector('.datePickerWrap');
+  if (el && ev.target instanceof Node && el.contains(ev.target)) return;
+  closeDatePicker();
+}
+
+function closePickerOnEsc(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && datePicker.visible) closeDatePicker();
+}
+
+function closeDatePicker() {
+  datePicker.visible = false;
+  datePicker.guardUntil = Date.now() + 500;
+  try {
+    (document.activeElement as HTMLElement | null)?.blur?.();
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 计算浮层位置：优先鼠标点，其次当前单元格，最后落到表格左上角；始终限制在可视区内 */
+function resolvePickerPos(ev: MouseEvent): { x: number; y: number } {
+  const W = 190;
+  const H = 46;
+  const maxX = Math.max(8, window.innerWidth - W - 8);
+  const maxY = Math.max(8, window.innerHeight - H - 8);
+
+  let x = Number(ev?.clientX);
+  let y = Number(ev?.clientY);
+
+  if (!Number.isFinite(x) || !Number.isFinite(y) || (x === 0 && y === 0)) {
+    // 没有鼠标坐标（键盘/程序触发）：用当前单元格的位置
+    let rect: any = null;
+    try {
+      const sheet = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+      const range = sheet?.getSelection?.()?.getActiveRange?.();
+      rect = range?.getCellRect?.() ?? null;
+    } catch {
+      rect = null;
+    }
+    if (rect && Number.isFinite(rect.left) && Number.isFinite(rect.top)) {
+      x = rect.left;
+      y = rect.top + (rect.height || 0);
+    } else {
+      const hostEl = host.value as HTMLElement | null;
+      const hr = hostEl?.getBoundingClientRect();
+      x = (hr?.left ?? 80) + 80;
+      y = (hr?.top ?? 120) + 60;
+    }
+  }
+
+  return {
+    x: Math.min(Math.max(8, x), maxX),
+    y: Math.min(Math.max(8, y), maxY),
+  };
+}
+
+function tryOpenDatePicker(ev: MouseEvent) {
+  if (Date.now() < datePicker.guardUntil) return;
+  const pos = activeCellPos();
+  if (!pos || pos.row < 1) return;
+  // 第 0 列是隐藏的 ID 列，字段索引要减 1
+  const fieldIdx = pos.col - 1;
+  if (fieldIdx < 0) return;
+  const field = tableFields.value[fieldIdx];
+  if (!field || field.type !== 'date') return;
+  let cur = '';
+  try {
+    const sheet = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+    cur = String(sheet?.getRange?.(pos.row, pos.col, 1, 1)?.getValue?.() ?? '');
+  } catch {
+    cur = '';
+  }
+  datePicker.value = cur && /^\d{4}-\d{2}-\d{2}$/.test(cur) ? cur : '';
+  datePicker.row = pos.row;
+  datePicker.col = pos.col;
+  const pos2 = resolvePickerPos(ev);
+  datePicker.x = pos2.x;
+  datePicker.y = pos2.y;
+  datePicker.visible = true;
+  datePicker.openedAt = Date.now();
+  nextTick(() => {
+    const el = document.querySelector('.datePickerWrap') as HTMLInputElement | null;
+    if (!el) return;
+    // 直接挂原生事件，避免模板表达式在编译后失效
+    el.onchange = () => applyDate(el.value);
+    el.oninput = () => {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(el.value)) applyDate(el.value);
+    };
+    try {
+      el.focus();
+      (el as any).showPicker?.();
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
+function onPickerChange(ev: Event) {
+  const el = ev.target as HTMLInputElement;
+  applyDate(el?.value);
+}
+
+function applyDate(v: any) {
+  const val = String(v || '').trim();
+  const { row, col } = datePicker;
+  closeDatePicker();
+  if (!val || row < 0 || col < 0) return;
+  try {
+    const sheet = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+    sheet?.getRange?.(row, col, 1, 1)?.setValue?.(val);
+  } catch (e) {
+    console.warn('写入日期失败', e);
+  }
+}
+
+let univer: any = null;
+let currentSheetId = '';
+let muting = false;
+let suppressCreateUntil = 0;
+
+/* ---------------- 初始化 Univer ---------------- */
+
+async function initUniver() {
+  if (univerAPI) return;
+  libLoading.value = true;
+  libError.value = '';
+  try {
+    const [
+      { createUniver, LocaleType, mergeLocales },
+      { UniverSheetsCorePreset },
+      { UniverSheetsDataValidationPlugin },
+      { UniverSheetsDataValidationUIPlugin },
+    ] = await Promise.all([
+      import('@univerjs/presets'),
+      import('@univerjs/preset-sheets-core'),
+      import('@univerjs/sheets-data-validation'),
+      import('@univerjs/sheets-data-validation-ui'),
+      import('@univerjs/sheets-data-validation/facade'),
+      import('@univerjs/preset-sheets-core/lib/index.css'),
+    ]);
+    let zhCN: any = {};
+    try {
+      const mod: any = await import('@univerjs/preset-sheets-core/locales/zh-CN');
+      zhCN = mod.default || mod;
+    } catch {
+      /* 语言包缺失就用空对象 */
+    }
+    // 不引入 worker：vben 的 vite 配置里 worker.format 是 iife，Univer worker 需要 es 格式会构建失败
+    const workerURL = '';
+
+    const res = createUniver({
+      locale: LocaleType.ZH_CN,
+      locales: zhCN ? { zhCN: mergeLocales(zhCN) } : undefined,
+      presets: [
+        UniverSheetsCorePreset({
+          container: host.value as HTMLElement,
+          workerURL,
+        }),
+        { plugins: [UniverSheetsDataValidationPlugin, UniverSheetsDataValidationUIPlugin] },
+      ],
+    });
+    univerAPI = res.univerAPI;
+    univer = res.univer;
+    (window as any).__univerAPI = univerAPI;
+    bindEvents();
+  } catch (e: any) {
+    libError.value = e?.message || String(e);
+    ElMessage.error(`表格引擎加载失败：${libError.value}`);
+  } finally {
+    libLoading.value = false;
+  }
+}
+
+let syncTimer: any = null;
+
+/** 值变化后把整张表读回来，和内存数据比对，只提交有变化的字段 */
+
+/** 检查表格里是否少了某些行（用户右键删行时不会触发值变更事件） */
+let verifyTimer: any = null;
+let lastIdRowCount = 0;
+const filledAfter = new Set<string>();
+const missingHits = new Map<number, number>();
+
+/** 给新插入的行补当天日期：只看「上一行是数据行」或「这一行已经有内容」 */
+function fillDateForNewRows(ws: any) {
+  try {
+    const fields = tableFields.value;
+    const dateIdx = fields.findIndex((f) => f.type === 'date');
+    if (dateIdx < 0) return;
+    const maxRows = Number(ws.getMaxRows?.() || 0);
+    const rowCount = Math.min(Math.max(rows.value.length + 40, 5), Math.max(maxRows - 1, 1));
+    const ids: any[][] = ws.getRange(1, 0, rowCount, 1).getValues() || [];
+    const dates: any[][] = ws.getRange(1, dateIdx + 1, rowCount, 1).getValues() || [];
+    const t = new Date();
+    const today = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+    // 和已有行一致的基础样式（垂直居中、不换行、12 号字）
+    const bodyStyle = { vt: 2, tb: 1, fs: 12, bg: null, ht: null, cl: null, bl: null };
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i]?.[0];
+      if (id !== '' && id !== null && id !== undefined) continue; // 已有记录，跳过
+      const prevId = i > 0 ? ids[i - 1]?.[0] : '';
+      const prevIsData = prevId !== '' && prevId !== null && prevId !== undefined;
+      if (!prevIsData && i !== 0) continue;
+      // 每一条记录后面只补一次，避免「删掉的新行又被自动补回来」
+      const key = String(prevId);
+      if (filledAfter.has(key)) continue;
+
+      if (String(dates[i]?.[0] ?? '').trim() === '') {
+        ws.getRange(i + 1, dateIdx + 1, 1, 1).setValue({ v: today, s: bodyStyle });
+      }
+      fields.forEach((f, fi) => {
+        if (f.type === 'date') return;
+        if (f.defaultValue === undefined || f.defaultValue === '') return;
+        const col = fi + 1;
+        try {
+          const cur = ws.getRange(i + 1, col, 1, 1).getValue?.();
+          if (cur === '' || cur === null || cur === undefined) {
+            ws.getRange(i + 1, col, 1, 1).setValue({ v: String(f.defaultValue), s: bodyStyle });
+          }
+        } catch {
+          /* ignore */
+        }
+      });
+      filledAfter.add(key);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+
+/** 核对行：检测「插入」补日期，检测「删除」删记录（连续命中两次才删） */
+async function verifyRows(force = false) {
+  if (!univerAPI || muting) return;
+  try {
+    const ws = univerAPI.getActiveWorkbook?.()?.getActiveSheet?.();
+    if (!ws) return;
+    const known = rows.value.filter((r: any) => r?.id).map((r: any) => Number(r.id));
+    if (!known.length) return;
+    const maxRows = Number(ws.getMaxRows?.() || 0);
+    const want = Math.min(Math.max(rows.value.length + 40, 5), Math.max(maxRows - 1, 1));
+    const raw: any[] = (ws.getRange(1, 0, want, 1).getValues() || []).map((r: any[]) => r[0]);
+    const ids = raw
+      .filter((v) => v !== '' && v !== null && v !== undefined)
+      .map((v) => Number(v));
+    if (!ids.length) return;
+    const present = new Set(ids);
+
+    // —— 插入检测：每次核对都补齐新行的日期 ——
+    try {
+      // AUTOFILL_REMOVED：不再自动给空行补值（否则删掉的行会自己回来）
+    } catch {
+      /* ignore */
+    }
+
+    // —— 删除检测（连续两次命中才执行，避免渲染抖动误删）——
+    // AUTOCREATE_DISABLED：删除只走右键菜单的精确路径，这里不再推断
+    const missing: number[] = [];
+    void present;
+    if (!missing.length) {
+      missingHits.clear();
+      return;
+    }
+    // 安全阀：缺失比例过高 / 缺失过多，几乎肯定是表格没渲染完，绝不自动删
+    if (ids.length === 0 || (missing.length > 3 && missing.length / known.length > 0.6)) {
+      missingHits.clear();
+      console.warn('[grid] 行数对不上，疑似渲染异常，已跳过自动删除', {
+        missing: missing.length,
+        known: known.length,
+        present: ids.length,
+      });
+      return;
+    }
+    for (const id of missing) missingHits.set(id, (missingHits.get(id) || 0) + 1);
+    const confirmed = force ? missing : missing.filter((id) => (missingHits.get(id) || 0) >= 2);
+    if (!confirmed.length) return;
+
+    const delSet = new Set(confirmed);
+    missingHits.clear();
+    muting = true;
+    try {
+      // 先在本地移除，避免整表重载把用户没保存的新行冲掉
+      rows.value = rows.value.filter((r: any) => !delSet.has(Number(r.id)));
+      for (const id of confirmed) {
+        try {
+          await bizApi.remove(props.prefix, props.entity, id);
+        } catch (e: any) {
+          ElMessage.error(e?.response?.data?.message || '删除失败');
+        }
+      }
+      total.value = Math.max(0, total.value - confirmed.length);
+      ElMessage.success(`已删除 ${confirmed.length} 行`);
+    } finally {
+      muting = false;
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+(window as any).__verifyRows = (f = true) => verifyRows(f);
+
+function scheduleVerify() {
+  clearTimeout(verifyTimer);
+  verifyTimer = setTimeout(() => verifyRows(), 600);
+}
+
+function scheduleSync() {
+  if (muting) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncFromSheet, 500);
+}
+
+async function syncFromSheet() {
+  if (!univerAPI || muting) return;
+  const fields = tableFields.value;
+  let values: any[][] = [];
+  try {
+    const wb = univerAPI.getActiveWorkbook?.();
+    const ws = wb?.getActiveSheet?.();
+    if (!ws) return;
+    // 多读几行，便于发现「被删掉的行」
+    const maxRows2 = Number(ws.getMaxRows?.() || 100000);
+    const wantRows = Math.min(rows.value.length + 40, Math.max(maxRows2, 1));
+    const maxCols2 = Number(ws.getMaxColumns?.() || 1000);
+    const wantCols = Math.min(fields.length + 1, Math.max(maxCols2, 1));
+    values = ws.getRange(0, 0, wantRows, wantCols).getValues() || [];
+  } catch (e) {
+    console.warn('读取表格数据失败', e);
+    return;
+  }
+
+  const byId = new Map<number, any>();
+  rows.value.forEach((r: any) => {
+    if (r?.id) byId.set(Number(r.id), r);
+  });
+
+  // AUTO_CREATE：右键插入的新行，内容够了就自动建档
+  const pendingCreate: Array<{ row: number; body: Record<string, any> }> = [];
+  const seen = new Set<number>();
+  const deletions: number[] = [];
+
+  for (let i = 1; i < values.length; i += 1) {
+    const line = values[i] || [];
+    const idRaw = line[0];
+    const id = idRaw === '' || idRaw === null || idRaw === undefined ? null : Number(idRaw);
+    const record = id ? byId.get(id) : null;
+
+    if (!id) {
+      // 顶部「+ 新增一行」产生的行：把输入同步回内存，供「保存新增」使用
+      const localNew = rows.value[i];
+      if (localNew && localNew.__new) {
+        fields.forEach((f, c) => {
+          const raw = line[c + 1];
+          const val = raw === undefined || raw === null ? '' : String(raw);
+          if (f.type === 'number') localNew[f.key] = val === '' ? null : Number(val);
+          else localNew[f.key] = val;
+        });
+        continue;
+      }
+      const body: Record<string, any> = {};
+      let filled = 0;
+      fields.forEach((f, c) => {
+        const raw = line[c + 1];
+        if (raw === undefined || raw === null || String(raw).trim() === '') return;
+        body[f.key] = f.type === 'number' ? Number(raw) : String(raw);
+        filled += 1;
+      });
+      const requiredOk = (props.fields as any[])
+        .filter((f) => f.required)
+        .every((f) => body[f.key] !== undefined && body[f.key] !== '');
+      if (Date.now() < suppressCreateUntil) continue;
+      // AUTOCREATE_DISABLED：插入行由右键菜单精确建档，这里不再自动创建
+      void requiredOk;
+      void filled;
+      void pendingCreate;
+      continue;
+    }
+
+    if (id && record) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (!canUpdate.value) continue;
+      const body: Record<string, any> = {};
+      fields.forEach((f, c) => {
+        let v = line[c + 1];
+        if (v === undefined || v === null) v = '';
+        if (f.type === 'number') v = v === '' ? null : Number(v);
+        else v = String(v);
+        const old = record[f.key] === null || record[f.key] === undefined ? '' : String(record[f.key]);
+        const nv = v === null ? '' : String(v);
+        if (old !== nv) {
+          body[f.key] = v;
+          record[f.key] = v;
+        }
+      });
+      if (props.entity === 'daily' && body.rest_type !== undefined) {
+        const auto = REST_HOURS[String(body.rest_type || '').trim()];
+        if (auto !== undefined && Number(record.rest_hours ?? 0) !== auto) {
+          body.rest_hours = auto;
+          record.rest_hours = auto;
+        }
+      }
+      if (Object.keys(body).length) {
+        try {
+          await bizApi.update(props.prefix, props.entity, record.id, body);
+        } catch (e: any) {
+          ElMessage.error(e?.response?.data?.message || '保存失败');
+        }
+      }
+    }
+  }
+
+  // 插入行自动建档：调接口 + 回填 ID，不重载整表
+  if (pendingCreate.length) {
+    muting = true;
+    try {
+      const ws2 = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+      let created = 0;
+      for (const item of pendingCreate) {
+        try {
+          const res: any = await bizApi.create(props.prefix, props.entity, item.body);
+          if (res?.id && ws2) {
+            ws2.getRange(item.row, 0, 1, 1).setValue(res.id);
+            rows.value = [
+              { id: res.id, ...item.body } as any,
+              ...rows.value,
+            ];
+          }
+          created += 1;
+        } catch (e: any) {
+          ElMessage.error(e?.response?.data?.message || '新增失败');
+        }
+      }
+      if (created) {
+        total.value += created;
+        ElMessage.success('已自动新增 ' + created + ' 行');
+      }
+    } finally {
+      setTimeout(() => {
+        muting = false;
+      }, 200);
+    }
+  }
+
+  // 删除检测统一交给 verifyRows（这里不再整表重载，避免把删掉的行又刷回来）
+
+}
+
+
+let restyleTimer: any = null;
+let restyling = false;
+
+/** 新行补齐格式：只补行高/日期，加防重入，避免 setValue → 事件 → setValue 死循环 */
+function scheduleRestyle() {
+  clearTimeout(restyleTimer);
+  restyleTimer = setTimeout(() => {
+    if (restyling || muting) return;
+    restyling = true;
+    muting = true;
+    try {
+      // AUTOFILL_REMOVED：插入行由右键菜单精确建档，这里不做任何补值
+    } catch {
+      /* ignore */
+    } finally {
+      setTimeout(() => {
+        muting = false;
+        restyling = false;
+      }, 200);
+    }
+  }, 700);
+}
+
+/** 右键菜单点了「删除…」后立即核对一次（不等轮询） */
+function forceDeleteCheck() {
+  setTimeout(() => verifyRows(true), 400);
+  setTimeout(() => verifyRows(true), 1200);
+}
+
+/* ---------- 右键菜单：精确处理插入 / 删除（不靠轮询猜测） ---------- */
+function selRange() {
+  try {
+    const sheet = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+    const range = sheet?.getSelection?.()?.getActiveRange?.();
+    if (!range) return null;
+    return { sheet, startRow: range.getRow(), endRow: range.getLastRow() };
+  } catch {
+    return null;
+  }
+}
+
+function selIds(): number[] {
+  const r = selRange();
+  if (!r) return [];
+  const ids: number[] = [];
+  for (let i = r.startRow; i <= r.endRow; i += 1) {
+    try {
+      const n = Number(r.sheet.getRange(i, 0, 1, 1).getValue?.());
+      if (n) ids.push(n);
+    } catch {
+      /* ignore */
+    }
+  }
+  return ids;
+}
+
+/** 右键删除：提前记住要删的 ID，删除后直接删库并重载（刷新不会回来） */
+async function deleteByIds(ids: number[]) {
+  if (!ids.length || !canDelete.value) return;
+  muting = true;
+  try {
+    for (const id of ids) {
+      try {
+        await bizApi.remove(props.prefix, props.entity, id);
+      } catch (e: any) {
+        ElMessage.error(e?.response?.data?.message || '删除失败');
+      }
+    }
+    ElMessage.success(`已删除 ${ids.length} 行`);
+  } finally {
+    setTimeout(() => {
+      muting = false;
+    }, 300);
+  }
+  await load();
+}
+
+/** 右键插入：给新行补日期+默认值，并立刻建档（刷新不丢） */
+async function createInsertedRow(rowIndex: number) {
+  if (!canCreate.value) return;
+  await new Promise((r) => setTimeout(r, 260));
+  const sheet = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+  if (!sheet) return;
+  let curId: any = '';
+  try {
+    curId = sheet.getRange(rowIndex, 0, 1, 1).getValue?.();
+  } catch {
+    return;
+  }
+  if (curId !== '' && curId !== null && curId !== undefined) return; // 已经有记录了
+  const fields = tableFields.value;
+  const dateIdx = fields.findIndex((f) => f.type === 'date');
+  const t = new Date();
+  const today = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+  const bodyStyle = { vt: 2, tb: 1, fs: 12, bg: null, ht: null, cl: null, bl: null };
+  if (dateIdx >= 0) {
+    const cur = sheet.getRange(rowIndex, dateIdx + 1, 1, 1).getValue?.();
+    if (cur === '' || cur === null || cur === undefined) {
+      sheet.getRange(rowIndex, dateIdx + 1, 1, 1).setValue({ v: today, s: bodyStyle });
+    }
+  }
+  const body: Record<string, any> = {};
+  fields.forEach((f, fi) => {
+    let v: any = '';
+    try {
+      v = sheet.getRange(rowIndex, fi + 1, 1, 1).getValue?.();
+    } catch {
+      v = '';
+    }
+    const s = v === null || v === undefined ? '' : String(v).trim();
+    if (s !== '') body[f.key] = f.type === 'number' ? Number(s) : s;
+  });
+  (props.fields as any[]).forEach((f) => {
+    const cur = body[f.key];
+    if (f.required && (cur === undefined || cur === '' || cur === null)) body[f.key] = '待填写';
+  });
+  if (!Object.keys(body).length) return;
+  suppressCreateUntil = Date.now() + 2000;
+  try {
+    const res: any = await bizApi.create(props.prefix, props.entity, body);
+    if (res?.id) {
+      sheet.getRange(rowIndex, 0, 1, 1).setValue({ v: res.id, s: bodyStyle });
+      rows.value = [{ id: res.id, ...body } as any, ...rows.value];
+      total.value += 1;
+      ElMessage.success('已新增一行（可继续修改）');
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || '新增失败');
+  }
+}
+
+function bindEvents() {
+  if (!univerAPI) return;
+  try {
+    univerAPI.addEvent(univerAPI.Event.SheetValueChanged, () => scheduleSync());
+    univerAPI.addEvent(univerAPI.Event.SelectionChanged, () => scheduleVerify());
+    // 日期浮层：点外部 / Esc / 滚轮 / 滚动 都关闭
+    document.addEventListener('mousedown', closePickerOnOutside, true);
+    document.addEventListener('keydown', closePickerOnEsc, true);
+    document.addEventListener('wheel', closePickerOnOutside, true);
+    window.addEventListener('scroll', () => { if (datePicker.visible) closeDatePicker(); }, true);
+    // 捕获右键菜单里的「删除」点击（Univer 菜单是它自己的 DOM）
+    document.addEventListener(
+      'click',
+      (ev) => {
+        const el = ev.target as HTMLElement | null;
+        const txt = (el?.innerText || '').trim();
+        if (/^删除(选中)?行/.test(txt)) {
+          const ids = selIds();
+          if (ids.length) deleteByIds(ids);
+        } else if (/^在上方插入|^在下方插入/.test(txt)) {
+          const r = selRange();
+          if (r) createInsertedRow(r.startRow);
+        }
+      },
+      true,
+    );
+    // 双击日期列 → 弹出日期选择框
+    setTimeout(() => {
+      const h = host.value as HTMLElement | null;
+      if (!h) return;
+      h.addEventListener('dblclick', (ev) => tryOpenDatePicker(ev as MouseEvent), true);
+      h.addEventListener('click', () => scheduleVerify(), true);
+      h.addEventListener('keyup', () => scheduleVerify(), true);
+      h.addEventListener('contextmenu', () => setTimeout(() => scheduleVerify(), 2500), true);
+    }, 800);
+  } catch (e) {
+    console.warn('Univer 事件绑定失败', e);
+  }
+}
+
+/* ---------------- 数据 ---------------- */
+
+function px(v: any, fallback = 130): number {
+  if (typeof v === 'number') return v;
+  if (typeof v === 'string') {
+    const n = Number.parseInt(v, 10);
+    if (!Number.isNaN(n)) return n;
+  }
+  return fallback;
+}
+
+function optionsOf(f: FieldDef): string[] {
+  if (f.options) return f.options;
+  if (f.optionsKey) return props.options[f.optionsKey] || [];
+  return [];
+}
+
+function selectOptions(f: FieldDef): string[] {
+  const items = props.optionItems?.[f.optionsKey || ''];
+  if (items?.length) return items.map((i) => String(i.value));
+  return optionsOf(f);
+}
+
+/** 布局持久化：列宽 / 行高存 localStorage，下次进入沿用 */
+const LAYOUT_KEY = () => `grid-layout:v2:${props.entity}`;
+
+function loadLayout(): any {
+  try {
+    const raw = localStorage.getItem(LAYOUT_KEY());
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLayout() {
+  try {
+    const wb = univerAPI?.getActiveWorkbook?.();
+    const sh = wb?.getActiveSheet?.();
+    if (!sh) return;
+    const snap = wb.save?.();
+    const sheetData = snap?.sheets?.[currentSheetId] || Object.values(snap?.sheets || {})[0];
+    if (!sheetData) return;
+    const layout = { columnData: sheetData.columnData || {}, rowData: sheetData.rowData || {} };
+    localStorage.setItem(LAYOUT_KEY(), JSON.stringify(layout));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 视觉宽度：中文算 2，英文算 1 */
+function visualLen(t: string): number {
+  return Array.from(t || '').reduce(
+    (n, ch) => n + (/[\u4e00-\u9fa5\u3000-\u303f\uff00-\uffef]/.test(ch) ? 2 : 1),
+    0,
+  );
+}
+
+/** 计算一列的自动宽度（px）：表头和内容取最大，夹在 100~420 之间 */
+/** 字段显式宽度（"120px" / 120），没配就自动算 */
+function widthOf(field: FieldDef, values: string[]): number {
+  const raw = (field as any).width;
+  if (raw !== undefined && raw !== null && raw !== '') {
+    const n = Number(String(raw).replace(/[^\d.]/g, ''));
+    if (Number.isFinite(n) && n > 40) return n;
+  }
+  return autoWidth(field, values);
+}
+
+function autoWidth(field: FieldDef, values: string[]): number {
+  const head = visualLen(field.label) + 3;
+  let max = head;
+  // 只统计前 200 行，够用了，避免大数据量卡顿
+  for (let i = 0; i < Math.min(values.length, 200); i += 1) {
+    const len = visualLen(values[i] || '');
+    if (len > max) max = len;
+    if (max > 60) {
+      max = 60;
+      break;
+    }
+  }
+  const px = Math.round(max * 7.2 + 26);
+  return Math.max(100, Math.min(420, px));
+}
+
+/** 计算某行需要的高度：按各列宽度算出行数，取最大 */
+function autoRowHeight(values: string[], widths: number[]): number {
+  let lines = 1;
+  values.forEach((v, i) => {
+    const text = v || '';
+    if (!text) return;
+    const usable = Math.max(40, (widths[i] || 120) - 14);
+    const perLine = Math.max(4, Math.floor(usable / 7.2));
+    const need = Math.ceil(visualLen(text) / perLine);
+    if (need > lines) lines = need;
+  });
+  return Math.min(120, Math.max(30, lines * 21 + 8));
+}
+
+/** 条件着色规则（复制 Excel 里的“颜色标记”） */
+const COLOR_RULES: Record<string, Record<string, string>> = {
+  is_complete: { 是: '#DCFCE7', 否: '#FEE2E2' },
+  difficulty: {
+    '简单': '#DCEEFE',
+    '一般': '#FFF3D6',
+    '难': '#FFD9D6',
+    '从零开始': '#FFE4C4',
+    '特殊任务': '#E4E4FB',
+  },
+  urgency: { '低': '#DCFCE7', '中': '#FEF3C7', '高': '#FECACA' },
+  work_type: {
+    'bug修复': '#FECACA',
+    '新增需求': '#DBEAFE',
+    '维护任务': '#DCFCE7',
+    '学习': '#E0F2FE',
+    '文档编辑': '#F3E8FF',
+    '需求变更': '#FDE68A',
+    '附加需求': '#E5E7EB',
+    '其他非代码需求': '#E5E7EB',
+    '新增项目开发': '#CFFAFE',
+    '未解决': '#FCA5A5',
+  },
+  status: {
+    '已完成': '#DCFCE7',
+    '进行中': '#DBEAFE',
+    '暂停': '#FECACA',
+    '规划中': '#F3F4F6',
+    '已解决': '#DCFCE7',
+    '处理中': '#FEF3C7',
+    '待处理': '#FECACA',
+  },
+  severity: { '致命': '#FCA5A5', '严重': '#FDBA74', '一般': '#FEF08A', '轻微': '#DCFCE7' },
+  priority: { '高': '#FECACA', '中': '#FEF3C7', '低': '#DCFCE7' },
+};
+
+function cellStyle(field: FieldDef, value: any): any {
+  const key = String(value ?? '').trim();
+  // 优先用字典里配的颜色（配置项页面可改）
+  const dictColors = (props.options as any)?._colors?.[field.optionsKey || ''];
+  if (dictColors && key) {
+    const c = dictColors[key];
+    if (c && (c.bg || c.fg)) {
+      const style: any = {};
+      if (c.bg) style.bg = { rgb: c.bg };
+      if (c.fg) style.cl = { rgb: c.fg };
+      return style;
+    }
+  }
+  // 兜底：内置的语义色
+  const rules = COLOR_RULES[field.key];
+  if (!rules) return null;
+  const bg = rules[key];
+  return bg ? { bg: { rgb: bg } } : null;
+}
+
+function buildSnapshot() {
+  const fields = tableFields.value;
+  const cellData: Record<string, any> = {};
+  const columnData: Record<string, any> = {};
+
+  const headStyle = {
+    bl: 1,
+    bg: { rgb: '#F1F5F9' },
+    cl: { rgb: '#334155' },
+    vt: 2,
+    ht: 1,
+    fs: 12,
+    bl: 1,
+  };
+  const bodyStyle = { vt: 2, tb: 1, fs: 12 };
+
+  cellData[0] = {};
+  const widths: number[] = [];
+  // 第 0 列存记录 ID（隐藏），用于识别「哪一行被删了」
+  cellData[0][0] = { v: 'ID', s: headStyle };
+  widths[0] = 70;
+  columnData[0] = { w: 70, hd: 1 };
+
+  fields.forEach((f, i) => {
+    const c = i + 1;
+    cellData[0][c] = { v: f.label, s: headStyle };
+    const columnValues = rows.value.map((r) => String(r[f.key] ?? ''));
+    const w = widthOf(f, columnValues);
+    widths[c] = w;
+    columnData[c] = { w };
+  });
+
+  const rowData: Record<string, any> = {};
+  rows.value.forEach((r, i) => {
+    const rowKey = i + 1;
+    cellData[rowKey] = {};
+    const rowValues: string[] = [];
+    cellData[rowKey][0] = { v: r.id ?? '', s: { ...bodyStyle, fs: 10, cl: { rgb: '#94A3B8' } } };
+    rowValues[0] = r.id === null || r.id === undefined ? '' : String(r.id);
+    fields.forEach((f, i) => {
+      const c = i + 1;
+      const v = r[f.key];
+      rowValues[c] = v === null || v === undefined ? '' : String(v);
+      // 空单元格也写样式，保证整列上下居中
+      if (v === null || v === undefined || v === '') {
+        cellData[rowKey][c] = { v: '', s: bodyStyle };
+        return;
+      }
+      const extra = cellStyle(f, v);
+      cellData[rowKey][c] = extra ? { v, s: { ...bodyStyle, ...extra } } : { v, s: bodyStyle };
+    });
+    // 行高按内容换行行数自适应
+    rowData[rowKey] = { h: autoRowHeight(rowValues, widths) };
+  });
+
+  // 合并用户手动调整过的列宽 / 行高
+  const saved = loadLayout();
+  if (saved?.columnData) {
+    Object.entries(saved.columnData).forEach(([k, v]: any) => {
+      if (columnData[k] && v?.w) columnData[k].w = v.w;
+    });
+  }
+  if (saved?.rowData) {
+    Object.assign(rowData, saved.rowData);
+  }
+
+  const sheetId = `sheet-${props.entity}`;
+  currentSheetId = sheetId;
+  return {
+    id: `wb-${props.entity}`,
+    name: props.title,
+    sheetOrder: [sheetId],
+    sheets: {
+      [sheetId]: {
+        id: sheetId,
+        name: props.title.slice(0, 12),
+        rowCount: Math.max(rows.value.length + 30, 60),
+        columnCount: Math.max(fields.length + 1, 8),
+        cellData,
+        columnData,
+        rowData,
+        freeze: { xSplit: 0, ySplit: 1, startRow: 1, startColumn: 0 },
+        defaultRowHeight: 38,
+        defaultColumnWidth: 120,
+        zoomRatio: 1,
+      },
+    },
+  };
+}
+
+async function renderSheet() {
+  await nextTick();
+  if (!univerAPI || !host.value) return;
+  muting = true;
+  try {
+    try {
+      univerAPI.disposeUnit?.(`wb-${props.entity}`);
+    } catch {
+      /* ignore */
+    }
+    filledAfter.clear();
+    univerAPI.createWorkbook(buildSnapshot());
+    try {
+      const sh0 = univerAPI.getActiveWorkbook?.()?.getActiveSheet?.();
+      sh0?.hideColumn?.(0);
+    } catch {
+      /* ignore */
+    }
+    applyValidations();
+    applyCellColors();
+  } catch (e: any) {
+    ElMessage.error(e?.message || '渲染失败');
+  } finally {
+    setTimeout(() => {
+      muting = false;
+    }, 120);
+  }
+}
+
+/** 给单元格上色：用 setValue({v, s}) 这条官方文档里的路径 */
+function applyCellColors() {
+  try {
+    const wb = univerAPI?.getActiveWorkbook?.();
+    const sh = wb?.getActiveSheet?.();
+    if (!sh) return;
+    const fields = tableFields.value;
+    let applied = 0;
+
+    // 按「表格里实际的行」上色，而不是按内存里的记录：
+    // 这样右键插入的新行也会自动带上同样的配色格式
+    const maxRows = Number(sh.getMaxRows?.() || rows.value.length + 30);
+    const rowCount = Math.max(rows.value.length + 20, 2);
+    const values: any[][] =
+      sh.getRange(0, 0, Math.min(rowCount, maxRows), fields.length + 1).getValues() || [];
+
+    fields.forEach((f, idx) => {
+      const col = idx + 1;
+      const hasRule = !!COLOR_RULES[f.key] || !!(props.options as any)?._colors?.[f.optionsKey || ''];
+      if (!hasRule) return;
+      for (let r = 1; r < values.length; r += 1) {
+        const line = values[r] || [];
+        const v = line[col];
+        if (v === null || v === undefined || v === '') continue;
+        const style = cellStyle(f, String(v));
+        if (!style) continue;
+        const s2: any = { vt: 2, tb: 1, fs: 12 };
+        if (style.bg) s2.bg = style.bg;
+        if (style.cl) s2.cl = style.cl;
+        sh.getRange(r, col, 1, 1).setValue({ v, s: s2 });
+        applied += 1;
+      }
+    });
+    console.info(`[grid] 已着色 ${applied} 个单元格`);
+  } catch (e) {
+    console.warn('单元格着色失败', e);
+  }
+}
+
+/** 新插入的空行：复制上一行的行高（以及统一的基础样式），保证看起来一致 */
+/** 给新插入的行补上当天日期（只处理已经有内容、且日期为空的行） */
+function autoFillToday() {
+  try {
+    const sh = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+    if (!sh) return;
+    const fields = tableFields.value;
+    const dateIdx = fields.findIndex((f) => f.type === 'date');
+    if (dateIdx < 0) return;
+    const maxRows = Number(sh.getMaxRows?.() || 0);
+    const maxCols = Number(sh.getMaxColumns?.() || 0);
+    const rowCount = Math.min(Math.max(rows.value.length + 25, 3), maxRows);
+    const colCount = Math.min(fields.length + 1, maxCols);
+    const values: any[][] = sh.getRange(0, 0, rowCount, colCount).getValues() || [];
+    const t = new Date();
+    const today = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+    for (let r = 1; r < values.length; r += 1) {
+      const line = values[r] || [];
+      const id = line[0];
+      if (id !== '' && id !== null && id !== undefined) continue;
+      const dateVal = line[dateIdx + 1];
+      if (dateVal !== '' && dateVal !== null && dateVal !== undefined) continue;
+      // 必须已经有其它内容，才认为是「用户新插入并开始填写的行」
+      const hasContent = fields.some((_f, i) => {
+        if (i === dateIdx) return false;
+        const v = line[i + 1];
+        return v !== '' && v !== null && v !== undefined && String(v).trim() !== '';
+      });
+      if (!hasContent) continue;
+      sh.getRange(r, dateIdx + 1, 1, 1).setValue(today);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function normalizeInsertedRows() {
+  try {
+    const sh = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+    if (!sh) return;
+    const maxRows = Number(sh.getMaxRows?.() || 0);
+    if (!maxRows) return;
+    const fields = tableFields.value;
+    const rowCount = Math.min(Math.max(rows.value.length + 25, 3), maxRows);
+    const values: any[][] = sh.getRange(0, 0, rowCount, 1).getValues() || [];
+    for (let r = 1; r < Math.min(values.length, maxRows - 1); r += 1) {
+      const id = values[r]?.[0];
+      if (id !== '' && id !== null && id !== undefined) continue;
+      // 空行：沿用上一行行高
+      let prevH = 0;
+      try {
+        prevH = Number(sh.getRowHeight?.(r - 1) || 0);
+      } catch {
+        prevH = 0;
+      }
+      if (prevH > 0) {
+        try {
+          sh.setRowHeight?.(r, prevH);
+        } catch {
+          /* ignore */
+        }
+      }
+      // 顺手把基础字号/换行样式补齐（下拉列还会被 applyCellColors 二次上色）
+      for (let c = 1; c <= fields.length; c += 1) {
+        const v = sh.getRange(r, c, 1, 1).getValue?.() ?? '';
+        if (v === '' || v === null || v === undefined) continue;
+        sh.getRange(r, c, 1, 1).setValue({ v, s: { vt: 2, tb: 1, fs: 12 } });
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function applyValidations() {
+  try {
+    const wb = univerAPI?.getActiveWorkbook?.();
+    const sh = wb?.getActiveSheet?.();
+    if (!sh) return;
+    const rowCount = rows.value.length;
+    if (rowCount < 1) return;
+    tableFields.value.forEach((f, idx) => {
+      const col = idx + 1;
+      if (f.type !== 'select') return;
+      const list = selectOptions(f).filter((x) => x !== '');
+      if (!list.length) return;
+      const rule = univerAPI
+        .newDataValidation()
+        .requireValueInList(list, false, !!f.multiple)
+        .setAllowInvalid(false)
+        .setAllowBlank(true)
+        .build();
+      sh.getRange(1, col, rowCount, 1).setDataValidation(rule);
+    });
+  } catch (e) {
+    console.warn('数据验证设置失败', e);
+  }
+}
+
+async function load() {
+  loading.value = true;
+  try {
+    const params: Record<string, any> = { page: 1, pageSize: 3000 };
+    if (keyword.value) params.keyword = keyword.value;
+    for (const [k, v] of Object.entries(filterValues)) {
+      if (v !== '' && v !== undefined && v !== null) params[k] = v;
+    }
+    if (props.dateField && dateRange.value?.length === 2) {
+      params.dateFrom = dateRange.value[0];
+      params.dateTo = dateRange.value[1];
+    }
+    const res = await bizApi.list(props.prefix, props.entity, params);
+    let items = res.items || [];
+    const keys: string[] = props.sortKeys || [];
+    if (keys.length) {
+      items = [...items].sort((a: any, b: any) => {
+        for (const k of keys) {
+          const av = String(a?.[k] ?? '');
+          const bv = String(b?.[k] ?? '');
+          if (av === bv) continue;
+          // 倒序：2026 年的类别排在 2025 前面
+          return bv.localeCompare(av, 'zh-CN');
+        }
+        return Number(b?.id || 0) - Number(a?.id || 0);
+      });
+    }
+    rows.value = items;
+    total.value = res.total || 0;
+    denied.value = false;
+    await renderSheet();
+  } catch (e: any) {
+    const msg = e?.response?.data?.message || e?.message || '';
+    if (String(msg).includes('无权限')) {
+      denied.value = true;
+      rows.value = [];
+      total.value = 0;
+    } else {
+      ElMessage.error(msg || '加载失败');
+    }
+  } finally {
+    loading.value = false;
+  }
+}
+
+/* ---------------- 交互 ---------------- */
+
+/** 休息类型 → 自动休息小时（只对双休/单休自动补 8 小时，其余手动） */
+const REST_HOURS: Record<string, number> = {
+  '双休': 8,
+  '单休': 8,
+  '不休息': 0,
+  '补班': 0,
+  '加班': 0,
+};
+
+
+
+async function addRow() {
+  if (!canCreate.value) return ElMessage.warning('无权限新增');
+  // 直接用「插入行」的同一套逻辑：补日期+默认值 → 立刻建档，不用再点保存
+  const body: Record<string, any> = {};
+  for (const f of tableFields.value) {
+    if (f.defaultValue !== undefined && f.defaultValue !== '') body[f.key] = f.defaultValue;
+  }
+  const dateField = tableFields.value.find((f) => f.type === 'date');
+  if (dateField && !body[dateField.key]) {
+    const t = new Date();
+    body[dateField.key] = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+  }
+  (props.fields as any[]).forEach((f) => {
+    const cur = body[f.key];
+    if (f.required && (cur === undefined || cur === '' || cur === null)) body[f.key] = '待填写';
+  });
+  suppressCreateUntil = Date.now() + 2500;
+  try {
+    const res: any = await bizApi.create(props.prefix, props.entity, body);
+    if (res?.id) {
+      ElMessage.success('已新增一行，直接改就行');
+      await load();
+      try {
+        const sh = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+        sh?.scrollToCell?.(1, 0);
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || '新增失败');
+  }
+}
+
+/** 工具栏「删除选中行」：不依赖右键菜单，选中哪行删哪行 */
+async function deleteSelectedRows() {
+  const ids = selIds();
+  if (!ids.length) return ElMessage.warning('请先选中要删除的行');
+  try {
+    await deleteByIds(ids);
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || '删除失败');
+  }
+}
+
+const newRowCount = computed(() => rows.value.filter((r: any) => r.__new).length);
+const hasNewRows = computed(() => newRowCount.value > 0);
+
+async function saveNewRows() {
+  suppressCreateUntil = Date.now() + 4000;
+  const news = rows.value.filter((r) => r.__new);
+  if (!news.length) return ElMessage.info('没有待保存的新行');
+  let ok = 0;
+  for (const row of news) {
+    const body: Record<string, any> = {};
+    for (const f of tableFields.value) {
+      const v = row[f.key];
+      if (v !== undefined && v !== null && v !== '') body[f.key] = v;
+    }
+    if (!Object.keys(body).length) continue;
+    const missing = props.fields.find((f) => f.required && !body[f.key]);
+    if (missing) return ElMessage.warning(`「${missing.label}」是必填项`);
+    try {
+      await bizApi.create(props.prefix, props.entity, body);
+      ok += 1;
+    } catch (e: any) {
+      ElMessage.error(e?.response?.data?.message || '保存失败');
+    }
+  }
+  if (ok) ElMessage.success(`已新增 ${ok} 行`);
+  await load();
+}
+
+function search() {
+  load();
+}
+
+function resetFilter() {
+  keyword.value = '';
+  for (const k of Object.keys(filterValues)) delete filterValues[k];
+  dateRange.value = null;
+  load();
+}
+
+function fitWidth() {
+  try {
+    localStorage.removeItem(LAYOUT_KEY());
+  } catch {
+    /* ignore */
+  }
+  renderSheet();
+}
+
+/** 按中国法定节假日表补休息日：每个非工作日补一行空行（周末=周六周日两行） */
+async function autoFillRest() {
+  try {
+    const { reportApi } = await import('#/api/report');
+    const year = new Date().getFullYear();
+    const res: any = await reportApi.holidays(year);
+    const days = (res?.days || []) as Array<{
+      date: string;
+      holiday: boolean;
+      weekend: boolean;
+      name: string;
+    }>;
+    // 只补今天及以前的休息日，避免把未来日期也铺满
+    const today = new Date().toISOString().slice(0, 10);
+    const restDays = days.filter((d) => (d.holiday || d.weekend) && d.date <= today);
+    if (!restDays.length) return ElMessage.info('没有可补的休息日');
+
+    const existing = new Set(rows.value.map((r) => String(r.work_date || '')));
+    const toAdd = restDays.filter((d) => !existing.has(d.date));
+    if (!toAdd.length) return ElMessage.success('休息日已经补齐了');
+
+    const go = await ElMessageBox.confirm(
+      `将补 ${toAdd.length} 行休息日（${year} 年周末 + 法定假日），休息类型自动设为「双休」，休息时间 8 小时。继续吗？`,
+      '补休息日',
+      { type: 'info' },
+    ).catch(() => null);
+    if (!go) return;
+
+    let ok = 0;
+    for (const d of toAdd) {
+      try {
+        await bizApi.create(props.prefix, props.entity, {
+          work_date: d.date,
+          rest_type: '双休',
+          rest_hours: 8,
+          content: d.name ? `${d.name}` : '',
+        });
+        ok += 1;
+      } catch {
+        /* 跳过 */
+      }
+    }
+    ElMessage.success(`已补 ${ok} 行休息日`);
+    await load();
+  } catch (e: any) {
+    ElMessage.error(e?.message || '补休息日失败');
+  }
+}
+
+async function exportCsv() {
+  try {
+    const { reportApi } = await import('#/api/report');
+    await reportApi.downloadCsv(props.entity);
+    ElMessage.success('已导出 CSV');
+  } catch (e: any) {
+    ElMessage.error(e?.message || '导出失败');
+  }
+}
+
+/* ---------------- SheetJS 导入/导出 ---------------- */
+
+async function ensureXlsx(): Promise<any> {
+  const w = window as any;
+  if (w.XLSX) return w.XLSX;
+  await new Promise<void>((resolve, reject) => {
+    const el = document.createElement('script');
+    el.src = '/vendor/xlsx/xlsx.full.min.js';
+    el.onload = () => resolve();
+    el.onerror = () => reject(new Error('SheetJS 加载失败'));
+    document.head.appendChild(el);
+  });
+  return w.XLSX;
+}
+
+async function exportExcel() {
+  try {
+    const XLSX = await ensureXlsx();
+    const fields = tableFields.value;
+    const aoa: any[][] = [fields.map((f) => f.label)];
+    for (const r of rows.value) {
+      aoa.push(
+        fields.map((f) => {
+          const v = r[f.key];
+          if (v === null || v === undefined) return '';
+          return f.type === 'number' ? Number(v) : String(v);
+        }),
+      );
+    }
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, '数据');
+    XLSX.writeFile(wb, `${props.title}-${new Date().toISOString().slice(0, 10)}.xlsx`);
+    ElMessage.success('已导出 Excel');
+  } catch (e: any) {
+    ElMessage.error(e?.message || '导出失败');
+  }
+}
+
+function calcHeight() {
+  hostHeight.value = Math.max(360, window.innerHeight - 250);
+}
+function onResize() {
+  calcHeight();
+}
+
+let pollTimer: any = null;
+
+onMounted(async () => {
+  calcHeight();
+  await initUniver();
+  await load();
+  window.addEventListener('resize', onResize);
+  // 兜底：每 5 秒核对一次行数，防止右键删行没有事件可捕获
+  clearInterval(pollTimer);
+  pollTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') verifyRows();
+  }, 1000);
+});
+
+onBeforeUnmount(() => {
+  clearInterval(pollTimer);
+  clearTimeout(verifyTimer);
+  saveLayout();
+  window.removeEventListener('resize', onResize);
+  try {
+    univer?.dispose?.();
+  } catch {
+    /* ignore */
+  }
+});
+</script>
+
+<template>
+  <div class="flex h-full w-full min-w-0 flex-col gap-1 p-0">
+    <el-form
+      class="w-full rounded-lg border bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900"
+      :inline="true"
+      size="small"
+      label-width="auto"
+      @submit.prevent
+    >
+      <el-form-item :label="title">
+        <span class="text-xs text-gray-400">共 {{ total }} 条</span>
+      </el-form-item>
+
+      <el-form-item v-if="keywordSearch" label="关键字">
+        <el-input
+          v-model="keyword"
+          placeholder="内容 / 项目"
+          clearable
+          style="width: 150px"
+          @keyup.enter="search"
+        />
+      </el-form-item>
+
+      <el-form-item v-for="f in filters" :key="f.key" :label="f.label">
+        <el-select v-model="filterValues[f.key]" placeholder="全部" clearable style="width: 130px">
+          <el-option v-for="o in optionsOf(f)" :key="o" :label="o" :value="o" />
+        </el-select>
+      </el-form-item>
+
+      <el-form-item v-if="dateField" label="日期区间">
+        <el-date-picker
+          v-model="dateRange"
+          type="daterange"
+          value-format="YYYY-MM-DD"
+          start-placeholder="开始"
+          end-placeholder="结束"
+          style="width: 230px"
+        />
+      </el-form-item>
+
+      <el-form-item>
+        <el-button type="primary" @click="search">查询</el-button>
+        <el-button @click="resetFilter">重置</el-button>
+      </el-form-item>
+
+      <el-form-item class="float-right">
+        <el-button v-if="canCreate" type="primary" @click="addRow">+ 新增一行</el-button>
+        <el-button v-if="canDelete" type="danger" plain @click="deleteSelectedRows">删除选中行</el-button>
+        <el-button @click="fitWidth">列宽自适应</el-button>
+        <el-button v-if="entity === 'daily'" type="success" plain @click="autoFillRest">
+          补休息日
+        </el-button>
+        <el-button v-if="prefix === 'biz'" @click="exportCsv">导出 CSV</el-button>
+        <el-button v-if="prefix === 'biz'" type="warning" plain @click="exportExcel">
+          导出 Excel
+        </el-button>
+      </el-form-item>
+    </el-form>
+
+    <div class="relative min-h-0 w-full flex-1 overflow-hidden rounded-lg border dark:border-gray-700">
+      <div
+        v-show="!denied && !libError"
+        ref="host"
+        :style="{ height: `${hostHeight}px`, width: '100%' }"
+      ></div>
+
+      <div
+        v-if="libLoading"
+        class="absolute inset-0 flex items-center justify-center bg-white text-xs text-gray-400 dark:bg-gray-900"
+      >
+        正在加载表格引擎…
+      </div>
+      <div
+        v-else-if="libError"
+        class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-white text-xs text-red-500 dark:bg-gray-900"
+      >
+        <span>表格引擎加载失败</span>
+        <span class="text-gray-400">{{ libError }}</span>
+      </div>
+      <div v-if="denied" class="py-16 text-center text-gray-400">
+        🔒 当前账号没有查看「{{ title }}」的权限
+      </div>
+    </div>
+
+    <!-- 日期选择浮层（原生日期控件，双击日期格弹出） -->
+    <input
+      v-if="datePicker.visible"
+      class="datePickerWrap"
+      type="date"
+      :value="datePicker.value"
+      :style="{
+        position: 'fixed',
+        left: datePicker.x + 'px',
+        top: datePicker.y + 'px',
+        zIndex: 4000,
+        width: '170px',
+        padding: '4px 6px',
+        fontSize: '13px',
+        border: '1px solid #93C5FD',
+        borderRadius: '6px',
+        background: '#fff',
+        boxShadow: '0 6px 18px rgba(0,0,0,0.15)',
+      }"
+      @change="onPickerChange"
+      @blur="onPickerBlur()"
+      @keydown.esc="closeDatePicker()"
+    />
+
+<div class="flex items-center justify-between px-1 text-xs text-gray-400">
+      <span>
+        共 {{ total }} 条 · 双击单元格编辑 · 顶部公式栏 · 拖选区域复制粘贴 · 列宽可拖拽
+      </span>
+      <span>Ctrl+Z 撤销 · Ctrl+C/V 与 Excel 互通</span>
+    </div>
+  </div>
+</template>
+
+<style>
+/* 日期面板浮在表格之上（Univer 画布 z-index 较高） */
+.el-date-picker__popper,
+.el-picker__popper,
+.el-popper.is-pure {
+  z-index: 4000 !important;
+}
+.datePickerWrap {
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.12);
+  border-radius: 6px;
+}
+
+/* Univer 容器铺满 */
+.univer-container {
+  height: 100%;
+}
+</style>

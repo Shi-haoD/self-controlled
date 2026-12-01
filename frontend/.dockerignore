@@ -1,0 +1,45 @@
+# Git 相关文件
+.git
+.gitignore
+.gitattributes
+
+# 文档和说明
+README.md
+*.md
+
+# 测试文件
+test/
+tests/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 开发工具配置
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# 环境变量
+.env
+.env.local
+.env.*.local
+
+# 构建产物
+dist/
+build/
+*.log
+
+# Docker 无关文件
+docker-compose.override.yml
+.dockerignore
+
+# 其他不必要的文件
+*.bak
+*.tmp
+.cache/
