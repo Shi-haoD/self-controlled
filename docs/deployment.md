@@ -9,7 +9,7 @@
 阿里云 59.110.52.22 : 80  (frps，备案绑定在这台)
   │  frp 隧道 :7000
   ▼
-腾讯云 49.232.185.105 (Ubuntu 22.04 / 4C4G / 40G)
+云服务器 <SERVER_IP> (Ubuntu 22.04 / 4C4G / 40G)
   ├─ frpc（systemd，开机自启）
   ├─ self_frontend  nginx:stable-alpine  127.0.0.1:8080
   │     ├─ /            → /usr/share/nginx/html（前端 dist）
@@ -56,7 +56,7 @@ VITE_ARCHIVER=false
 
 ```bash
 tar czf dist.tgz -C playground/dist .
-scp dist.tgz ubuntu@49.232.185.105:/tmp/
+scp dist.tgz ubuntu@<SERVER_IP>:/tmp/
 ```
 
 ### 3.3 替换（注意顺序）
