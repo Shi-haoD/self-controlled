@@ -1,0 +1,280 @@
+# API 路由清单
+
+> 由 `scripts/gen_skill_docs.py` 自动生成，改动后端后请重新运行。
+
+所有接口统一返回 `{code, message, data}`；成功 `code=0`。
+鉴权：`Authorization: Bearer <accessToken>`；权限校验见 `backend/app/core/perms.py`。
+
+## `/api/v1/auth`（`auth.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | `/api/v1/auth/login` |
+| POST | `/api/v1/auth/register` |
+| GET | `/api/v1/auth/codes` |
+| GET | `/api/v1/auth/ping` |
+| POST | `/api/v1/auth/logout` |
+| POST | `/api/v1/auth/reset-admin-password` |
+| POST | `/api/v1/auth/refresh` |
+
+## `/api/v1/user`（`user.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/user/info` |
+
+## `/api/v1/menu`（`menu.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/menu/all` |
+| GET | `/api/v1/menu/tree` |
+| POST | `/api/v1/menu/sync` |
+
+## `/api/v1/timezone`（`timezone.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/timezone/getTimezoneOptions` |
+| GET | `/api/v1/timezone/getTimezone` |
+| POST | `/api/v1/timezone/setTimezone` |
+
+## `/api/v1/worklog`（`worklog.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/worklog` |
+| POST | `/api/v1/worklog` |
+
+## `/api/v1/system`（`system.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/system/codes` |
+| GET | `/api/v1/system/codes/all` |
+| GET | `/api/v1/system/menus` |
+| GET | `/api/v1/system/menus/all` |
+| GET | `/api/v1/system/menus/list` |
+| GET | `/api/v1/system/timezones` |
+| GET | `/api/v1/system/timezones/options` |
+
+## `/api/v1/ai`（`ai.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai/providers` |
+| POST | `/api/v1/ai/providers` |
+| PUT | `/api/v1/ai/providers/{provider_id}` |
+| DELETE | `/api/v1/ai/providers/{provider_id}` |
+| GET | `/api/v1/ai/providers/{provider_id}/models` |
+| POST | `/api/v1/ai/providers/{provider_id}/default` |
+| POST | `/api/v1/ai/providers/{provider_id}/test` |
+| GET | `/api/v1/ai/config` |
+| PUT | `/api/v1/ai/config` |
+| POST | `/api/v1/ai/chat` |
+| POST | `/api/v1/ai/chat/stream` |
+| GET | `/api/v1/ai/conversations` |
+| GET | `/api/v1/ai/conversations/{conversation_id}` |
+| PUT | `/api/v1/ai/conversations/{conversation_id}` |
+| DELETE | `/api/v1/ai/conversations/{conversation_id}` |
+| GET | `/api/v1/ai/usage/summary` |
+| GET | `/api/v1/ai/usage/logs` |
+
+## `/api/v1`（`biz.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/biz/dicts` |
+| GET | `/api/v1/biz/dicts/{code}/items` |
+| POST | `/api/v1/biz/dicts` |
+| DELETE | `/api/v1/biz/dicts/{dict_id}` |
+| POST | `/api/v1/biz/dict-items` |
+| PUT | `/api/v1/biz/dict-items/{item_id}` |
+| DELETE | `/api/v1/biz/dict-items/{item_id}` |
+| GET | `/api/v1/biz/options` |
+| GET | `/api/v1/biz/stats/work` |
+| GET | `/api/v1/biz/stats/overview` |
+| GET | `/api/v1/biz/stats/plan` |
+| GET | `/api/v1/admin/menus/tree` |
+| POST | `/api/v1/admin/users/{user_id}/password` |
+| GET | `/api/v1/admin/permissions/tree` |
+| GET | `/api/v1/admin/roles/{role_id}/permissions` |
+| PUT | `/api/v1/admin/roles/{role_id}/permissions` |
+| GET | `/api/v1/admin/options` |
+| GET | `/api/v1/admin/depts/tree` |
+| GET | `/api/v1/admin/roles/{role_id}/users` |
+| GET | `/api/v1/admin/depts/{dept_id}/users` |
+
+## `/api/v1/report`（`report.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/report/dashboard` |
+| GET | `/api/v1/report/mindmap` |
+| POST | `/api/v1/report/generate` |
+| GET | `/api/v1/report/export/{entity}` |
+| GET | `/api/v1/report/analytics` |
+| GET | `/api/v1/report/holidays` |
+| POST | `/api/v1/report/weekly-text` |
+
+## `/api/v1`（`ai_task.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | `/api/v1/report/save-doc` |
+| GET | `/api/v1/report/prompts` |
+| POST | `/api/v1/report/task/start` |
+| GET | `/api/v1/report/task/{tid}` |
+
+## `/api/v1/report`（`export.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/report/export/templates` |
+| POST | `/api/v1/report/export` |
+
+## `/api/v1/ppt`（`ppt.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | `/api/v1/ppt/upload` |
+| GET | `/api/v1/ppt/{tid}/structure` |
+| POST | `/api/v1/ppt/{tid}/reanalyze` |
+| GET | `/api/v1/ppt/{tid}/download` |
+| GET | `/api/v1/ppt/gen/{tid}/file` |
+
+## `/api/v1/calendar`（`calendar.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/calendar/month` |
+| POST | `/api/v1/calendar/events` |
+| PUT | `/api/v1/calendar/events/{eid}` |
+| DELETE | `/api/v1/calendar/events/{eid}` |
+| GET | `/api/v1/calendar/reminders/due` |
+| POST | `/api/v1/calendar/reminders/{eid}/ack` |
+| GET | `/api/v1/calendar/reminders/upcoming` |
+
+## `/api/v1/mindmap`（`mindmap.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/mindmap/data` |
+| POST | `/api/v1/mindmap/ai` |
+
+## `/api/v1/bug`（`bug.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | `/api/v1/bug/upload` |
+| GET | `/api/v1/bug/list` |
+| POST | `/api/v1/bug/save` |
+| POST | `/api/v1/bug/{bid}/transition` |
+| DELETE | `/api/v1/bug/{bid}` |
+| GET | `/api/v1/bug/project-board` |
+
+## `/api/v1/plan`（`plan.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/plan/years` |
+| GET | `/api/v1/plan/by-year` |
+| GET | `/api/v1/plan/export` |
+| POST | `/api/v1/plan/ai` |
+| POST | `/api/v1/plan/adopt` |
+| POST | `/api/v1/plan/ai-generate` |
+
+## `/api/v1`（`custom.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/custom/conns` |
+| POST | `/api/v1/custom/conns` |
+| PUT | `/api/v1/custom/conns/{cid}` |
+| DELETE | `/api/v1/custom/conns/{cid}` |
+| POST | `/api/v1/custom/conns/{cid}/test` |
+| POST | `/api/v1/custom/conns/test` |
+
+## `/api/v1`（`connmeta.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/custom/conns/{cid}/tables` |
+| GET | `/api/v1/custom/conns/{cid}/preview` |
+| GET | `/api/v1/custom/conns/{cid}/columns` |
+| POST | `/api/v1/custom/conns/{cid}/query` |
+| POST | `/api/v1/custom/upload` |
+
+## `/api/v1`（`automation.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai/automation/meta` |
+| GET | `/api/v1/ai/automation/jobs` |
+| POST | `/api/v1/ai/automation/jobs` |
+| PUT | `/api/v1/ai/automation/jobs/{jid}` |
+| DELETE | `/api/v1/ai/automation/jobs/{jid}` |
+| POST | `/api/v1/ai/automation/jobs/{jid}/run` |
+| GET | `/api/v1/ai/automation/logs` |
+| GET | `/api/v1/ai/automation/rest-days` |
+| POST | `/api/v1/ai/automation/rest-days` |
+| DELETE | `/api/v1/ai/automation/rest-days/{rid}` |
+
+## `/api/v1/project`（`projlink.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/project/links` |
+| POST | `/api/v1/project/links` |
+| PUT | `/api/v1/project/links/{lid}` |
+| DELETE | `/api/v1/project/links/{lid}` |
+| POST | `/api/v1/project/links/import` |
+
+## `/api/v1/apikey`（`apikey.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/apikey/keys` |
+| POST | `/api/v1/apikey/keys` |
+| PUT | `/api/v1/apikey/keys/{kid}` |
+| DELETE | `/api/v1/apikey/keys/{kid}` |
+| POST | `/api/v1/apikey/keys/{kid}/test` |
+| POST | `/api/v1/apikey/test-raw` |
+| POST | `/api/v1/apikey/keys/{kid}/models` |
+| GET | `/api/v1/apikey/keys/audit` |
+
+## `/api/v1/project`（`project_info.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | `/api/v1/project/upload` |
+| GET | `/api/v1/project/info` |
+| POST | `/api/v1/project/info` |
+| GET | `/api/v1/project/detail/{project_id}` |
+| DELETE | `/api/v1/project/info/{project_id}` |
+| GET | `/api/v1/project/candidates` |
+| POST | `/api/v1/project/info/reorder` |
+| POST | `/api/v1/project/info/quick` |
+
+## `/api/v1`（`screen.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/custom/screens` |
+| GET | `/api/v1/custom/screens/{sid}` |
+| POST | `/api/v1/custom/screens` |
+| PUT | `/api/v1/custom/screens/{sid}` |
+| DELETE | `/api/v1/custom/screens/{sid}` |
+| POST | `/api/v1/custom/screens/run` |
+| POST | `/api/v1/custom/screens/{sid}/preview` |
+| GET | `/api/v1/custom/screens/menus/parents` |
+| GET | `/api/v1/custom/screens-mounted` |
+| POST | `/api/v1/custom/screens/{sid}/mount` |
+| DELETE | `/api/v1/custom/screens/{sid}/mount` |
+
+## `/api/v1/dataset`（`dataset.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/dataset/list` |
+| POST | `/api/v1/dataset/preview` |
