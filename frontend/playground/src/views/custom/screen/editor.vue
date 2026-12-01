@@ -56,6 +56,131 @@ const wrapEl = ref<HTMLElement | null>(null);
 
 const selected = computed<W | null>(() => widgets.value.find((w) => w.id === selectedId.value) || null);
 
+/* ---------------- 撤销 / 重做 ---------------- */
+const history = ref<string[]>([]);
+const future = ref<string[]>([]);
+const MAX_HISTORY = 60;
+let snapshotLock = false;
+
+function snap() {
+  return JSON.stringify(widgets.value || []);
+}
+function pushHistory() {
+  if (snapshotLock) return;
+  const cur = snap();
+  if (history.value[history.value.length - 1] === cur) return;
+  history.value.push(cur);
+  if (history.value.length > MAX_HISTORY) history.value.shift();
+  future.value = [];
+}
+function restore(str: string) {
+  snapshotLock = true;
+  widgets.value = JSON.parse(str || '[]');
+  snapshotLock = false;
+  if (!widgets.value.some((w) => w.id === selectedId.value)) selectedId.value = '';
+}
+function undo() {
+  if (history.value.length < 2) return;
+  const cur = history.value.pop() as string;
+  future.value.push(cur);
+  restore(history.value[history.value.length - 1] as string);
+}
+function redo() {
+  if (!future.value.length) return;
+  const next = future.value.pop() as string;
+  history.value.push(next);
+  restore(next);
+}
+const canUndo = computed(() => history.value.length > 1);
+const canRedo = computed(() => future.value.length > 0);
+
+/* ---------------- 图层 ---------------- */
+const layersOpen = ref(true);
+const layers = computed(() => [...widgets.value].reverse()); // 顶层在上
+function toggleLock(w: W) {
+  w.locked = !w.locked;
+  pushHistory();
+}
+function toggleHide(w: W) {
+  w.hidden = !w.hidden;
+  pushHistory();
+}
+function layerUp(w: W) {
+  const i = widgets.value.findIndex((x) => x.id === w.id);
+  if (i < 0 || i === widgets.value.length - 1) return;
+  const arr = [...widgets.value];
+  [arr[i], arr[i + 1]] = [arr[i + 1] as W, arr[i] as W];
+  widgets.value = arr;
+  pushHistory();
+}
+function layerDown(w: W) {
+  const i = widgets.value.findIndex((x) => x.id === w.id);
+  if (i <= 0) return;
+  const arr = [...widgets.value];
+  [arr[i], arr[i - 1]] = [arr[i - 1] as W, arr[i] as W];
+  widgets.value = arr;
+  pushHistory();
+}
+
+/* ---------------- 对齐 / 分布 ---------------- */
+function align(kind: 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom') {
+  const list = selectedId.value
+    ? widgets.value.filter((w) => w.id === selectedId.value)
+    : widgets.value.slice();
+  if (!list.length) return;
+  const minX = Math.min(...list.map((w) => w.x));
+  const maxX = Math.max(...list.map((w) => w.x + w.w));
+  const minY = Math.min(...list.map((w) => w.y));
+  const maxY = Math.max(...list.map((w) => w.y + w.h));
+  list.forEach((w) => {
+    if (kind === 'left') w.x = minX;
+    if (kind === 'right') w.x = maxX - w.w;
+    if (kind === 'hcenter') w.x = Math.round((minX + maxX) / 2 - w.w / 2);
+    if (kind === 'top') w.y = minY;
+    if (kind === 'bottom') w.y = maxY - w.h;
+    if (kind === 'vcenter') w.y = Math.round((minY + maxY) / 2 - w.h / 2);
+  });
+  pushHistory();
+}
+
+function distribute(axis: 'h' | 'v') {
+  const list = [...widgets.value].sort((a, b) => (axis === 'h' ? a.x - b.x : a.y - b.y));
+  if (list.length < 3) return ElMessage.info('至少 3 个组件才能等距分布');
+  const first = list[0] as W;
+  const last = list[list.length - 1] as W;
+  const start = axis === 'h' ? first.x + first.w : first.y + first.h;
+  const end = axis === 'h' ? last.x : last.y;
+  const gap = (end - start) / (list.length - 1);
+  let cursor = start;
+  list.slice(1, -1).forEach((w) => {
+    if (axis === 'h') {
+      w.x = Math.round(cursor);
+      cursor += gap + w.w;
+    } else {
+      w.y = Math.round(cursor);
+      cursor += gap + w.h;
+    }
+  });
+  pushHistory();
+}
+
+/* ---------------- 主题预设 ---------------- */
+const THEMES = [
+  { name: '深蓝科技', mode: 'dark', bg: 'linear-gradient(135deg, #0B1220 0%, #0F172A 55%, #111C33 100%)', accent: '#3B82F6', text: '#E2E8F0' },
+  { name: '暗夜紫', mode: 'dark', bg: 'linear-gradient(135deg, #14061F 0%, #1E1033 60%, #2A1B4A 100%)', accent: '#A855F7', text: '#EDE9FE' },
+  { name: '墨绿', mode: 'dark', bg: 'linear-gradient(135deg, #04160F 0%, #06231A 60%, #0A3126 100%)', accent: '#10B981', text: '#D1FAE5' },
+  { name: '浅色简约', mode: 'light', bg: '#F8FAFC', accent: '#2563EB', text: '#1E293B' },
+];
+function applyTheme(t: any) {
+  theme.value = t.mode;
+  background.value = t.bg;
+  widgets.value.forEach((w) => {
+    if (!w.colorLocked) w.color = t.accent;
+    w.textColor = t.text;
+  });
+  pushHistory();
+}
+
 const TYPES = [
   { type: 'bar', name: '柱状图', icon: '📊' },
   { type: 'line', name: '折线图', icon: '📈' },
@@ -64,6 +189,7 @@ const TYPES = [
   { type: 'table', name: '明细表', icon: '🧾' },
   { type: 'pivot', name: '透视表', icon: '🔲' },
   { type: 'progress', name: '进度榜', icon: '📶' },
+  { type: 'filter', name: '筛选器', icon: '🔎' },
   { type: 'text', name: '文本', icon: '🔤' },
 ];
 
@@ -75,6 +201,7 @@ const SIZE: Record<string, { w: number; h: number }> = {
   table: { w: 700, h: 380 },
   pivot: { w: 760, h: 400 },
   progress: { w: 460, h: 300 },
+  filter: { w: 320, h: 110 },
   text: { w: 460, h: 110 },
 };
 
@@ -187,7 +314,8 @@ function addWidget(type: string) {
   };
   widgets.value.push(w);
   selectedId.value = w.id;
-  if (type !== 'text') void runWidget(w);
+  pushHistory();
+  if (type !== 'text' && type !== 'filter') void runWidget(w);
 }
 
 function changeType(w: W, type: string) {
@@ -198,6 +326,7 @@ function changeType(w: W, type: string) {
     if (w.w < 200) w.w = size.w;
     if (w.h < 120) w.h = size.h;
   }
+  pushHistory();
 }
 
 function select(w: W) {
@@ -208,12 +337,14 @@ function select(w: W) {
 function removeWidget(w: W) {
   widgets.value = widgets.value.filter((x) => x.id !== w.id);
   if (selectedId.value === w.id) selectedId.value = '';
+  pushHistory();
 }
 
 function duplicateWidget(w: W) {
   const copy = { ...w, id: uid(), x: w.x + 30, y: w.y + 30 };
   widgets.value.push(copy);
   selectedId.value = copy.id;
+  pushHistory();
 }
 
 function bringFront(w: W) {
@@ -296,6 +427,7 @@ function endDrag() {
   guides.h = [];
   window.removeEventListener('pointermove', onDragMove);
   window.removeEventListener('pointerup', endDrag);
+  pushHistory();
 }
 
 /* ---------------- 取数 ---------------- */
@@ -407,6 +539,8 @@ async function load() {
     ElMessage.error(e?.response?.data?.message || e?.message || '加载失败');
   } finally {
     loading.value = false;
+    history.value = [snap()];
+    future.value = [];
     setTimeout(fitScale, 60);
   }
 }
@@ -532,8 +666,36 @@ function pickDataset(d: { name: string; sql: string }) {
   runWidget(selected.value);
 }
 
+function onKeydown(ev: KeyboardEvent) {
+  const tag = (ev.target as HTMLElement)?.tagName?.toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || (ev.target as HTMLElement)?.isContentEditable) return;
+  const meta = ev.ctrlKey || ev.metaKey;
+  if (meta && ev.key.toLowerCase() === 'z' && !ev.shiftKey) {
+    ev.preventDefault();
+    undo();
+    return;
+  }
+  if ((meta && ev.key.toLowerCase() === 'y') || (meta && ev.shiftKey && ev.key.toLowerCase() === 'z')) {
+    ev.preventDefault();
+    redo();
+    return;
+  }
+  if (meta && ev.key.toLowerCase() === 'd') {
+    ev.preventDefault();
+    if (selected.value) duplicateWidget(selected.value);
+    return;
+  }
+  if (ev.key === 'Delete' || ev.key === 'Backspace') {
+    if (selected.value) {
+      ev.preventDefault();
+      removeWidget(selected.value);
+    }
+  }
+}
+
 onMounted(async () => {
   window.addEventListener('resize', onResize);
+  window.addEventListener('keydown', onKeydown);
   await Promise.all([loadConns(), loadParents()]);
   await load();
   await loadTables();
@@ -542,6 +704,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize);
+  window.removeEventListener('keydown', onKeydown);
   endDrag();
 });
 </script>
@@ -555,6 +718,38 @@ onBeforeUnmount(() => {
       <el-tag size="small" :type="kind === 'screen' ? 'primary' : 'success'">{{ kind === 'screen' ? '大屏' : '报表' }}</el-tag>
       <span class="text-xs text-gray-400">{{ canvasW }}×{{ canvasH }}</span>
       <div class="ml-auto flex flex-wrap items-center gap-1.5">
+        <el-tooltip content="撤销 (Ctrl+Z)" placement="bottom">
+          <el-button size="small" :disabled="!canUndo" @click="undo">↶</el-button>
+        </el-tooltip>
+        <el-tooltip content="重做 (Ctrl+Y)" placement="bottom">
+          <el-button size="small" :disabled="!canRedo" @click="redo">↷</el-button>
+        </el-tooltip>
+        <el-dropdown trigger="click" @command="align">
+          <el-button size="small">对齐 ▾</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="left">左对齐</el-dropdown-item>
+              <el-dropdown-item command="hcenter">水平居中</el-dropdown-item>
+              <el-dropdown-item command="right">右对齐</el-dropdown-item>
+              <el-dropdown-item command="top" divided>顶对齐</el-dropdown-item>
+              <el-dropdown-item command="vcenter">垂直居中</el-dropdown-item>
+              <el-dropdown-item command="bottom">底对齐</el-dropdown-item>
+              <el-dropdown-item command="__dh" divided @click="distribute('h')">水平等距</el-dropdown-item>
+              <el-dropdown-item command="__dv" @click="distribute('v')">垂直等距</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+        <el-dropdown trigger="click">
+          <el-button size="small">主题 ▾</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item v-for="t in THEMES" :key="t.name" @click="applyTheme(t)">
+                <span class="mr-1 inline-block h-3 w-3 rounded-sm align-middle" :style="{ background: t.bg }"></span>
+                {{ t.name }}
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <el-radio-group :model-value="zoomMode" size="small" @change="setZoom($event as any)">
           <el-radio-button label="auto">自适应</el-radio-button>
           <el-radio-button :label="0.5">50%</el-radio-button>
@@ -626,6 +821,40 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
+
+        <!-- 图层 -->
+        <div class="rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
+          <div class="flex items-center border-b px-2 py-1.5 text-xs font-medium dark:border-gray-700">
+            图层
+            <span class="ml-1 text-[10px] text-gray-400">{{ widgets.length }}</span>
+            <el-button link size="small" class="ml-auto" @click="layersOpen = !layersOpen">
+              {{ layersOpen ? '收起' : '展开' }}
+            </el-button>
+          </div>
+          <div v-show="layersOpen" class="max-h-[220px] overflow-auto p-1">
+            <div
+              v-for="w in layers"
+              :key="'ly' + w.id"
+              class="group flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[11px]"
+              :class="selectedId === w.id ? 'bg-blue-50 text-blue-600 dark:bg-gray-800' : 'hover:bg-gray-100 dark:hover:bg-gray-800'"
+              @click="select(w)"
+            >
+              <span class="opacity-60">{{ TYPES.find((t) => t.type === w.type)?.icon || '▫' }}</span>
+              <span class="truncate" :class="w.hidden ? 'line-through opacity-50' : ''">{{ w.title || w.type }}</span>
+              <span class="ml-auto flex shrink-0 items-center gap-0.5">
+                <button class="opacity-40 hover:opacity-100" :title="w.locked ? '解锁' : '锁定'" @click.stop="toggleLock(w)">
+                  {{ w.locked ? '🔒' : '🔓' }}
+                </button>
+                <button class="opacity-40 hover:opacity-100" :title="w.hidden ? '显示' : '隐藏'" @click.stop="toggleHide(w)">
+                  {{ w.hidden ? '🚫' : '👁' }}
+                </button>
+                <button class="opacity-40 hover:opacity-100" title="上移" @click.stop="layerUp(w)">↑</button>
+                <button class="opacity-40 hover:opacity-100" title="下移" @click.stop="layerDown(w)">↓</button>
+              </span>
+            </div>
+            <div v-if="!widgets.length" class="p-2 text-center text-[11px] text-gray-400">还没有组件</div>
+          </div>
+        </div>
       </div>
 
       <!-- 中：画布 -->
@@ -674,6 +903,7 @@ onBeforeUnmount(() => {
             <div
               v-for="w in widgets"
               :key="w.id"
+              v-show="!w.hidden"
               class="absolute overflow-hidden rounded border"
               :class="selectedId === w.id ? 'border-blue-500 ring-2 ring-blue-400/40' : theme === 'dark' ? 'border-white/10' : 'border-gray-200'"
               :style="{
@@ -682,6 +912,7 @@ onBeforeUnmount(() => {
                 width: `${w.w}px`,
                 height: `${w.h}px`,
                 background: theme === 'dark' ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.9)',
+                cursor: w.locked ? 'not-allowed' : 'default',
               }"
               @click.stop="select(w)"
             >
@@ -690,7 +921,12 @@ onBeforeUnmount(() => {
                 class="flex h-6 items-center gap-0.5 px-1"
                 :class="theme === 'dark' ? 'bg-white/5 text-slate-400' : 'bg-gray-50 text-gray-500'"
               >
-                <span class="cursor-move px-0.5" title="拖动" @pointerdown="(e) => startDrag(e, w, 'move')">⠿</span>
+                <span
+                  class="cursor-move px-0.5"
+                  :class="w.locked ? 'opacity-30' : ''"
+                  title="拖动"
+                  @pointerdown="(e) => !w.locked && startDrag(e, w, 'move')"
+                >⠿</span>
                 <button
                   v-for="t in TYPES"
                   :key="t.type"
@@ -702,6 +938,7 @@ onBeforeUnmount(() => {
                   {{ t.icon }}
                 </button>
                 <span class="ml-auto flex items-center gap-1 pr-1 text-[10px]">
+                  <span v-if="w.locked" title="已锁定">🔒</span>
                   <a class="cursor-pointer hover:text-blue-500" @click.stop="duplicateWidget(w)">复制</a>
                   <a class="cursor-pointer hover:text-rose-500" @click.stop="removeWidget(w)">删</a>
                 </span>
@@ -710,6 +947,7 @@ onBeforeUnmount(() => {
                 <WidgetRenderer :widget="w" :data="dataMap[w.id]" :dark="theme === 'dark'" />
               </div>
               <div
+                v-if="!w.locked"
                 class="absolute right-0 bottom-0 h-3 w-3 cursor-se-resize"
                 :class="theme === 'dark' ? 'bg-white/30' : 'bg-gray-300'"
                 @pointerdown="(e) => startDrag(e, w, 'resize')"
@@ -745,21 +983,54 @@ onBeforeUnmount(() => {
                 <el-form-item label="标题">
                   <el-input v-model="selected.title" />
                 </el-form-item>
-                <el-form-item label="数据连接">
-                  <el-select v-model="selected.conn_id" style="width: 100%">
-                    <el-option v-for="c in conns" :key="c.id" :label="c.name" :value="c.id" />
-                  </el-select>
-                </el-form-item>
-                <el-form-item label="SQL（只读）">
-                  <el-input v-model="selected.sql" type="textarea" :rows="5" />
-                </el-form-item>
-                <div class="mb-2 flex items-center gap-2">
-                  <el-button size="small" type="primary" plain @click="runWidget(selected)">试跑</el-button>
-                  <span class="text-[11px] text-gray-400">
-                    {{ dataMap[selected.id]?.rowCount ?? 0 }} 行
-                    {{ dataMap[selected.id]?.elapsedMs ? `· ${dataMap[selected.id].elapsedMs}ms` : '' }}
-                  </span>
-                </div>
+
+                <!-- 筛选器：自身不取数，只提供参数 -->
+                <template v-if="selected.type === 'filter'">
+                  <el-form-item label="显示名">
+                    <el-input v-model="selected.filterLabel" placeholder="如：项目" />
+                  </el-form-item>
+                  <el-form-item label="参数名">
+                    <el-input v-model="selected.filterParam" placeholder="如：project（SQL 里写 {{project}}）" />
+                  </el-form-item>
+                  <el-form-item label="控件">
+                    <el-select v-model="selected.filterControl" size="small">
+                      <el-option label="下拉选择" value="select" />
+                      <el-option label="文本输入" value="input" />
+                    </el-select>
+                  </el-form-item>
+                  <el-form-item label="默认值">
+                    <el-input v-model="selected.filterDefault" placeholder="留空表示全部" />
+                  </el-form-item>
+                  <el-form-item label="候选值 SQL">
+                    <el-input
+                      v-model="selected.filterOptionsSql"
+                      type="textarea"
+                      :rows="3"
+                      placeholder="select distinct project from biz_daily where project is not null"
+                    />
+                  </el-form-item>
+                  <div class="mb-2 text-[11px] text-gray-400">
+                    其它组件的 SQL 里写 <code v-text="'{{' + (selected.filterParam || 'param') + '}}'"></code>，运行时会替换成筛选值。
+                  </div>
+                </template>
+
+                <template v-else>
+                  <el-form-item label="数据连接">
+                    <el-select v-model="selected.conn_id" style="width: 100%">
+                      <el-option v-for="c in conns" :key="c.id" :label="c.name" :value="c.id" />
+                    </el-select>
+                  </el-form-item>
+                  <el-form-item label="SQL（只读）">
+                    <el-input v-model="selected.sql" type="textarea" :rows="5" />
+                  </el-form-item>
+                  <div class="mb-2 flex items-center gap-2">
+                    <el-button size="small" type="primary" plain @click="runWidget(selected)">试跑</el-button>
+                    <span class="text-[11px] text-gray-400">
+                      {{ dataMap[selected.id]?.rowCount ?? 0 }} 行
+                      {{ dataMap[selected.id]?.elapsedMs ? `· ${dataMap[selected.id].elapsedMs}ms` : '' }}
+                    </span>
+                  </div>
+                </template>
                 <div v-if="selected.type === 'kpi'" class="grid grid-cols-2 gap-1">
                   <el-form-item label="取值列">
                     <el-input-number v-model="selected.valIndex" :min="0" size="small" controls-position="right" />
@@ -802,7 +1073,7 @@ onBeforeUnmount(() => {
                     </el-select>
                   </el-form-item>
                 </div>
-                <div class="rounded bg-gray-50 p-2 text-[11px] text-gray-500 dark:bg-gray-800">
+                <div v-if="selected.type !== 'filter'" class="rounded bg-gray-50 p-2 text-[11px] text-gray-500 dark:bg-gray-800">
                   字段：{{ (dataMap[selected.id]?.columns || []).join(' / ') || '（试跑后显示）' }}
                 </div>
               </template>

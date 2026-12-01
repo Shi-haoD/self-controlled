@@ -30,6 +30,72 @@ const err = ref('');
 // 页面筛选项（发布后由报表编辑器定义）
 const pageFilters = ref<any[]>([]);
 const filterValues = reactive<Record<string, string>>({});
+// 画布上的「筛选器」组件（大屏用）：param -> 当前值
+const paramValues = reactive<Record<string, string>>({});
+const filterWidgets = computed(() => widgets.value.filter((w) => w.type === 'filter' && !w.hidden));
+const filterOptions = reactive<Record<string, string[]>>({});
+
+async function loadFilterOptions() {
+  await Promise.all(
+    filterWidgets.value.map(async (w) => {
+      const key = w.id;
+      if (!w.filterOptionsSql || w.filterControl === 'input') return;
+      try {
+        const r: any = await screenApi.runSql({ conn_id: w.conn_id, sql: w.filterOptionsSql, limit: 500 });
+        const rows = r?.rows || [];
+        filterOptions[key] = rows.map((row: any[]) => String(row[0] ?? '')).filter(Boolean);
+      } catch {
+        filterOptions[key] = [];
+      }
+    }),
+  );
+}
+
+/** 收集所有筛选器当前值，用于替换 SQL 里的 {{param}} */
+function currentParams(): Record<string, string> {
+  const out: Record<string, string> = { ...paramValues };
+  pageFilters.value.forEach((f) => {
+    if (filterValues[f.field]) out[f.field] = filterValues[f.field] as string;
+  });
+  Object.keys(out).forEach((k) => {
+    if (out[k] === '' || out[k] === undefined) delete out[k];
+  });
+  return out;
+}
+
+async function reloadData() {
+  if (!id.value) return;
+  try {
+    const data: any = await screenApi.preview(id.value, { params: currentParams() });
+    Object.assign(dataMap, data?.widgets || {});
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || e?.message || '刷新失败');
+  }
+}
+
+/** 把报表里的表格组件导成 CSV（Excel 可直接打开，带 BOM 防乱码） */
+function exportCsv() {
+  const tables = widgets.value.filter((w) => ['table', 'pivot'].includes(w.type));
+  if (!tables.length) return ElMessage.info('没有可导出的表格组件');
+  const lines: string[] = [];
+  tables.forEach((w) => {
+    const d = dataMap[w.id];
+    if (!d?.columns?.length) return;
+    lines.push(`# ${w.title || w.type}`);
+    lines.push((d.columns as string[]).map((c) => `"${String(c).replace(/"/g, '""')}"`).join(','));
+    (d.rows || []).forEach((r: any[]) => {
+      lines.push(r.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(','));
+    });
+    lines.push('');
+  });
+  if (!lines.length) return ElMessage.info('表格还没有数据');
+  const blob = new Blob([`\uFEFF${lines.join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${name.value || 'report'}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
 
 const filteredData = (w: any) => {
   const d = dataMap[w.id];
@@ -81,7 +147,7 @@ async function load() {
     return;
   }
   try {
-    const [detail, data]: any = await Promise.all([screenApi.detail(id.value), screenApi.preview(id.value)]);
+    const detail: any = await screenApi.detail(id.value);
     name.value = detail.name;
     kind.value = detail.kind || 'screen';
     canvasW.value = detail.width || 1920;
@@ -90,8 +156,17 @@ async function load() {
     background.value = detail.spec?.background || '';
     widgets.value = detail.spec?.widgets || [];
     pageFilters.value = detail.spec?.filters || [];
-    Object.assign(dataMap, data?.widgets || {});
-    if (data?.error && !Object.keys(data.widgets || {}).length) err.value = data.error;
+    if (!Object.keys(initialized).length) {
+      widgets.value
+        .filter((w) => w.type === 'filter')
+        .forEach((w) => {
+          initialized[w.id] = true;
+          if (w.filterParam) paramValues[w.filterParam] = w.filterDefault || '';
+        });
+      pageFilters.value.forEach((f) => (filterValues[f.field] = ''));
+    }
+    await loadFilterOptions();
+    await reloadData();
     await nextTick();
     setTimeout(fit, 80);
   } catch (e: any) {
@@ -100,6 +175,8 @@ async function load() {
     loading.value = false;
   }
 }
+
+const initialized: Record<string, boolean> = {};
 
 let timer: any = null;
 onMounted(async () => {
@@ -133,6 +210,7 @@ onBeforeUnmount(() => {
             <div
               v-for="w in widgets"
               :key="w.id"
+              v-show="!w.hidden"
               class="absolute overflow-hidden rounded border"
               :class="theme === 'dark' ? 'border-white/10' : 'border-gray-200'"
               :style="{
@@ -143,7 +221,31 @@ onBeforeUnmount(() => {
                 background: theme === 'dark' ? 'rgba(255,255,255,0.03)' : '#fff',
               }"
             >
-              <WidgetRenderer :widget="w" :data="dataMap[w.id]" :dark="theme === 'dark'" />
+              <!-- 筛选器：真实可交互 -->
+              <div v-if="w.type === 'filter'" class="flex h-full flex-col justify-center gap-1 px-3">
+                <div class="text-[11px]" :class="theme === 'dark' ? 'text-slate-300' : 'text-gray-500'">
+                  {{ w.filterLabel || w.title || '筛选条件' }}
+                </div>
+                <select
+                  v-if="w.filterControl !== 'input'"
+                  :value="paramValues[w.filterParam] || ''"
+                  class="w-full rounded border px-2 py-1 text-xs"
+                  :class="theme === 'dark' ? 'border-white/15 bg-[#132038] text-slate-100' : 'border-gray-200 bg-white text-gray-700'"
+                  @change="paramValues[w.filterParam] = ($event.target as HTMLSelectElement).value; reloadData()"
+                >
+                  <option value="">全部</option>
+                  <option v-for="o in filterOptions[w.id] || []" :key="o" :value="o">{{ o }}</option>
+                </select>
+                <input
+                  v-else
+                  :value="paramValues[w.filterParam] || ''"
+                  class="w-full rounded border px-2 py-1 text-xs"
+                  :class="theme === 'dark' ? 'border-white/15 bg-[#132038] text-slate-100' : 'border-gray-200 bg-white text-gray-700'"
+                  :placeholder="w.filterDefault || '输入后回车'"
+                  @keyup.enter="paramValues[w.filterParam] = ($event.target as HTMLInputElement).value; reloadData()"
+                />
+              </div>
+              <WidgetRenderer v-else :widget="w" :data="dataMap[w.id]" :dark="theme === 'dark'" />
             </div>
           </div>
         </div>
@@ -157,6 +259,7 @@ onBeforeUnmount(() => {
           <span class="text-base font-medium">{{ name }}</span>
           <el-tag size="small" type="warning">报表</el-tag>
           <el-button size="small" class="ml-auto" @click="load">刷新</el-button>
+          <el-button size="small" @click="exportCsv">导出 CSV</el-button>
         </div>
         <div v-if="!widgets.length" class="py-10 text-center text-sm text-gray-400">该报表还没有组件</div>
         <!-- 页面筛选项 -->
@@ -186,7 +289,25 @@ onBeforeUnmount(() => {
             :class="w.w >= 900 ? 'lg:col-span-2' : ''"
             :style="{ minHeight: `${Math.max(160, Math.round(w.h * 0.85))}px` }"
           >
-            <WidgetRenderer :widget="w" :data="filteredData(w)" :dark="false" />
+            <div v-if="w.type === 'filter'" class="flex flex-col gap-1 p-3">
+              <span class="text-[11px] text-gray-500">{{ w.filterLabel || w.title }}</span>
+              <select
+                v-if="w.filterControl !== 'input'"
+                :value="paramValues[w.filterParam] || ''"
+                class="w-full rounded border border-gray-200 px-2 py-1 text-xs"
+                @change="paramValues[w.filterParam] = ($event.target as HTMLSelectElement).value; reloadData()"
+              >
+                <option value="">全部</option>
+                <option v-for="o in filterOptions[w.id] || []" :key="o" :value="o">{{ o }}</option>
+              </select>
+              <input
+                v-else
+                :value="paramValues[w.filterParam] || ''"
+                class="w-full rounded border border-gray-200 px-2 py-1 text-xs"
+                @keyup.enter="paramValues[w.filterParam] = ($event.target as HTMLInputElement).value; reloadData()"
+              />
+            </div>
+            <WidgetRenderer v-else :widget="w" :data="filteredData(w)" :dark="false" />
           </div>
         </div>
         <div class="mt-3 text-center text-[11px] text-gray-400">

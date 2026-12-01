@@ -254,6 +254,25 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- 筛选器（编辑态只展示控件外形；运行时由预览页接管取值） -->
+    <div v-else-if="widget.type === 'filter'" class="flex flex-1 flex-col justify-center gap-1 px-3">
+      <div class="text-[11px] opacity-60">{{ widget.filterLabel || widget.title || '筛选条件' }}</div>
+      <select
+        v-if="widget.filterControl !== 'input'"
+        class="w-full rounded border px-2 py-1 text-xs"
+        :class="dark ? 'border-white/15 bg-white/5 text-slate-200' : 'border-gray-200 bg-white text-gray-700'"
+      >
+        <option>{{ widget.filterDefault || '全部' }}</option>
+      </select>
+      <input
+        v-else
+        class="w-full rounded border px-2 py-1 text-xs"
+        :class="dark ? 'border-white/15 bg-white/5 text-slate-200' : 'border-gray-200 bg-white text-gray-700'"
+        :placeholder="widget.filterDefault || '输入筛选值'"
+      />
+      <div class="text-[10px] opacity-40">参数名：{{ widget.filterParam || '未设置' }}</div>
+    </div>
+
     <!-- 图表 -->
     <div v-else-if="needChart" ref="chartEl" class="min-h-0 flex-1"></div>
 
