@@ -237,6 +237,58 @@ def list_columns(
         return fail_response(message=f"{e.__class__.__name__}: {str(e)[:300]}", code=4001)
 
 
+@router.get(
+    "/custom/conns/{cid}/distinct",
+    summary="取某列的去重值（供筛选项下拉）",
+    dependencies=[Depends(require_perm("custom.conn.view"))],
+)
+def distinct_values(
+    cid: int,
+    table: str,
+    column: str,
+    schema: Optional[str] = None,
+    limit: int = 200,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """只允许字母数字下划线，防止注入。"""
+    import re as _re
+
+    if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table or "") or not _re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_]*", column or ""
+    ):
+        return fail_response(message="表名或字段名不合法", code=4000)
+    c = db.query(BizConn).get(cid)
+    if not c:
+        return fail_response(message="连接不存在", code=4004)
+    limit = max(1, min(int(limit or 200), 1000))
+    try:
+        kind, conn = _open(c)
+        try:
+            cur = conn.cursor()
+            if kind == "postgres":
+                cur.execute(
+                    f'select distinct "{column}" from "{schema or "public"}"."{table}" '
+                    f'where "{column}" is not null and "{column}"::text <> \'\' '
+                    f'order by 1 limit %s',
+                    (limit,),
+                )
+            else:
+                cur.execute(
+                    f"select distinct `{column}` from `{table}` where `{column}` is not null "
+                    f"and `{column}` <> '' order by 1 limit {limit}"
+                )
+            vals = [r[0] for r in cur.fetchall()]
+            cur.close()
+        finally:
+            conn.close()
+        return success_response(
+            data={"column": column, "values": [str(v) for v in vals], "count": len(vals)}
+        )
+    except Exception as e:  # noqa: BLE001
+        return fail_response(message=f"{e.__class__.__name__}: {str(e)[:300]}", code=4001)
+
+
 @router.post(
     "/custom/conns/{cid}/query",
     summary="执行 SQL（只读）",
