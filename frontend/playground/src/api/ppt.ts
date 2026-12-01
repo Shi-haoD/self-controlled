@@ -1,9 +1,47 @@
 import { useAccessStore } from '@vben/stores';
 
 import { requestClient } from '#/api/request';
+import { useAuthStore } from '#/store';
 
 const apiBase =
   (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
+
+/** 取当前 token：优先 store，兜底 localStorage（刷新后 store 尚未水合的情况） */
+function currentToken(): string {
+  try {
+    const t = (useAccessStore() as any)?.accessToken;
+    if (t) return t;
+  } catch {
+    // ignore
+  }
+  return localStorage.getItem('accessToken') || '';
+}
+
+/** 带认证的二进制下载：401 时提示并走登出，而不是抛一句看不懂的错误 */
+async function blobDownload(url: string, filename: string) {
+  const full = url.startsWith('/api')
+    ? url
+    : `${apiBase}${url.replace(/^\/api\/v1/, '')}`;
+  const resp = await fetch(full, {
+    headers: { Authorization: `Bearer ${currentToken()}` },
+  });
+  if (resp.status === 401) {
+    try {
+      await useAuthStore().logout();
+    } catch {
+      // ignore
+    }
+    throw new Error('登录已过期，请重新登录后再下载');
+  }
+  if (!resp.ok) throw new Error(`下载失败 ${resp.status}`);
+  const blob = await resp.blob();
+  const href = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = href;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(href);
+}
 
 export interface PptTemplate {
   id: number;
@@ -28,15 +66,31 @@ export const pptApi = {
 
   remove: (id: number) => requestClient.delete(`/biz/pptTemplates/${id}`),
 
-  /** 上传（multipart，走 fetch 方便带进度/自定义字段） */
+  /**
+   * 上传模板（multipart）
+   * 走 requestClient：会自动带 token、过期自动刷新/跳登录，
+   * 用裸 fetch 时 token 过期只会得到 4003「无效的认证凭证」，用户看不懂。
+   */
+  /**
+   * 上传模板（pptx / docx / pdf）。
+   * 这里用裸 fetch：requestClient 会把 FormData 转成 JSON，导致后端 422 "body.file Field required"。
+   * token 取 currentToken()，401 时登出，避免再出现「无效的认证凭证」的困惑。
+   */
   upload: async (form: FormData) => {
-    const accessStore = useAccessStore();
     const resp = await fetch(`${apiBase}/ppt/upload`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${accessStore.accessToken}` },
+      headers: { Authorization: `Bearer ${currentToken()}` },
       body: form,
     });
-    const data = await resp.json();
+    if (resp.status === 401) {
+      try {
+        await useAuthStore().logout();
+      } catch {
+        // ignore
+      }
+      throw new Error('登录已过期，请重新登录后再上传');
+    }
+    const data = await resp.json().catch(() => ({}));
     if (!resp.ok || data.code !== 0) {
       throw new Error(data?.message || `上传失败 ${resp.status}`);
     }
@@ -44,20 +98,8 @@ export const pptApi = {
   },
 
   /** 下载模板文件 */
-  download: async (id: number, filename: string) => {
-    const accessStore = useAccessStore();
-    const resp = await fetch(`${apiBase}/ppt/${id}/download`, {
-      headers: { Authorization: `Bearer ${accessStore.accessToken}` },
-    });
-    if (!resp.ok) throw new Error(`下载失败 ${resp.status}`);
-    const blob = await resp.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-  },
+  download: async (id: number, filename: string) =>
+    blobDownload(`${apiBase}/ppt/${id}/download`, filename),
 
   /** 数据集列表 */
   datasets: () => requestClient.get<any[]>('/dataset/list'),
@@ -78,19 +120,6 @@ export const pptApi = {
     requestClient.get<any>(`/report/task/${id}`, { timeout: 30_000 }),
 
   /** 下载生成结果 */
-  genDownload: async (url: string, filename: string) => {
-    const accessStore = useAccessStore();
-    const resp = await fetch(
-      url.startsWith('/api') ? url : `${apiBase}${url.replace(/^\/api\/v1/, '')}`,
-      { headers: { Authorization: `Bearer ${accessStore.accessToken}` } },
-    );
-    if (!resp.ok) throw new Error(`下载失败 ${resp.status}`);
-    const blob = await resp.blob();
-    const href = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = href;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(href);
-  },
+  genDownload: async (url: string, filename: string) =>
+    blobDownload(url, filename),
 };

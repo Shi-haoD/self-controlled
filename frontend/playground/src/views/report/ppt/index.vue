@@ -9,6 +9,7 @@ import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 
 import { requestClient } from '#/api/request';
+import { pptApi } from '#/api/ppt';
 
 const router = useRouter();
 
@@ -51,7 +52,13 @@ function parseSlides(v: any): any[] {
   if (!v) return [];
   try {
     const arr = typeof v === 'string' ? JSON.parse(v) : v;
-    return Array.isArray(arr) ? arr : [];
+    if (Array.isArray(arr)) return arr;
+    // 模板存的是结构对象 { slideCount, size, slides: [...] }
+    if (arr && Array.isArray(arr.slides)) return arr.slides;
+    if (arr && typeof arr.slideCount === 'number') {
+      return Array.from({ length: arr.slideCount }, () => ({}));
+    }
+    return [];
   } catch {
     return [];
   }
@@ -153,15 +160,8 @@ async function doUpload() {
     fd.append('name', uploadForm.name || pickedFile.value.name);
     fd.append('category', uploadForm.category || '通用');
     fd.append('desc', uploadForm.desc || '');
-    const token = JSON.parse(localStorage.getItem('undefined-5.5.9-prod-access') || '{}')?.accessToken;
-    const base = (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
-    const resp = await fetch(`${base}/ppt/upload`, {
-      method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-      body: fd,
-    });
-    const data = await resp.json();
-    if (!resp.ok || data.code !== 0) throw new Error(data?.message || '上传失败');
+    // 走 pptApi.upload（requestClient）：自动带 token、过期自动刷新/跳登录
+    await pptApi.upload(fd);
     ElMessage.success('已上传模板');
     uploadOpen.value = false;
     pickedFile.value = null;
