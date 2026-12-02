@@ -2,8 +2,11 @@
 
 本目录记录「工时与项目协同管理系统」的功能设计与实现细节。
 
+**初次接手或要复核 AI 生成代码，请先读 [project-guide.md](./project-guide.md)**：项目架构、阅读顺序、学习路线、风险清单与证据索引都在里面。其余文档按需查阅，注意部分文档已与当前代码漂移。
+
 | 文档 | 内容 |
 |---|---|
+| [project-guide.md](./project-guide.md) | **项目导览与代码复核指南（先读）**：架构、主线链路、学习路线、43 项复核清单、P0/P1/P2 问题与证据 |
 | [data-import.md](./data-import.md) | 从 工作记录.xlsx 导入历史数据：字段映射、条数、重跑方式 |
 | [report-module.md](./report-module.md) | 汇报中心：ECharts 看板、思维导图、AI 报告、PDF/CSV 导出 |
 | [report-export.md](./report-export.md) | 报告导出 Word/PDF/PPT、三个模板、接口与实现 |

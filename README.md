@@ -114,6 +114,7 @@ python tools/mcp-self-controlled/server.py   # stdio JSON-RPC
 
 | 文档 | 内容 |
 | --- | --- |
+| [docs/project-guide.md](docs/project-guide.md) | **项目导览与代码复核指南**：架构、阅读顺序、学习路线、风险与证据 |
 | [docs/deployment.md](docs/deployment.md) | 服务器部署与容器编排 |
 | [docs/permission.md](docs/permission.md) | 权限模型与菜单配置 |
 | [docs/data-import.md](docs/data-import.md) | Excel 记录导入规则 |
