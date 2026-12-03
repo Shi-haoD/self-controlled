@@ -47,6 +47,35 @@ async function initApplication() {
   unmountGlobalLoading();
 }
 
+/**
+ * 发布新版本后，旧页面里的懒加载 chunk 已经被替换掉，
+ * 动态 import 会报「Failed to fetch dynamically imported module」，
+ * 表现为点菜单后白屏。这里自动刷新一次，避免用户以为系统坏了。
+ */
+function reloadOnceForNewVersion() {
+  try {
+    const key = 'app-stale-chunk-reload';
+    const last = Number(sessionStorage.getItem(key) || '0');
+    if (Date.now() - last < 30_000) return;
+    sessionStorage.setItem(key, String(Date.now()));
+  } catch {
+    /* ignore */
+  }
+  window.location.reload();
+}
+
+window.addEventListener('vite:preloadError', () => reloadOnceForNewVersion());
+window.addEventListener('unhandledrejection', (event) => {
+  const msg = String((event as PromiseRejectionEvent)?.reason?.message ?? (event as PromiseRejectionEvent)?.reason ?? '');
+  if (
+    msg.includes('Failed to fetch dynamically imported module') ||
+    msg.includes('Importing a module script failed') ||
+    msg.includes('error loading dynamically imported module')
+  ) {
+    reloadOnceForNewVersion();
+  }
+});
+
 initApplication();
 
 

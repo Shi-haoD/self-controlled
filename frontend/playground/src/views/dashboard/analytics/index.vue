@@ -84,10 +84,10 @@ const workRecords = computed(() => records.value.filter((r) => !isRestOnly(r)));
 const periodRecords = computed(() => records.value.filter(inPeriod));
 const periodWorkRecords = computed(() => workRecords.value.filter(inPeriod));
 const monthHours = computed(() =>
-  monthRecords.value.reduce((n, r) => n + Number(r.actual_hours || 0), 0),
+  periodWorkRecords.value.reduce((n, r) => n + Number(r.actual_hours || 0), 0),
 );
 const monthRest = computed(() =>
-  monthRecords.value.reduce((n, r) => n + Number(r.rest_hours || 0), 0),
+  periodWorkRecords.value.reduce((n, r) => n + Number(r.rest_hours || 0), 0),
 );
 const totalHours = computed(() =>
   records.value.reduce((n, r) => n + Number(r.actual_hours || 0), 0),

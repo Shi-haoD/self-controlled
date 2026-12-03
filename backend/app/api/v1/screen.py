@@ -6,6 +6,7 @@
 - 保存后可以把记录挂到 sys_menu 的任意父级下（读菜单管理的数据）
 """
 
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -269,7 +270,9 @@ def preview_screen(
         sql = str(w.get("sql") or "")
         # 简单参数替换：{{param}} -> 传入值（默认空串，避免 SQL 报错）
         for k, v in overrides.items():
-            sql = sql.replace("{{" + str(k) + "}}", str(v))
+            # 参数值只允许常见安全字符，避免用参数把 union/子查询塞进只读 SQL
+            safe_v = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fa5 .:/]", "", str(v))[:120]
+            sql = sql.replace("{{" + str(k) + "}}", safe_v)
         if not sql.strip():
             out[wid] = {"columns": [], "rows": [], "skip": True}
             continue
