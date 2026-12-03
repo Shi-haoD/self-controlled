@@ -521,14 +521,31 @@ function scheduleSync() {
   syncTimer = setTimeout(syncFromSheet, 500);
 }
 
+/** 当前选区所在列区间（0 基，含隐藏 ID 列）：用于判断「是不是用户真的清空了这一格」 */
+let editCols: [number, number] | null = null;
+function currentEditCols(): [number, number] | null {
+  try {
+    const r: any = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.()?.getSelection?.()?.getActiveRange?.();
+    if (!r) return null;
+    const s = r.startColumn ?? r.startCol;
+    const e = r.endColumn ?? r.endCol;
+    if (typeof s !== 'number' || typeof e !== 'number') return null;
+    return [Math.min(s, e), Math.max(s, e)];
+  } catch {
+    return null;
+  }
+}
+
 async function syncFromSheet() {
   if (!univerAPI || muting) return;
   const fields = tableFields.value;
   let values: any[][] = [];
+  let wsRef: any = null;
   try {
     const wb = univerAPI.getActiveWorkbook?.();
     const ws = wb?.getActiveSheet?.();
     if (!ws) return;
+    wsRef = ws;
     // 多读几行，便于发现「被删掉的行」
     const maxRows2 = Number(ws.getMaxRows?.() || 100000);
     const wantRows = Math.min(rows.value.length + 40, Math.max(maxRows2, 1));
@@ -604,9 +621,24 @@ async function syncFromSheet() {
         const old = record[f.key] === null || record[f.key] === undefined ? '' : String(record[f.key]);
         const nv = v === null ? '' : String(v);
         if (old !== nv) {
-          // 必填字段被清空：不发请求（后端 NOT NULL 会 500），提示后保留原值
+          // 必填字段为空：只有「用户确实清空了这一列」才提示；
+          // 其它情况（表格没渲染全 / 上一次渲染残留 / 内存与表格不同步）一律静默忽略，
+          // 避免「改别的格子却报必填不能为空」这种误报。
           if ((f as any).required && String(nv).trim() === '') {
-            skipped.push(String((f as any).label || f.key));
+            const touched = !!editCols && c + 1 >= editCols[0] && c + 1 <= editCols[1];
+            if (touched) {
+              skipped.push(String((f as any).label || f.key));
+            } else {
+              // 自动把内存里的真实值写回表格，修掉「表格空白但库里有值」的错位
+              try {
+                muting = true;
+                wsRef?.getRange?.(i, c + 1, 1, 1)?.setValue?.({ v: record[f.key] ?? '' });
+              } catch {
+                /* ignore */
+              } finally {
+                muting = false;
+              }
+            }
             return;
           }
           body[f.key] = v;
@@ -815,7 +847,10 @@ async function createInsertedRow(rowIndex: number) {
 function bindEvents() {
   if (!univerAPI) return;
   try {
-    univerAPI.addEvent(univerAPI.Event.SheetValueChanged, () => scheduleSync());
+    univerAPI.addEvent(univerAPI.Event.SheetValueChanged, () => {
+      editCols = currentEditCols();
+      scheduleSync();
+    });
     univerAPI.addEvent(univerAPI.Event.SelectionChanged, () => scheduleVerify());
     // 日期浮层：点外部 / Esc / 滚轮 / 滚动 都关闭
     document.addEventListener('mousedown', closePickerOnOutside, true);
