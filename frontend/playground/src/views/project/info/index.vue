@@ -31,9 +31,26 @@ const form = reactive<any>({
   nodeVersion: '',
   remark: '',
   attachments: [],
+  ownerIds: [],
+  deptIds: [],
 });
 
 const createDialog = ref(false);
+
+/** 负责人 / 负责部门 多选数据（来自系统管理的用户管理与部门管理） */
+const ownerOptions = ref<Array<{ id: number; name: string }>>([]);
+const deptOptions = ref<Array<{ id: number; name: string }>>([]);
+async function loadPeopleOptions() {
+  try {
+    const res: any = await requestClient.get('/biz/options');
+    ownerOptions.value = res?.ownerOptions || [];
+    deptOptions.value = res?.deptOptions || [];
+  } catch {
+    ownerOptions.value = [];
+    deptOptions.value = [];
+  }
+}
+
 const createForm = reactive<{ projectId: number | null; projectName: string }>({
   projectId: null,
   projectName: '',
@@ -216,6 +233,8 @@ function openEdit(row: any) {
     nodeVersion: row.nodeVersion || '',
     remark: row.remark || '',
     attachments: [...(row.attachments || [])],
+    ownerIds: Array.isArray(row.ownerIds) ? [...row.ownerIds] : [],
+    deptIds: Array.isArray(row.deptIds) ? [...row.deptIds] : [],
   });
   dialog.value = true;
 }
@@ -320,7 +339,10 @@ async function preview(file: any) {
   previewOpen.value = true;
 }
 
-onMounted(load);
+onMounted(() => {
+  load();
+  loadPeopleOptions();
+});
 </script>
 
 <template>
@@ -514,6 +536,32 @@ onMounted(load);
     <!-- 编辑 -->
     <el-dialog v-model="dialog" :title="form.projectName || '项目信息'" width="640px" draggable append-to-body>
       <el-form label-width="130px" size="small">
+        <el-form-item label="负责人">
+          <el-select
+            v-model="form.ownerIds"
+            multiple
+            filterable
+            collapse-tags
+            collapse-tags-tooltip
+            placeholder="可选择多个负责人"
+            style="width: 100%"
+          >
+            <el-option v-for="u in ownerOptions" :key="u.id" :label="u.name" :value="u.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="负责部门">
+          <el-select
+            v-model="form.deptIds"
+            multiple
+            filterable
+            collapse-tags
+            collapse-tags-tooltip
+            placeholder="可选择多个部门"
+            style="width: 100%"
+          >
+            <el-option v-for="d in deptOptions" :key="d.id" :label="d.name" :value="d.id" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="本地文件名称">
           <el-input v-model="form.localFile" placeholder="如：self-controlled" />
         </el-form-item>

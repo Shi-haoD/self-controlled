@@ -12,6 +12,7 @@
   /api/v1/biz/options         下拉选项聚合
 """
 
+import json
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -127,7 +128,14 @@ def _dict(obj) -> Dict[str, Any]:
     for col in obj.__table__.columns:
         if col.name in HIDDEN_FIELDS:
             continue
-        out[col.name] = _to_json(col, getattr(obj, col.name))
+        val = _to_json(col, getattr(obj, col.name))
+        # owner_ids / dept_ids 这类多选字段库里存的是 JSON 字符串，这里还原成数组
+        if col.name.endswith("_ids") and isinstance(val, str) and val.strip().startswith("["):
+            try:
+                val = json.loads(val)
+            except Exception:
+                pass
+        out[col.name] = val
     return out
 
 
@@ -194,6 +202,11 @@ def _coerce(col, value):
         if isinstance(t, SAInteger):
             return int(float(value))
         if isinstance(t, SAString):
+            return str(value)
+        # owner_ids / dept_ids 等 Text 列存 JSON 数组
+        if isinstance(t, SAText) and getattr(col, "name", "").endswith("_ids"):
+            if isinstance(value, (list, tuple)):
+                return json.dumps(list(value), ensure_ascii=False)
             return str(value)
     except (ValueError, TypeError):
         return None
@@ -748,6 +761,19 @@ def options(db: Session = Depends(get_db), current_user: User = Depends(get_curr
                 .order_by(BizDaily.project)
                 .all()
                 if r[0]
+            ],
+            # 负责人 / 负责部门 多选（来自系统管理的用户管理、部门管理）
+            "ownerOptions": [
+                {"id": u.id, "name": u.real_name or u.username, "username": u.username}
+                for u in db.query(User).order_by(User.id).all()
+            ],
+            "deptOptions": [
+                {"id": d.id, "name": d.dept_name, "code": d.dept_code}
+                for d in db.query(Department).order_by(Department.sort_order, Department.id).all()
+            ],
+            "deptNames": [
+                d.dept_name
+                for d in db.query(Department).order_by(Department.sort_order, Department.id).all()
             ],
         }
     )
