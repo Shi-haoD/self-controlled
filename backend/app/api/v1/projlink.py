@@ -11,6 +11,8 @@ from app.models.biz import BizProjLink, BizProject, BizProjectInfo
 from app.models.user import User
 from app.utils.response import fail_response, success_response
 
+from app.api.v1.biz import project_order_key
+
 router = APIRouter()
 
 
@@ -111,7 +113,8 @@ def import_links(
     """把项目信息里填了线上地址/svn 地址的项目导入到链接台账（按名称去重，已存在则补空字段）"""
     overwrite = bool(body.get("overwrite"))
     infos = {i.project_id: i for i in db.query(BizProjectInfo).all()}
-    projects = db.query(BizProject).all()
+    # 与「项目信息」页同样的排序，导入后的顺序一致
+    projects = db.query(BizProject).order_by(*project_order_key()).all()
     existing = {r.name: r for r in db.query(BizProjLink).all()}
 
     created = updated = skipped = 0

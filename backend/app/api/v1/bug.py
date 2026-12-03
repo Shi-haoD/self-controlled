@@ -267,7 +267,10 @@ async def project_board(
     current_user: User = Depends(get_current_user),
 ):
     # 看板显示全部项目（含「已废弃」），由前端按状态筛选
-    projects = db.query(BizProject).order_by(BizProject.id).all()
+    # 顺序与「项目信息」页一致（未设置排序的排最后，再按 id）
+    from app.api.v1.biz import project_order_key
+
+    projects = db.query(BizProject).order_by(*project_order_key()).all()
 
     # 工时 / 记录数 / 最近工作：可按年份过滤（year 为空 = 全部年份）
     hours_q = db.query(BizDaily.project, func.sum(BizDaily.actual_hours))
