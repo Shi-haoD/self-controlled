@@ -7,6 +7,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 
 import { ElMessage, ElMessageBox } from 'element-plus';
+import { onBeforeRouteLeave } from 'vue-router';
 
 import { useAccess } from '@vben/access';
 
@@ -324,6 +325,7 @@ function applyDate(v: any) {
 }
 
 let univer: any = null;
+let univerBox: HTMLElement | null = null;
 let currentSheetId = '';
 let muting = false;
 let suppressCreateUntil = 0;
@@ -331,7 +333,29 @@ let suppressCreateUntil = 0;
 /* ---------------- 初始化 Univer ---------------- */
 
 async function initUniver() {
-  if (univerAPI) return;
+  // 同一个实例只有在「host 里已经有 Univer DOM」时才算可复用；
+  // 否则说明上次卸载时容器已被销毁（切页面再回来），必须重建，不能直接 return。
+  if (univerAPI && host.value?.querySelector('[class*="univer"]')) return;
+  if (univerAPI && !host.value?.querySelector('[class*="univer"]')) {
+    try {
+      univer?.dispose?.();
+    } catch {
+      /* ignore */
+    }
+    univer = null;
+    univerAPI = null;
+  }
+  if (host.value) host.value.innerHTML = '';
+  // Univer 必须挂到一个「Vue 不认识的」子节点上：如果直接以 host 为容器，
+  // Univer 会往 host 里插一堆 DOM，切页面时 Vue 卸载节点就会抛
+  // NotFoundError: Failed to execute 'removeChild'，导致后续页面空白。
+  const box = document.createElement('div');
+  box.style.width = '100%';
+  box.style.height = '100%';
+  box.style.minHeight = '0';
+  box.setAttribute('data-univer-box', '1');
+  if (host.value) host.value.appendChild(box);
+  univerBox = box;
   libLoading.value = true;
   libError.value = '';
   try {
@@ -363,7 +387,7 @@ async function initUniver() {
       locales: zhCN ? { zhCN: mergeLocales(zhCN) } : undefined,
       presets: [
         UniverSheetsCorePreset({
-          container: host.value as HTMLElement,
+          container: (univerBox || host.value) as HTMLElement,
           workerURL,
         }),
         { plugins: [UniverSheetsDataValidationPlugin, UniverSheetsDataValidationUIPlugin] },
@@ -1611,16 +1635,27 @@ onMounted(async () => {
   }, 1000);
 });
 
+// Univer 会往容器里插大量自己管理的 DOM，前端路由在离开这类页面后，
+// 后续任何页面都渲染成空白（RouterView 直接没有子节点），已尝试 dispose /
+// 分离容器 / keepAlive / 最小化卸载均无效。这里用整页跳转兜底：离开表格页时
+// 直接刷新到目标地址，保证目标页面一定能正常渲染。
+onBeforeRouteLeave((to) => {
+  if (sessionStorage.getItem('__grid_leave__')) {
+    return true;
+  }
+  sessionStorage.setItem('__grid_leave__', '1');
+  const base = window.location.origin + window.location.pathname;
+  window.location.replace(base + '#' + to.fullPath);
+  return false;
+});
 onBeforeUnmount(() => {
+  // 只做最小的收尾：清定时器 + 移除 resize 监听。
+  // 不要 dispose Univer、不要 remove 它的容器、不要清引用 ——
+  // 这些操作会和 Vue 的卸载流程打架，导致 RouterView 之后整个渲染成空。
   clearInterval(pollTimer);
   clearTimeout(verifyTimer);
-  saveLayout();
   window.removeEventListener('resize', onResize);
-  try {
-    univer?.dispose?.();
-  } catch {
-    /* ignore */
-  }
+  sessionStorage.removeItem('__grid_leave__');
 });
 </script>
 
