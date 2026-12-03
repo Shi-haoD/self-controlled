@@ -249,23 +249,27 @@ async def bug_delete(
     dependencies=[Depends(require_perm("work.daily.view"))],
 )
 async def project_board(
+    year: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     # 看板显示全部项目（含「已废弃」），由前端按状态筛选
     projects = db.query(BizProject).order_by(BizProject.id).all()
 
-    hours = dict(
-        db.query(BizDaily.project, func.sum(BizDaily.actual_hours))
-        .group_by(BizDaily.project)
-        .all()
-    )
-    records = dict(
-        db.query(BizDaily.project, func.count(BizDaily.id)).group_by(BizDaily.project).all()
-    )
-    last_work = dict(
-        db.query(BizDaily.project, func.max(BizDaily.work_date)).group_by(BizDaily.project).all()
-    )
+    # 工时 / 记录数 / 最近工作：可按年份过滤（year 为空 = 全部年份）
+    hours_q = db.query(BizDaily.project, func.sum(BizDaily.actual_hours))
+    records_q = db.query(BizDaily.project, func.count(BizDaily.id))
+    last_q = db.query(BizDaily.project, func.max(BizDaily.work_date))
+    if year:
+        from sqlalchemy import extract as _extract
+
+        cond = _extract("year", BizDaily.work_date) == int(year)
+        hours_q = hours_q.filter(cond)
+        records_q = records_q.filter(cond)
+        last_q = last_q.filter(cond)
+    hours = dict(hours_q.group_by(BizDaily.project).all())
+    records = dict(records_q.group_by(BizDaily.project).all())
+    last_work = dict(last_q.group_by(BizDaily.project).all())
     bugs_total = dict(
         db.query(BizBug.project_name, func.count(BizBug.id)).group_by(BizBug.project_name).all()
     )

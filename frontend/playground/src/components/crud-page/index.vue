@@ -75,6 +75,23 @@ const denied = ref(false);
 const keyword = ref('');
 const filterValues = reactive<Record<string, any>>({});
 const dateRange = ref<[string, string] | null>(null);
+
+/** 年份快捷筛选：选了年份就把日期区间设成该年 1/1 ~ 12/31 */
+const yearQuick = ref<number | ''>('');
+const yearChoices = computed(() => {
+  const base = new Date().getFullYear();
+  return Array.from(new Set([base + 1, base, base - 1, base - 2])).sort(
+    (a, b) => b - a,
+  );
+});
+function applyYear(v: number | '') {
+  if (!v) {
+    dateRange.value = null;
+  } else {
+    dateRange.value = [`${v}-01-01`, `${v}-12-31`];
+  }
+  search();
+}
 const hostHeight = ref(560);
 
 const tableFields = computed(() =>
@@ -1335,6 +1352,7 @@ function resetFilter() {
   keyword.value = '';
   for (const k of Object.keys(filterValues)) delete filterValues[k];
   dateRange.value = null;
+  yearQuick.value = '';
   load();
 }
 
@@ -1517,6 +1535,23 @@ onBeforeUnmount(() => {
           end-placeholder="结束"
           style="width: 230px"
         />
+      </el-form-item>
+
+      <el-form-item v-if="dateField" label="年份">
+        <el-select
+          v-model="yearQuick"
+          placeholder="全部年份"
+          clearable
+          style="width: 110px"
+          @change="applyYear"
+        >
+          <el-option
+            v-for="y in yearChoices"
+            :key="y"
+            :label="`${y} 年`"
+            :value="y"
+          />
+        </el-select>
       </el-form-item>
 
       <el-form-item>
