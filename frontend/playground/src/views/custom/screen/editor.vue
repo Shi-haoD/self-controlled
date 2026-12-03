@@ -33,6 +33,19 @@ const background = ref('');
 const showGrid = ref(true);
 const rightTab = ref<'data' | 'style' | 'echarts'>('data');
 
+/* 左侧竖排页签：组件 / 数据 / 图层（对齐 SmartBI 的左栏） */
+const leftTab = ref<'comp' | 'data' | 'layer'>('comp');
+const compSearch = ref('');
+const hoverId = ref('');
+const LEFTS = [
+  { k: 'comp', icon: '🔳', label: '组件' },
+  { k: 'data', icon: '🗄', label: '数据' },
+  { k: 'layer', icon: '🗂', label: '图层' },
+];
+const filteredTypes = computed(() =>
+  TYPES.filter((t) => !compSearch.value || (t.name || '').includes(compSearch.value)),
+);
+
 type W = any;
 const widgets = ref<W[]>([]);
 const selectedId = ref<string>('');
@@ -388,6 +401,13 @@ function snapLines(w: W, nx: number, ny: number) {
   return { x: outX, y: outY };
 }
 
+function maybeDrag(e: PointerEvent, w: W) {
+  if (w.locked) return;
+  const el = e.target as HTMLElement | null;
+  if (el && el.closest('button,a,input,textarea,.el-select,.el-input,.el-input-number,.el-switch')) return;
+  startDrag(e, w, 'move');
+}
+
 function startDrag(ev: PointerEvent, w: W, mode: 'move' | 'resize') {
   ev.preventDefault();
   ev.stopPropagation();
@@ -529,6 +549,10 @@ async function load() {
       mountedMenuId.value = r.menu_id || null;
       if (widgets.value.length) {
         activeConn.value = widgets.value[0].conn_id || activeConn.value;
+      }
+      // 打开就先把数据拉一遍（否则画布上全是「暂无数据」）
+      if (widgets.value.some((w) => w.sql)) {
+        await runAll();
       }
     } else {
       canvasW.value = kind.value === 'screen' ? 1920 : 1200;
@@ -750,12 +774,6 @@ onBeforeUnmount(() => {
             </el-dropdown-menu>
           </template>
         </el-dropdown>
-        <el-radio-group :model-value="zoomMode" size="small" @change="setZoom($event as any)">
-          <el-radio-button label="auto">自适应</el-radio-button>
-          <el-radio-button :label="0.5">50%</el-radio-button>
-          <el-radio-button :label="0.75">75%</el-radio-button>
-          <el-radio-button :label="1">100%</el-radio-button>
-        </el-radio-group>
         <el-button size="small" @click="runAll">刷新数据</el-button>
         <el-button size="small" @click="openPreview">预览</el-button>
         <el-button size="small" @click="mountOpen = true">挂到菜单</el-button>
@@ -764,21 +782,53 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="flex min-h-0 flex-1 gap-2">
-      <!-- 左：数据集 + 组件 -->
-      <div class="flex w-[210px] shrink-0 flex-col gap-2 overflow-hidden">
-        <div class="flex min-h-0 flex-1 flex-col rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
-          <div class="flex items-center gap-1 border-b px-2 py-1.5 text-xs font-medium dark:border-gray-700">
-            数据集
-            <el-button link size="small" class="ml-auto" @click="openDatasets">选数据集</el-button>
-            <el-button link size="small" @click="datasetOpen = !datasetOpen">
-              {{ datasetOpen ? '收起' : '展开' }}
-            </el-button>
+      <!-- 左：竖排页签 + 面板 -->
+      <div class="flex shrink-0 overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
+        <div class="flex w-14 shrink-0 flex-col items-center gap-1 border-r border-gray-200 bg-gray-50/70 py-2 dark:border-gray-700 dark:bg-gray-800/40">
+          <button
+            v-for="s in LEFTS"
+            :key="s.k"
+            class="flex w-12 flex-col items-center gap-0.5 rounded py-1.5 text-[10px] transition"
+            :class="leftTab === s.k ? 'bg-primary/10 font-medium text-primary' : 'text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800'"
+            @click="leftTab = s.k as any"
+          >
+            <span class="text-base leading-4">{{ s.icon }}</span>
+            <span>{{ s.label }}</span>
+          </button>
+        </div>
+
+        <div class="flex min-h-0 w-[220px] flex-col">
+          <div class="flex items-center gap-1 border-b border-gray-200 px-2 py-1.5 text-xs font-semibold dark:border-gray-700">
+            {{ leftTab === 'comp' ? '组件库' : leftTab === 'data' ? '数据集' : '图层' }}
+            <span class="text-[10px] font-normal text-gray-400">{{ leftTab === 'comp' ? TYPES.length : leftTab === 'layer' ? widgets.length : '' }}</span>
+            <el-button v-if="leftTab === 'data'" link size="small" class="ml-auto" @click="openDatasets">选数据集</el-button>
           </div>
-          <div v-show="datasetOpen" class="flex min-h-0 flex-1 flex-col gap-1 p-1.5">
+
+          <!-- 组件库 -->
+          <div v-if="leftTab === 'comp'" class="flex min-h-0 flex-1 flex-col p-1.5">
+            <el-input v-model="compSearch" size="small" placeholder="搜索组件" clearable class="mb-1.5" />
+            <div class="grid min-h-0 flex-1 grid-cols-2 content-start gap-1.5 overflow-auto">
+              <button
+                v-for="t in filteredTypes"
+                :key="t.type"
+                class="group flex flex-col items-center gap-1 rounded-lg border border-gray-200 bg-white px-1 py-2 text-[11px] transition hover:-translate-y-0.5 hover:border-primary hover:shadow-sm dark:border-gray-700 dark:bg-gray-900"
+                @click="addWidget(t.type)"
+              >
+                <span class="text-lg leading-5">{{ t.icon }}</span>
+                <span class="truncate text-gray-600 group-hover:text-primary dark:text-gray-300">{{ t.name }}</span>
+              </button>
+            </div>
+            <div class="mt-1 border-t border-gray-200 pt-1 text-[10px] leading-4 text-gray-400 dark:border-gray-700">
+              点组件加到画布 · 拖标题移动 · 右下角缩放
+            </div>
+          </div>
+
+          <!-- 数据集 -->
+          <div v-else-if="leftTab === 'data'" class="flex min-h-0 flex-1 flex-col gap-1.5 p-1.5">
             <el-select v-model="activeConn" size="small" placeholder="选择连接" @change="loadTables">
               <el-option v-for="c in conns" :key="c.id" :label="c.name" :value="c.id" />
             </el-select>
-            <div class="min-h-0 flex-1 overflow-auto rounded border dark:border-gray-700">
+            <div class="min-h-0 flex-1 overflow-auto rounded border border-gray-200 dark:border-gray-700">
               <div
                 v-for="t in tables"
                 :key="t.schema + '.' + t.name"
@@ -788,16 +838,16 @@ onBeforeUnmount(() => {
               >
                 <span class="opacity-60">{{ t.type === '视图' ? '👁' : '▤' }}</span>
                 <span class="truncate">{{ t.name }}</span>
+                <span v-if="t.comment" class="ml-auto max-w-[70px] truncate text-[10px] text-gray-400">{{ t.comment }}</span>
               </div>
               <div v-if="!tables.length" class="p-2 text-center text-[11px] text-gray-400">没有表</div>
             </div>
-            <div v-if="activeTable" class="max-h-[180px] overflow-auto rounded border p-1 dark:border-gray-700">
-              <div class="mb-1 px-1 text-[10px] text-gray-400">{{ activeTable }} · 字段</div>
+            <div v-if="activeTable" class="max-h-[200px] overflow-auto rounded border border-gray-200 p-1 dark:border-gray-700">
+              <div class="mb-1 px-1 text-[10px] text-gray-400">{{ activeTable }} · 字段（点一下加到 SQL）</div>
               <div
                 v-for="f in tableFields"
                 :key="f"
                 class="cursor-pointer truncate rounded px-1 py-0.5 text-[11px] hover:bg-gray-100 dark:hover:bg-gray-800"
-                title="点击追加到 SQL"
                 @click="addFieldToSql(f)"
               >
                 {{ f }}
@@ -805,55 +855,37 @@ onBeforeUnmount(() => {
               <div v-if="fieldLoading" class="text-[10px] text-gray-400">读取字段…</div>
             </div>
           </div>
-        </div>
 
-        <div class="rounded-lg border bg-white p-1.5 dark:border-gray-700 dark:bg-gray-900">
-          <div class="mb-1 px-1 text-xs font-medium">组件库</div>
-          <div class="grid grid-cols-2 gap-1">
-            <button
-              v-for="t in TYPES"
-              :key="t.type"
-              class="flex items-center gap-1 rounded border px-1 py-1 text-[11px] transition hover:border-primary hover:bg-blue-50/60 dark:border-gray-700"
-              @click="addWidget(t.type)"
-            >
-              <span>{{ t.icon }}</span>
-              <span class="truncate">{{ t.name }}</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- 图层 -->
-        <div class="rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
-          <div class="flex items-center border-b px-2 py-1.5 text-xs font-medium dark:border-gray-700">
-            图层
-            <span class="ml-1 text-[10px] text-gray-400">{{ widgets.length }}</span>
-            <el-button link size="small" class="ml-auto" @click="layersOpen = !layersOpen">
-              {{ layersOpen ? '收起' : '展开' }}
-            </el-button>
-          </div>
-          <div v-show="layersOpen" class="max-h-[220px] overflow-auto p-1">
+          <!-- 图层 -->
+          <div v-else class="min-h-0 flex-1 overflow-auto p-1">
             <div
               v-for="w in layers"
               :key="'ly' + w.id"
-              class="group flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[11px]"
+              class="group flex cursor-pointer items-center gap-1 rounded px-1 py-1 text-[11px]"
               :class="selectedId === w.id ? 'bg-blue-50 text-blue-600 dark:bg-gray-800' : 'hover:bg-gray-100 dark:hover:bg-gray-800'"
               @click="select(w)"
             >
               <span class="opacity-60">{{ TYPES.find((t) => t.type === w.type)?.icon || '▫' }}</span>
               <span class="truncate" :class="w.hidden ? 'line-through opacity-50' : ''">{{ w.title || w.type }}</span>
-              <span class="ml-auto flex shrink-0 items-center gap-0.5">
-                <button class="opacity-40 hover:opacity-100" :title="w.locked ? '解锁' : '锁定'" @click.stop="toggleLock(w)">
-                  {{ w.locked ? '🔒' : '🔓' }}
-                </button>
-                <button class="opacity-40 hover:opacity-100" :title="w.hidden ? '显示' : '隐藏'" @click.stop="toggleHide(w)">
-                  {{ w.hidden ? '🚫' : '👁' }}
-                </button>
-                <button class="opacity-40 hover:opacity-100" title="上移" @click.stop="layerUp(w)">↑</button>
-                <button class="opacity-40 hover:opacity-100" title="下移" @click.stop="layerDown(w)">↓</button>
+              <span class="ml-auto flex shrink-0 items-center gap-0.5 opacity-0 group-hover:opacity-100">
+                <button :title="w.locked ? '解锁' : '锁定'" @click.stop="toggleLock(w)">{{ w.locked ? '🔒' : '🔓' }}</button>
+                <button :title="w.hidden ? '显示' : '隐藏'" @click.stop="toggleHide(w)">{{ w.hidden ? '🚫' : '👁' }}</button>
+                <button title="上移" @click.stop="layerUp(w)">↑</button>
+                <button title="下移" @click.stop="layerDown(w)">↓</button>
               </span>
             </div>
             <div v-if="!widgets.length" class="p-2 text-center text-[11px] text-gray-400">还没有组件</div>
           </div>
+        </div>
+
+        <!-- 底部浮动缩放条 -->
+        <div class="pointer-events-auto absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-gray-200 bg-white/95 px-2 py-1 text-[11px] shadow-md dark:border-gray-700 dark:bg-gray-900/95">
+          <button class="rounded px-1.5 hover:bg-gray-100 dark:hover:bg-gray-800" title="缩小" @click="setZoom(Math.max(0.25, Math.round((scaling - 0.1) * 100) / 100))">−</button>
+          <span class="w-10 text-center tabular-nums">{{ Math.round(scaling * 100) }}%</span>
+          <button class="rounded px-1.5 hover:bg-gray-100 dark:hover:bg-gray-800" title="放大" @click="setZoom(Math.min(2, Math.round((scaling + 0.1) * 100) / 100))">＋</button>
+          <span class="mx-1 h-3 w-px bg-gray-200 dark:bg-gray-700"></span>
+          <button class="rounded px-1.5" :class="zoomMode === 'auto' ? 'text-primary font-medium' : 'hover:bg-gray-100 dark:hover:bg-gray-800'" @click="setZoom('auto' as any)">自适应</button>
+          <button class="rounded px-1.5" :class="zoomMode === 1 ? 'text-primary font-medium' : 'hover:bg-gray-100 dark:hover:bg-gray-800'" @click="setZoom(1 as any)">100%</button>
         </div>
       </div>
 
@@ -915,11 +947,28 @@ onBeforeUnmount(() => {
                 cursor: w.locked ? 'not-allowed' : 'default',
               }"
               @click.stop="select(w)"
+              @mouseenter="hoverId = w.id"
+              @mouseleave="hoverId = ''"
             >
-              <!-- 组件工具条：类型切换就在图表上方 -->
+              <!-- 标题栏（常显）；类型切换与操作 hover 才出现，悬浮在卡片上方不占高度 -->
               <div
-                class="flex h-6 items-center gap-0.5 px-1"
-                :class="theme === 'dark' ? 'bg-white/5 text-slate-400' : 'bg-gray-50 text-gray-500'"
+                class="flex h-6 items-center gap-1 border-b border-black/5 px-1.5 text-[11px] dark:border-white/10"
+                :class="theme === 'dark' ? 'bg-white/[0.07] text-slate-200' : 'bg-gray-100/90 text-gray-600'"
+              >
+                <span
+                  class="cursor-move px-0.5 opacity-60"
+                  :class="w.locked ? 'opacity-20' : ''"
+                  title="拖动"
+                  @pointerdown="(e) => !w.locked && startDrag(e, w, 'move')"
+                >⠿</span>
+                <span class="truncate font-medium" :title="w.title">{{ w.title || TYPES.find((t) => t.type === w.type)?.name }}</span>
+                <span class="ml-auto shrink-0 text-[10px] opacity-60">{{ TYPES.find((t) => t.type === w.type)?.icon }}</span>
+              </div>
+
+              <div
+                v-show="hoverId === w.id || selectedId === w.id"
+                class="absolute -top-7 left-0 z-10 flex h-6 items-center gap-0.5 rounded border border-gray-200 bg-white px-1 shadow-sm dark:border-gray-600 dark:bg-gray-800"
+                @mouseenter="hoverId = w.id"
               >
                 <span
                   class="cursor-move px-0.5"
@@ -943,7 +992,7 @@ onBeforeUnmount(() => {
                   <a class="cursor-pointer hover:text-rose-500" @click.stop="removeWidget(w)">删</a>
                 </span>
               </div>
-              <div class="h-[calc(100%-24px)]">
+              <div class="absolute inset-x-0 bottom-0 top-6 overflow-hidden">
                 <WidgetRenderer :widget="w" :data="dataMap[w.id]" :dark="theme === 'dark'" />
               </div>
               <div
@@ -957,6 +1006,7 @@ onBeforeUnmount(() => {
             <div v-if="!widgets.length" class="absolute inset-0 flex items-center justify-center text-sm text-gray-400">
               从左侧「组件库」添加组件，或点数据集里的表直接出图
             </div>
+
           </div>
         </div>
       </div>
