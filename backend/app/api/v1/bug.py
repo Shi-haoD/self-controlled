@@ -252,13 +252,8 @@ async def project_board(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    # 已废弃的项目不在看板显示
-    projects = (
-        db.query(BizProject)
-        .filter((BizProject.status.is_(None)) | (BizProject.status != "已废弃"))
-        .order_by(BizProject.id)
-        .all()
-    )
+    # 看板显示全部项目（含「已废弃」），由前端按状态筛选
+    projects = db.query(BizProject).order_by(BizProject.id).all()
 
     hours = dict(
         db.query(BizDaily.project, func.sum(BizDaily.actual_hours))
@@ -330,6 +325,10 @@ async def project_board(
             "summary": {
                 "total": len(out),
                 "doing": len([x for x in out if x["status"] == "进行中"]),
+                "maintain": len([x for x in out if x["status"] == "维护中"]),
+                "done": len([x for x in out if x["status"] == "已完成"]),
+                "paused": len([x for x in out if x["status"] == "已暂停"]),
+                "scrapped": len([x for x in out if x["status"] == "已废弃"]),
                 "bugsOpen": sum(x["bugsOpen"] for x in out),
                 "hours": round(sum(x["hours"] for x in out), 1),
             },
