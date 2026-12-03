@@ -42,6 +42,10 @@ const props = withDefaults(
     optionItems?: Record<string, Array<{ label: string; value: any }>>;
     /** 排序字段（第一个为主键，倒序；例如 ['category','found_date']） */
     sortKeys?: string[];
+    /** 保存后自动重新排序（按后端返回顺序重排整表） */
+    autoSort?: boolean;
+    /** 已解决 / 已完成的记录整行标绿 */
+    toneResolved?: boolean;
   }>(),
   {
     prefix: 'biz',
@@ -51,6 +55,8 @@ const props = withDefaults(
     permPage: '',
     optionItems: () => ({}),
     sortKeys: () => [],
+    autoSort: false,
+    toneResolved: false,
   },
 );
 
@@ -453,6 +459,9 @@ async function syncFromSheet() {
   const pendingCreate: Array<{ row: number; body: Record<string, any> }> = [];
   const seen = new Set<number>();
   const deletions: number[] = [];
+  // 记录本次保存是否有真实改动，用于 autoSort 后重排
+  const changedAny: Record<string, any> = {};
+  let createdAny = 0;
 
   for (let i = 1; i < values.length; i += 1) {
     const line = values[i] || [];
@@ -527,6 +536,7 @@ async function syncFromSheet() {
       if (Object.keys(body).length) {
         try {
           await bizApi.update(props.prefix, props.entity, record.id, body);
+          changedAny[String(record.id)] = body;
         } catch (e: any) {
           ElMessage.error(e?.response?.data?.message || '保存失败');
         }
@@ -557,6 +567,7 @@ async function syncFromSheet() {
       }
       if (created) {
         total.value += created;
+        createdAny += created;
         ElMessage.success('已自动新增 ' + created + ' 行');
       }
     } finally {
@@ -568,7 +579,16 @@ async function syncFromSheet() {
 
   // 删除检测统一交给 verifyRows（这里不再整表重载，避免把删掉的行又刷回来）
 
+  // 台账类：保存后按后端排序规则重排（待处理/日期较远的在前，已解决的沉底）
+  if (props.autoSort && (Object.keys(changedAny).length || createdAny)) {
+    clearTimeout(sortTimer);
+    sortTimer = setTimeout(() => {
+      load();
+    }, 600);
+  }
 }
+
+let sortTimer: any = null;
 
 
 let restyleTimer: any = null;
@@ -1031,6 +1051,28 @@ function applyCellColors() {
     const rowCount = Math.max(rows.value.length + 20, 2);
     const values: any[][] =
       sh.getRange(0, 0, Math.min(rowCount, maxRows), fields.length + 1).getValues() || [];
+
+    // 台账类：已解决 / 已完成的记录整行标绿（先铺底，再让状态列自己的颜色覆盖上去）
+    if (props.toneResolved) {
+      const statusIdx = fields.findIndex((f) => f.key === 'status');
+      if (statusIdx >= 0) {
+        const DONE = new Set(['已解决', '已完成', '关闭', '已关闭', '完成']);
+        const ROW_GREEN = '#E8F8EE';
+        for (let r = 1; r < values.length; r += 1) {
+          const line = values[r] || [];
+          const st = String(line[statusIdx + 1] ?? '').trim();
+          if (!DONE.has(st)) continue;
+          for (let c = 1; c <= fields.length; c += 1) {
+            const v = line[c];
+            if (v === null || v === undefined || String(v).trim() === '') continue;
+            sh.getRange(r, c, 1, 1).setValue({
+              v,
+              s: { vt: 2, tb: 1, fs: 12, bg: { rgb: ROW_GREEN } },
+            });
+          }
+        }
+      }
+    }
 
     fields.forEach((f, idx) => {
       const col = idx + 1;
