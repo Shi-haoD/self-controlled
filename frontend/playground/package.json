@@ -37,6 +37,7 @@
     "@bytemd/vue-next": "^1.22.0",
     "@tanstack/vue-query": "catalog:",
     "@univerjs/preset-sheets-core": "^1.5.2",
+    "mind-elixir": "^6.0.3",
     "@univerjs/presets": "^1.5.2",
     "@univerjs/sheets-data-validation": "^1.5.2",
     "@univerjs/sheets-data-validation-ui": "^1.5.2",

@@ -53,7 +53,8 @@ class UserCRUD(BaseCRUD[User]):
             username=obj_in.username,
             password=hashed_pwd,
             real_name=obj_in.real_name or obj_in.username,
-            role_id=2 if obj_in.role == "user" else 1  # 默认普通员工角色ID为2
+            # 只有显式传 admin 才是管理员；其余（None/空串/任意值）一律普通员工(2)
+            role_id=1 if (obj_in.role or "").strip() == "admin" else 2
         )
 
         try:

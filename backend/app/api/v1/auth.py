@@ -49,9 +49,9 @@ def register(
     db: Session = Depends(get_db)
 ):
     # 1. 核心权限控制：禁止通过公开注册接口创建管理员角色
-    # if req.role != "user":
-    #     logger.warning(f"非法注册请求：尝试创建管理员账号 -> {req.username}")
-    #     return fail_response(message="仅允许注册普通用户，无法创建管理员", code=1003)
+    if (req.role or "user") != "user":
+        logger.warning(f"非法注册请求：尝试创建管理员账号 -> {req.username}")
+        return fail_response(message="仅允许注册普通用户，无法创建管理员", code=1003)
 
     # 2. 调用核心创建逻辑
     user = user_crud.create_user(db, obj_in=req)
