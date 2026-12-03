@@ -571,6 +571,74 @@ onMounted(load);
             </div>
           </div>
 
+          <!-- 工作台账 -->
+          <div class="mb-3 overflow-hidden rounded-lg border dark:border-gray-700">
+            <div
+              class="flex items-center border-b bg-gray-50 px-3 py-1.5 text-xs font-medium text-gray-500 dark:border-gray-700 dark:bg-gray-800"
+            >
+              工作台账
+              <span class="ml-1 font-normal text-gray-400">
+                （未解决 {{ detail.ledgerStats?.open ?? 0 }} · 已解决
+                {{ detail.ledgerStats?.done ?? 0 }}）
+              </span>
+              <span
+                class="ml-auto cursor-pointer text-[11px] text-primary hover:underline"
+                @click="
+                  detailOpen = false;
+                  router.push('/work/ledger');
+                "
+                >去台账</span
+              >
+            </div>
+            <div
+              v-for="l in (detail.ledgers || []).slice(0, 8)"
+              :key="l.id"
+              class="flex items-center gap-2 border-b px-3 py-1.5 text-xs last:border-0 dark:border-gray-800"
+              :class="
+                ['已解决', '已完成', '关闭', '已关闭'].includes(l.status)
+                  ? 'bg-emerald-50/70 dark:bg-emerald-900/10'
+                  : ''
+              "
+            >
+              <span class="w-20 shrink-0 font-mono text-gray-400">{{
+                l.date
+              }}</span>
+              <span class="min-w-0 flex-1 truncate" :title="l.detail || l.title">
+                <span v-if="l.category" class="mr-1 text-gray-400"
+                  >[{{ l.category }}]</span
+                >
+                {{ l.title || '-' }}
+              </span>
+              <span
+                v-if="l.priority"
+                class="shrink-0 rounded px-1 text-[10px]"
+                :class="
+                  l.priority === '高'
+                    ? 'bg-rose-100 text-rose-700'
+                    : l.priority === '中'
+                      ? 'bg-amber-100 text-amber-700'
+                      : 'bg-emerald-100 text-emerald-700'
+                "
+                >{{ l.priority }}</span
+              >
+              <span
+                class="w-14 shrink-0 rounded px-1 text-center text-[10px]"
+                :class="
+                  ['已解决', '已完成', '关闭', '已关闭'].includes(l.status)
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : 'bg-rose-100 text-rose-700'
+                "
+                >{{ l.status || '待处理' }}</span
+              >
+            </div>
+            <div
+              v-if="!(detail.ledgers || []).length"
+              class="py-6 text-center text-xs text-gray-400"
+            >
+              这个项目没有台账事项
+            </div>
+          </div>
+
           <!-- Bug -->
           <div class="overflow-hidden rounded-lg border dark:border-gray-700">
             <div class="flex items-center border-b bg-gray-50 px-3 py-1.5 text-xs font-medium text-gray-500 dark:border-gray-700 dark:bg-gray-800">
