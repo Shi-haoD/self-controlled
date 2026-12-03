@@ -4,7 +4,7 @@ import json
 import os
 import uuid
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from sqlalchemy import func
@@ -12,8 +12,9 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import require_perm
-from app.models.biz import BizBug, BizDaily, BizPlan, BizProject
+from app.models.biz import BizBug, BizDaily, BizProject
 from app.models.user import User
+from app.utils.record_scope import work_record_clause
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -274,7 +275,10 @@ async def project_board(
 
     # 工时 / 记录数 / 最近工作：可按年份过滤（year 为空 = 全部年份）
     hours_q = db.query(BizDaily.project, func.sum(BizDaily.actual_hours))
-    records_q = db.query(BizDaily.project, func.count(BizDaily.id))
+    # 「记录数」统一口径：排除纯休息行（rest_hours > 0 且 content 为空），见 utils/record_scope
+    records_q = db.query(BizDaily.project, func.count(BizDaily.id)).filter(
+        work_record_clause(BizDaily)
+    )
     last_q = db.query(BizDaily.project, func.max(BizDaily.work_date))
     if year:
         from sqlalchemy import extract as _extract
@@ -296,12 +300,11 @@ async def project_board(
         .all()
     )
 
-    plans: List[BizPlan] = db.query(BizPlan).all()
+    # 看板「计划数」：BizPlan 只有 year / month / category / title 等字段，
+    # 没有 project（也没有 project_id）可关联，无法按项目统计计划。
+    # 这里固定返回 0，避免再按不存在的 project 字段过滤；后续若给 biz_plan
+    # 增加 project_id，再改为按 project_id 关联统计。
     plan_by_project: Dict[str, int] = {}
-    for p in plans:
-        key = (getattr(p, "project", None) or "").strip()
-        if key:
-            plan_by_project[key] = plan_by_project.get(key, 0) + 1
 
     out = []
     today = date.today()

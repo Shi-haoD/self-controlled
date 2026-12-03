@@ -78,50 +78,97 @@ export function buildPivot(
   const colTotals: Record<string, number[]> = {};
   const grandTotals = vals.map(() => 0);
 
+  // max / min 需要原始值集合：先按单元格收集，再取极值
+  const rawCells: Record<string, Record<string, number[][]>> = {};
+  if (vals.some((v) => v.agg === 'max' || v.agg === 'min')) {
+    rows.forEach((r) => {
+      const rk = keyOf(r, columns, rowsF);
+      const ck = keyOf(r, columns, colsF);
+      rawCells[rk] ||= {};
+      rawCells[rk]![ck] ||= vals.map(() => []);
+      vals.forEach((v, vi) => {
+        const idx = columns.indexOf(v.field);
+        rawCells[rk]![ck]![vi]!.push(numOf(idx >= 0 ? r[idx] : 0));
+      });
+    });
+  }
+
   rowKeys.forEach((rk) => {
     cells[rk] = {};
-    rowTotals[rk] = vals.map(() => 0);
     colKeys.forEach((ck) => {
       const cell = acc[rk]?.[ck];
-      const arr = vals.map((v, vi) => {
+      cells[rk]![ck] = vals.map((v, vi) => {
         if (!cell) return 0;
         const s = cell.sum[vi] || 0;
         const c = cell.cnt[vi] || 0;
         if (v.agg === 'count') return c;
         if (v.agg === 'avg') return c ? s / c : 0;
-        if (v.agg === 'max') return s; // max/min 用 sum 槽位近似，下面用原值重算
+        if (v.agg === 'max' || v.agg === 'min') {
+          const list = rawCells[rk]?.[ck]?.[vi] || [];
+          if (!list.length) return 0;
+          return v.agg === 'max' ? Math.max(...list) : Math.min(...list);
+        }
         return s;
-      });
-      cells[rk]![ck] = arr;
-      arr.forEach((n, vi) => {
-        rowTotals[rk]![vi] += n;
-        colTotals[ck] ||= vals.map(() => 0);
-        colTotals[ck]![vi] += n;
-        grandTotals[vi] += n;
       });
     });
   });
 
-  // max / min 单独重算（需要原始值集合）
-  vals.forEach((v, vi) => {
-    if (v.agg !== 'max' && v.agg !== 'min') return;
-    const idx = columns.indexOf(v.field);
-    const buckets: Record<string, Record<string, number[]>> = {};
-    rows.forEach((r) => {
-      const rk = keyOf(r, columns, rowsF);
-      const ck = keyOf(r, columns, colsF);
-      buckets[rk] ||= {};
-      buckets[rk]![ck] ||= [];
-      buckets[rk]![ck]!.push(numOf(idx >= 0 ? r[idx] : 0));
+  /**
+   * 合计行/列按聚合方式折叠子项（口径与单元格一致）：
+   * - sum / count：求和（count 的合计即总条数）
+   * - avg：用 sum/cnt 加权平均（以各单元格的行数为权重，等价于对原始行整体求平均）
+   * - max / min：取所有非空子项的最大值 / 最小值
+   */
+  const foldTotal = (vi: number, parts: { v: number; sum: number; cnt: number }[]) => {
+    const agg = vals[vi]!.agg;
+    if (agg === 'avg') {
+      const sum = parts.reduce((a, p) => a + p.sum, 0);
+      const cnt = parts.reduce((a, p) => a + p.cnt, 0);
+      return cnt ? sum / cnt : 0;
+    }
+    if (!parts.length) return 0;
+    const nums = parts.map((p) => p.v);
+    if (agg === 'max') return Math.max(...nums);
+    if (agg === 'min') return Math.min(...nums);
+    return nums.reduce((a, b) => a + b, 0);
+  };
+
+  rowKeys.forEach((rk) => {
+    rowTotals[rk] = vals.map((_, vi) => {
+      const parts = colKeys
+        .filter((ck) => acc[rk]?.[ck])
+        .map((ck) => ({
+          v: cells[rk]![ck]![vi] || 0,
+          sum: acc[rk]![ck]!.sum[vi] || 0,
+          cnt: acc[rk]![ck]!.cnt[vi] || 0,
+        }));
+      return foldTotal(vi, parts);
     });
+  });
+
+  colKeys.forEach((ck) => {
+    colTotals[ck] = vals.map((_, vi) => {
+      const parts = rowKeys
+        .filter((rk) => acc[rk]?.[ck])
+        .map((rk) => ({
+          v: cells[rk]![ck]![vi] || 0,
+          sum: acc[rk]![ck]!.sum[vi] || 0,
+          cnt: acc[rk]![ck]!.cnt[vi] || 0,
+        }));
+      return foldTotal(vi, parts);
+    });
+  });
+
+  vals.forEach((_, vi) => {
+    const parts: { v: number; sum: number; cnt: number }[] = [];
     rowKeys.forEach((rk) => {
       colKeys.forEach((ck) => {
-        const list = buckets[rk]?.[ck] || [];
-        if (!list.length) return;
-        const v2 = v.agg === 'max' ? Math.max(...list) : Math.min(...list);
-        cells[rk]![ck]![vi] = v2;
+        const cell = acc[rk]?.[ck];
+        if (!cell) return;
+        parts.push({ v: cells[rk]![ck]![vi] || 0, sum: cell.sum[vi] || 0, cnt: cell.cnt[vi] || 0 });
       });
     });
+    grandTotals[vi] = foldTotal(vi, parts);
   });
 
   return { rowKeys, colKeys, cells, rowTotals, colTotals, grandTotals };

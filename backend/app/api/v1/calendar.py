@@ -9,7 +9,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
-from app.core.perms import require_perm
+from app.core.perms import is_superuser, require_perm
 from app.models.biz import BizCalendarEvent, BizDaily
 from app.models.user import User
 from app.utils.response import fail_response, success_response
@@ -125,12 +125,11 @@ async def month_view(
         days.append(_day_kind(d))
         d += timedelta(days=1)
 
-    # 日常记录按天汇总
-    rows = (
-        db.query(BizDaily)
-        .filter(BizDaily.work_date >= first, BizDaily.work_date <= last)
-        .all()
-    )
+    # 日常记录按天汇总（非管理员只看自己的记录）
+    q = db.query(BizDaily).filter(BizDaily.work_date >= first, BizDaily.work_date <= last)
+    if not is_superuser(current_user, db):
+        q = q.filter(BizDaily.user_id == current_user.id)
+    rows = q.all()
     by_day: Dict[str, Dict[str, Any]] = {}
     for r in rows:
         if not r.work_date:
@@ -173,6 +172,13 @@ async def month_view(
                 "attachments": _attachments(r.attachments),
             }
         )
+
+    # 休息天数口径与工作台一致：按 8 小时/天折算（见 dashboard/workspace 的 monthRestDays），
+    # 不再数「有休息记录的天数」；请假天数同理折算，半天假 = 0.5 天。
+    rest_hours_total = round(sum(float(r.rest_hours or 0) for r in rows), 1)
+    leave_hours_total = round(
+        sum(float(r.rest_hours or 0) for r in rows if r.rest_type and "请假" in r.rest_type), 1
+    )
 
     # 日程
     events = (
@@ -225,12 +231,10 @@ async def month_view(
                 "holidayDays": sum(1 for x in days if x["kind"] == "holiday"),
                 "makeupDays": sum(1 for x in days if x["kind"] == "makeup"),
                 "hours": round(sum(x["record"]["hours"] for x in days), 1),
-                "restHours": round(sum(x["record"]["restHours"] for x in days), 1),
+                "restHours": rest_hours_total,
                 "eventCount": len(events),
-                "restDays": sum(1 for x in days if x["record"].get("restTypes")),
-                "leaveDays": sum(
-                    1 for x in days if any("请假" in t for t in x["record"].get("restTypes") or [])
-                ),
+                "restDays": round(rest_hours_total / 8, 1),
+                "leaveDays": round(leave_hours_total / 8, 1),
             },
         }
     )

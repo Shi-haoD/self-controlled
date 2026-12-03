@@ -13,6 +13,10 @@ from pathlib import Path
 import psycopg
 import bcrypt
 from app.core.config import settings
+from app.core.security import get_password_hash
+
+# DDL 中 admin 的占位口令；未设置 INIT_ADMIN_PASSWORD 时会沿用这个值
+ADMIN_PLACEHOLDER_PASSWORD = "CHANGE_ME_ON_FIRST_LOGIN"
 
 
 def encrypt_user_passwords(conn):
@@ -109,6 +113,39 @@ def verify_encryption(conn):
     except Exception as e:
         print(f"❌ 验证失败：{str(e)}")
         return False
+
+
+def set_initial_admin_password(conn):
+    """首次初始化时按 INIT_ADMIN_PASSWORD 设置 admin 口令。
+
+    返回 True 表示已用环境变量覆盖 DDL 占位口令；返回 False 表示未设置，
+    admin 仍使用占位口令（由调用方打印醒目警告）。
+    """
+    admin_password = (os.environ.get("INIT_ADMIN_PASSWORD") or "").strip()
+
+    if not admin_password:
+        return False
+
+    try:
+        cursor = conn.cursor()
+        hashed_password = get_password_hash(admin_password)
+        cursor.execute(
+            "UPDATE sys_user SET password = %s WHERE username = 'admin'",
+            (hashed_password,),
+        )
+        if cursor.rowcount == 0:
+            conn.rollback()
+            print("⚠️  未找到 admin 用户，INIT_ADMIN_PASSWORD 未生效")
+            return False
+        conn.commit()
+        cursor.close()
+    except Exception as e:
+        conn.rollback()
+        print(f"❌ 设置 admin 初始口令失败：{str(e)}")
+        raise
+
+    print("✅ 已使用 INIT_ADMIN_PASSWORD 设置 admin 初始口令（口令不回显）")
+    return True
 
 
 def execute_sql_step_by_step():
@@ -318,6 +355,15 @@ def main():
             conn = psycopg.connect(db_url)
             conn.autocommit = False
 
+            # 优先用环境变量覆盖 DDL 里的 admin 占位口令
+            admin_password_from_env = set_initial_admin_password(conn)
+            if not admin_password_from_env:
+                print("\n" + "!" * 64)
+                print("⚠️  未设置环境变量 INIT_ADMIN_PASSWORD")
+                print(f"    admin 当前口令为 DDL 占位值：{ADMIN_PLACEHOLDER_PASSWORD}")
+                print("    首次登录后必须立刻修改 admin 口令！")
+                print("!" * 64)
+
             encrypt_success = encrypt_user_passwords(conn)
 
             if encrypt_success:
@@ -332,7 +378,11 @@ def main():
                 print("=" * 60)
                 print("🔐 默认管理员账号:")
                 print("   用户名：admin")
-                print("   密码：<ADMIN_PASSWORD>")
+                if admin_password_from_env:
+                    print("   密码：已按 INIT_ADMIN_PASSWORD 设置（不在日志中回显）")
+                else:
+                    print(f"   密码：{ADMIN_PLACEHOLDER_PASSWORD}（占位口令）")
+                    print("   ⚠️ 首次登录后必须立刻修改 admin 口令！")
                 print("\n💡 请根据实际需求修改初始数据和权限配置。")
 
                 if verify_success:

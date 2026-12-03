@@ -13,7 +13,9 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
       TZ: ${TZ:-Asia/Shanghai}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      # 生产环境只允许内网访问：不要把 5432 暴露到 0.0.0.0；
+      # 需要本机调试时保留 127.0.0.1 前缀，不要改成 "5432:5432"。
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./backend/sql/database_ddl.sql:/docker-entrypoint-initdb.d/01-init.sql
@@ -53,14 +55,19 @@ services:
       TZ: ${TZ:-Asia/Shanghai}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      # 上传附件放命名卷，避免 docker compose 重建容器时丢失 /app/uploads
+      - uploads_data:/app/uploads
     deploy:
       resources:
         limits:
           memory: 1G
     networks:
       - self_network
+    # 必须单 worker：AI 任务进度表 AI_TASKS 存在进程内存，多 worker 时
+    # 查询请求可能落到别的进程，导致任务一直显示不存在
     command: >
-      sh -c "uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"
+      sh -c "uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1"
 
   # 数据库初始化（只在首次部署时手动执行一次）
   #   docker compose --profile init run --rm init-db
@@ -76,6 +83,8 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-self_controlled}
+      # 首次初始化时用作 admin 初始口令；留空则沿用 DDL 占位口令并打印警告
+      INIT_ADMIN_PASSWORD: ${INIT_ADMIN_PASSWORD:-}
       TZ: ${TZ:-Asia/Shanghai}
     networks:
       - self_network
@@ -105,6 +114,8 @@ services:
 
 volumes:
   postgres_data:
+    driver: local
+  uploads_data:
     driver: local
 
 networks:

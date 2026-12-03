@@ -592,9 +592,12 @@ INSERT INTO sys_role (role_name, role_code, role_desc, permissions, data_scope) 
 ('项目经理', 'project_manager', '项目经理，负责具体项目管理', '{"project": "personal", "task": "team"}', 'team'),
 ('普通员工', 'employee', '普通员工，只能查看个人数据', '{"worklog": "personal", "plan": "personal"}', 'personal');
 
--- 插入默认管理员用户（密码将在后续脚本中加密）
+-- 插入默认管理员用户
+-- ⚠️ 下面的 CHANGE_ME_ON_FIRST_LOGIN 只是占位口令，仅供首次初始化使用。
+--    首次启动后必须立刻修改 admin 口令，生产环境绝不能沿用该占位值。
+--    若设置环境变量 INIT_ADMIN_PASSWORD，init_database.py 会用 bcrypt 哈希覆盖该占位口令。
 INSERT INTO sys_user (username, password, real_name, email, dept_id, role_id, status) VALUES
-('admin', '<ADMIN_PASSWORD>', '系统管理员', 'admin@example.com', 1, 1, 1);
+('admin', 'CHANGE_ME_ON_FIRST_LOGIN', '系统管理员', 'admin@example.com', 1, 1, 1);
 
 -- 插入其他测试用户（密码将在后续脚本中加密）
 INSERT INTO sys_user (username, password, real_name, email, dept_id, role_id, status) VALUES
@@ -644,5 +647,5 @@ CREATE TRIGGER update_work_task_updated_at BEFORE UPDATE ON work_task FOR EACH R
 -- 数据库初始化完成
 -- =============================================
 SELECT '数据库表结构创建完成！' as message;
-SELECT '默认管理员账号：admin/<ADMIN_PASSWORD>' as message;
+SELECT '默认管理员账号：admin（占位口令 CHANGE_ME_ON_FIRST_LOGIN，首次登录后必须立刻修改）' as message;
 SELECT '请根据实际需求调整初始数据和权限配置' as message;

@@ -103,10 +103,11 @@ DEFAULT_PROMPTS: Dict[str, str] = {
 }
 
 # ---------------------------------------------------------------------------
-# 任务表（进程内，单 worker 足够；重启后丢失可接受）
+# 任务表（进程内，依赖单 worker 前提：多 worker 时任务会落到不同进程）
 # ---------------------------------------------------------------------------
 AI_TASKS: Dict[str, Dict[str, Any]] = {}
 TASK_TTL = 3600
+TASK_MAX = 200
 
 
 def _new_task(mode: str, fmt: str) -> str:
@@ -128,6 +129,13 @@ def _new_task(mode: str, fmt: str) -> str:
     # 清理过期任务
     for k, v in list(AI_TASKS.items()):
         if time.time() - v.get("startedAt", 0) > TASK_TTL:
+            AI_TASKS.pop(k, None)
+    # 超过上限时按启动时间清理最旧任务，防止进程内字典无限增长
+    if len(AI_TASKS) > TASK_MAX:
+        overflow = len(AI_TASKS) - TASK_MAX
+        for k, _ in sorted(
+            AI_TASKS.items(), key=lambda kv: kv[1].get("startedAt", 0)
+        )[:overflow]:
             AI_TASKS.pop(k, None)
     return tid
 
@@ -959,7 +967,7 @@ async def save_report_doc(
 # 路由
 # ---------------------------------------------------------------------------
 @router.get("/report/prompts", summary="默认提示词")
-async def get_prompts():
+async def get_prompts(current_user: User = Depends(get_current_user)):
     return success_response(data=DEFAULT_PROMPTS)
 
 
@@ -987,7 +995,7 @@ async def task_start(
 
 
 @router.get("/report/task/{tid}", summary="查询任务进度")
-async def task_get(tid: str):
+async def task_get(tid: str, current_user: User = Depends(get_current_user)):
     t = AI_TASKS.get(tid)
     if not t:
         return success_response(data={"status": "missing", "steps": []}, message="任务不存在或已过期")

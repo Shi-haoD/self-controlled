@@ -70,7 +70,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Self Controlled Backend",
     version="0.1.0",
-    debug=True,  # 关闭调试，禁止暴露异常堆栈
+    # 默认关闭；只有显式设置 DEBUG=true 时才开启，避免把异常堆栈暴露给前端
+    debug=_os.environ.get("DEBUG", "false").lower() in ("1", "true", "yes", "on"),
     lifespan=lifespan,
 )
 # 允许的前端域名列表【在这里添加所有前端】

@@ -82,10 +82,10 @@ CREATE TABLE IF NOT EXISTS ai_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_ai_usage_time ON ai_usage (create_time);
 
--- 初始默认服务商（按需修改 key）
+-- 初始默认服务商（api_key 为占位符，部署时改成你自己的 key，切勿提交真实 key）
 INSERT INTO ai_provider (name, base_url, api_key, model, enabled, is_default, remark)
 VALUES ('本地 Qwen3-8B', 'http://127.0.0.1:11434',
-        'sk-live-3a5143b34e6c69421339bce6b5ab82f673a1a8d3ef3406ac',
+        '<API_KEY>',
         'qwen3-8b', 1, 1, 'llama.cpp 部署的本地模型')
 ON CONFLICT (name) DO NOTHING;
 

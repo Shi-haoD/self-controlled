@@ -36,7 +36,7 @@ curl -s $BASE/api/v1/ai/providers -H "Authorization: Bearer $TOKEN"
       "id": 1,
       "name": "本地 Qwen3-8B",
       "baseUrl": "http://127.0.0.1:11434",
-      "apiKeyMask": "sk-live-3a****06ac",
+      "apiKeyMask": "sk-live-****",
       "model": "qwen3-8b",
       "enabled": true,
       "isDefault": true,

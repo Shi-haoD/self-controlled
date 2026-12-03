@@ -30,7 +30,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
-from app.core.perms import get_user_permissions, require_perm
+from app.core.perms import get_user_permissions, is_superuser, require_any, require_perm
 from app.core.security import get_password_hash
 from app.models.biz import (
     BizProjLink,
@@ -52,6 +52,7 @@ from app.models.biz import (
 from app.models.department import Department
 from app.models.system import Menu
 from app.models.user import Role, User
+from app.utils.record_scope import is_rest_only, work_record_clause
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -110,6 +111,30 @@ def _ensure(db: Session, user: User, code: str):
 
     if code not in get_user_permissions(db, user):
         raise HTTPException(status_code=403, detail=f"无权限：{code}")
+
+
+def _can_operate(db: Session, user: User, obj) -> bool:
+    """非管理员操作单条记录时的归属校验。
+
+    优先按 user_id 判断；历史数据可能 user_id 为空，退回 user_name / username。
+    没有归属字段的共享实体（如工作台账）不做限制。
+    """
+    if is_superuser(user, db):
+        return True
+    # 系统用户由 system.user.* 权限控制，不能按「只能操作本人账号」处理
+    if isinstance(obj, User):
+        return True
+    uid = getattr(obj, "user_id", None)
+    if uid is not None:
+        return uid == user.id
+    name = getattr(obj, "user_name", None)
+    if name:
+        # 日常记录的 user_name 存的是「真实姓名」，历史数据也可能是登录名
+        return name in {user.username, user.real_name}
+    username = getattr(obj, "username", None)
+    if username:
+        return username == user.username
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -456,6 +481,8 @@ def _register(prefix: str, entities: Dict[str, Tuple], tag: str):
         obj = db.query(model).filter(model.id == item_id).first()
         if not obj:
             return fail_response(message="记录不存在", code=4004)
+        if not _can_operate(db, current_user, obj):
+            return fail_response(message="无权操作他人记录", code=4003)
         return success_response(data=_dict(obj))
 
     @router.post(f"/{prefix}/{{entity}}", tags=[tag], summary="新增")
@@ -524,6 +551,8 @@ def _register(prefix: str, entities: Dict[str, Tuple], tag: str):
         obj = db.query(model).filter(model.id == item_id).first()
         if not obj:
             return fail_response(message="记录不存在", code=4004)
+        if not _can_operate(db, current_user, obj):
+            return fail_response(message="无权操作他人记录", code=4003)
 
         old_name = None
         if model is BizProject:
@@ -579,6 +608,8 @@ def _register(prefix: str, entities: Dict[str, Tuple], tag: str):
         obj = db.query(model).filter(model.id == item_id).first()
         if not obj:
             return fail_response(message="记录不存在", code=4004)
+        if not _can_operate(db, current_user, obj):
+            return fail_response(message="无权操作他人记录", code=4003)
         db.delete(obj)
         db.commit()
         return success_response(message="已删除")
@@ -775,7 +806,29 @@ async def daily_upload(file: UploadFile = File(...), current_user: User = Depend
     )
 
 
-@router.get("/biz/options", tags=["Biz"], summary="下拉选项集合")
+@router.get(
+    "/biz/options",
+    tags=["Biz"],
+    summary="下拉选项集合",
+    # PERMISSION_TREE 中不存在 biz.view；options 被日常/台账/计划/项目等多个页面共用，
+    # 改为任意一个只读权限即可访问，避免只开了单页权限的用户被 403
+    dependencies=[
+        Depends(
+            require_any(
+                "work.daily.view",
+                "work.ledger.view",
+                "work.plan.view",
+                "work.issue.view",
+                "work.study.view",
+                "work.maintain.view",
+                "project.list.view",
+                "project.detail.view",
+                "project.link.view",
+                "report.board.view",
+            )
+        )
+    ],
+)
 def options(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     def dict_values(code: str) -> List[str]:
         return [
@@ -922,16 +975,9 @@ def work_stats(
         "urgency": BizDaily.urgency,
         "user": BizDaily.user_name,
     }
-    # 纯休息行（只要有休息、没有工作类型、没有工作内容）不参与工作维度统计
-    work_rows = [
-        r
-        for r in rows
-        if not (
-            (r.rest_type or (r.rest_hours or 0) > 0)
-            and not (r.work_type or "").strip()
-            and not (r.content or "").strip()
-        )
-    ]
+    # 纯休息行（rest_hours > 0 且 content 为空）不参与工作维度统计，
+    # 统一走 utils/record_scope，避免各处判据分裂
+    work_rows = [r for r in rows if not is_rest_only(r)]
 
     groups: List[Dict[str, Any]] = []
     col = field_map.get(group_by, BizDaily.project)
@@ -981,10 +1027,10 @@ def work_stats(
     return success_response(
         data={
             "total": {
-                "records": len(rows),
+                "records": len(work_rows),
                 "actualHours": total_actual,
                 "restHours": total_rest,
-                "avgPerRecord": round(total_actual / len(rows), 2) if rows else 0,
+                "avgPerRecord": round(total_actual / len(work_rows), 2) if work_rows else 0,
             },
             "groups": groups,
             "byType": by_type,
@@ -998,6 +1044,12 @@ def work_stats(
 def overview(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     today = date.today()
     month_start = today.replace(day=1)
+    # 下月 1 号作为开区间上界，只统计当月，避免把未来月份/历史数据算进来
+    month_end = (
+        date(today.year + 1, 1, 1)
+        if today.month == 12
+        else date(today.year, today.month + 1, 1)
+    )
 
     def count(model, *conds):
         q = db.query(func.count(model.id))
@@ -1005,12 +1057,14 @@ def overview(db: Session = Depends(get_db), current_user: User = Depends(get_cur
             q = q.filter(c)
         return q.scalar() or 0
 
-    month_hours = (
-        db.query(func.coalesce(func.sum(BizDaily.actual_hours), 0))
-        .filter(BizDaily.work_date >= month_start)
-        .scalar()
-        or 0
+    month_q = db.query(func.coalesce(func.sum(BizDaily.actual_hours), 0)).filter(
+        BizDaily.work_date >= month_start,
+        BizDaily.work_date < month_end,
     )
+    # 非管理员只看自己的本月工时
+    if not is_superuser(current_user, db):
+        month_q = month_q.filter(BizDaily.user_id == current_user.id)
+    month_hours = month_q.scalar() or 0
 
     return success_response(
         data={
@@ -1025,7 +1079,7 @@ def overview(db: Session = Depends(get_db), current_user: User = Depends(get_cur
                 db.query(func.coalesce(func.sum(BizStudy.hours), 0)).scalar() or 0, 2
             ),
             "monthHours": round(float(month_hours), 2),
-            "dailyRecords": count(BizDaily),
+            "dailyRecords": count(BizDaily, work_record_clause(BizDaily)),
             "users": count(User),
         }
     )

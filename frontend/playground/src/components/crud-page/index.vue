@@ -559,6 +559,25 @@ function currentEditCols(): [number, number] | null {
   }
 }
 
+/**
+ * 单元格取值归一化：
+ * 1. 统一换行符（\r\n / \r → \n），避免存进去的文本在老浏览器/接口里含控制字符
+ * 2. 去掉首尾空白（含 \u3000 全角空格、\n\t），但保留中间的空格与换行
+ * 3. 数字列：空 → null，无法解析 → null（不再产生 NaN，NaN 会让接口 422/500）
+ * 这样「内容里有空格或换行」不会再导致保存失败。
+ */
+function normalizeCellValue(raw: any, type?: string): any {
+  if (raw === undefined || raw === null) return null;
+  if (type === 'number') {
+    if (String(raw).trim() === '') return null;
+    const n = Number(String(raw).replace(/[\s\u3000]/g, ''));
+    return Number.isFinite(n) ? n : null;
+  }
+  const s = String(raw).replace(/\r\n?/g, '\n');
+  const trimmed = s.replace(/^[\s\u3000]+|[\s\u3000]+$/g, '');
+  return trimmed;
+}
+
 async function syncFromSheet() {
   if (!univerAPI || muting) return;
   const fields = tableFields.value;
@@ -615,8 +634,9 @@ async function syncFromSheet() {
       let filled = 0;
       fields.forEach((f, c) => {
         const raw = line[c + 1];
-        if (raw === undefined || raw === null || String(raw).trim() === '') return;
-        body[f.key] = f.type === 'number' ? Number(raw) : String(raw);
+        const norm = normalizeCellValue(raw, f.type);
+        if (norm === null || norm === '') return;
+        body[f.key] = norm;
         filled += 1;
       });
       const requiredOk = (props.fields as any[])
@@ -637,10 +657,8 @@ async function syncFromSheet() {
       const body: Record<string, any> = {};
       const skipped: string[] = [];
       fields.forEach((f, c) => {
-        let v = line[c + 1];
-        if (v === undefined || v === null) v = '';
-        if (f.type === 'number') v = v === '' ? null : Number(v);
-        else v = String(v);
+        const raw = line[c + 1];
+        const v = normalizeCellValue(raw, f.type);
         const old = record[f.key] === null || record[f.key] === undefined ? '' : String(record[f.key]);
         const nv = v === null ? '' : String(v);
         if (old !== nv) {
@@ -1620,6 +1638,14 @@ function onResize() {
   calcHeight();
 }
 
+/** 表格区域是否有焦点（Univer 的输入焦点落在容器内部的节点上） */
+function tableFocused(): boolean {
+  const el = host.value as HTMLElement | null;
+  const active = document.activeElement;
+  if (!el || !active) return false;
+  return el === active || el.contains(active);
+}
+
 let pollTimer: any = null;
 
 onMounted(async () => {
@@ -1627,11 +1653,13 @@ onMounted(async () => {
   await initUniver();
   await load();
   window.addEventListener('resize', onResize);
-  // 兜底：每 5 秒核对一次行数，防止右键删行没有事件可捕获
+  // 兜底：每 5 秒核对一次行数，防止右键删行没有事件可捕获。
+  // 页面隐藏或表格无焦点时直接跳过，避免在别的页面/后台标签页里白跑 verifyRows。
   clearInterval(pollTimer);
   pollTimer = setInterval(() => {
-    if (document.visibilityState === 'visible') verifyRows();
-  }, 1000);
+    if (document.visibilityState !== 'visible' || !tableFocused()) return;
+    verifyRows();
+  }, 5000);
 });
 
 onBeforeUnmount(() => {

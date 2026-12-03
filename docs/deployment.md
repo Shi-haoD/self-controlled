@@ -6,7 +6,7 @@
 浏览器
   │  self.example.com / api.example.com
   ▼
-阿里云 59.110.52.22 : 80  (frps，备案绑定在这台)
+阿里云 <SERVER_IP> : 80  (frps，备案绑定在这台)
   │  frp 隧道 :7000
   ▼
 云服务器 <SERVER_IP> (Ubuntu 22.04 / 4C4G / 40G)
@@ -154,9 +154,22 @@ systemctl status frpc
 tail -f /var/log/frpc.log
 ```
 
-## 9. 待办
+## 9. frps 配置与加固
+
+`frps.toml` 至少包含以下内容（token 用随机长串，例如 `openssl rand -hex 32`）：
+
+```toml
+bindPort = 7000
+
+# frp 鉴权令牌：必须在 frpc 端配置同样的 token
+auth.token = <FRP_TOKEN>
+```
+
+> ⚠️ 必须在 frpc 端配置同样的 token，且**不要给 7000 端口对外开放**：安全组/防火墙只放行 frpc 所在服务器的出口 IP。
+
+## 10. 待办
 
 - [ ] HTTPS：frps 未配置 `vhostHTTPSPort`，目前仅 HTTP
-- [ ] frps 加固：`frps.toml` 未设置 `auth.token`，任何人可连 7000 端口抢域名
-- [ ] 修改默认口令：`admin / <ADMIN_PASSWORD>`
+- [ ] frps 加固：按第 9 节给 `frps.toml` 补上 `auth.token`（线上目前仍未配置，任何人可连 7000 端口抢域名）
+- [ ] 修改默认口令：`admin / CHANGE_ME_ON_FIRST_LOGIN`（占位口令，首次登录后必须立刻修改）
 - [ ] 系统管理三页（角色/菜单/部门）仍是 Vben mock 数据，未接真实后端

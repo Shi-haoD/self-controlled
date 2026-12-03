@@ -114,8 +114,16 @@ const filteredRows = computed(() => {
 // ---- 分页 ----
 const page = ref(1);
 const pageSize = ref(50);
-const pageCount = computed(() => Math.max(1, Math.ceil(result.value.rowKeys.length / pageSize.value)));
+// 透视表按行键分页；普通表按过滤后的明细行数分页
+const pageCount = computed(() => {
+  const total = variant.value === 'table' ? filteredRows.value.length : result.value.rowKeys.length;
+  return Math.max(1, Math.ceil(total / pageSize.value));
+});
 watch(columns, () => { page.value = 1; });
+// 切形态 / 改过滤 / 改每页条数后，当前页可能越界，夹回最后一页
+watch(pageCount, (n) => {
+  if (page.value > n) page.value = n;
+});
 
 const pagedKeys = computed(() => {
   const start = (page.value - 1) * pageSize.value;
