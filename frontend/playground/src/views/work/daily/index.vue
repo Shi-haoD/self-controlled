@@ -27,7 +27,8 @@ const fields = [
 
 const filters = [
   { key: 'rest_type', label: '休息类型', type: 'select', optionsKey: 'restTypes' },
-  { key: 'project', label: '项目', type: 'select', optionsKey: 'projects' },
+  // 项目：用记录里真实出现过的项目值，可下拉搜索；关键字搜索保留
+  { key: 'project', label: '项目', type: 'select', optionsKey: 'dailyProjects' },
   { key: 'work_type', label: '工作类型', type: 'select', optionsKey: 'workTypes' },
   { key: 'difficulty', label: '难易', type: 'select', optionsKey: 'difficulties' },
 ];
