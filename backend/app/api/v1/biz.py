@@ -739,6 +739,16 @@ def options(db: Session = Depends(get_db), current_user: User = Depends(get_curr
                 {"id": u.id, "name": u.real_name or u.username, "username": u.username}
                 for u in db.query(User).order_by(User.id).all()
             ],
+            # 日常记录的「项目」筛选用：取记录里真实出现过的项目值（含未建档的项目，如「其他非开发工作」）
+            "dailyProjects": [
+                r[0]
+                for r in db.query(BizDaily.project)
+                .filter(BizDaily.project.isnot(None), func.btrim(BizDaily.project) != "")
+                .distinct()
+                .order_by(BizDaily.project)
+                .all()
+                if r[0]
+            ],
         }
     )
 

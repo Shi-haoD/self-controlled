@@ -1521,7 +1521,14 @@ onBeforeUnmount(() => {
       </el-form-item>
 
       <el-form-item v-for="f in filters" :key="f.key" :label="f.label">
-        <el-select v-model="filterValues[f.key]" placeholder="全部" clearable style="width: 130px">
+        <el-select
+          v-model="filterValues[f.key]"
+          placeholder="全部"
+          clearable
+          filterable
+          style="width: 150px"
+          @change="search"
+        >
           <el-option v-for="o in optionsOf(f)" :key="o" :label="o" :value="o" />
         </el-select>
       </el-form-item>
