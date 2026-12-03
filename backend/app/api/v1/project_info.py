@@ -12,7 +12,14 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import require_perm
-from app.models.biz import BizBug, BizDaily, BizPlan, BizProject, BizProjectInfo
+from app.models.biz import (
+    BizBug,
+    BizDaily,
+    BizLedger,
+    BizPlan,
+    BizProject,
+    BizProjectInfo,
+)
 from app.models.user import User
 from app.utils.response import fail_response, success_response
 
@@ -236,6 +243,17 @@ def project_detail(
     )
     bug_rows = db.query(BizBug).filter(BizBug.project_name == p.name).limit(30).all()
     plans = db.query(BizPlan).filter(BizPlan.title.like(f"%{p.name}%")).limit(20).all()
+    # 工作台账：该项目相关的缺失功能 / 待办事项（未解决优先，日期越久远越靠前）
+    ledger_rows = (
+        db.query(BizLedger)
+        .filter(BizLedger.project == p.name)
+        .order_by(BizLedger.record_date.asc(), BizLedger.id.asc())
+        .limit(60)
+        .all()
+    )
+    done_status = ("已解决", "已完成", "关闭", "已关闭")
+    ledger_rows.sort(key=lambda x: (1 if (x.status or "") in done_status else 0,))
+    ledger_done = len([x for x in ledger_rows if (x.status or "") in done_status])
 
     return success_response(
         data={
@@ -286,6 +304,24 @@ def project_detail(
                 for b in bug_rows
             ],
             "plans": [{"id": x.id, "title": x.title, "result": x.result} for x in plans],
+            "ledgers": [
+                {
+                    "id": x.id,
+                    "date": x.record_date.isoformat() if x.record_date else None,
+                    "title": x.title,
+                    "category": x.category,
+                    "priority": x.priority,
+                    "status": x.status,
+                    "source": x.source,
+                    "detail": x.detail,
+                }
+                for x in ledger_rows
+            ],
+            "ledgerStats": {
+                "total": len(ledger_rows),
+                "open": len(ledger_rows) - ledger_done,
+                "done": ledger_done,
+            },
         }
     )
 
