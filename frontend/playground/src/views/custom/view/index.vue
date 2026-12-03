@@ -63,11 +63,65 @@ function currentParams(): Record<string, string> {
   return out;
 }
 
+/** 单条 widget 过滤条件是否命中；op 兼容 eq/neq/contains/gt/lt 与编辑器保存的 =/!=/like/</>/notnull */
+function matchWidgetFilter(row: any[], columns: string[], f: any): boolean {
+  const idx = columns.indexOf(f?.field);
+  if (idx < 0) return true; // 字段不存在时不过滤，避免整张表被清空
+  const v = row[idx];
+  const s = v === null || v === undefined ? '' : String(v);
+  const op = String(f?.op || 'eq');
+  const want = f?.value ?? '';
+  if (op === 'notnull') return s !== '';
+  if (op === 'contains' || op === 'like') return s.includes(String(want));
+  const both = typeof v === 'number' && String(want) !== '' && !Number.isNaN(Number(want));
+  switch (op) {
+    case 'eq':
+    case '=':
+      return both ? v === Number(want) : s === String(want);
+    case 'neq':
+    case '!=':
+      return both ? v !== Number(want) : s !== String(want);
+    case 'gt':
+    case '>':
+      return both ? v > Number(want) : s > String(want);
+    case 'gte':
+    case '>=':
+      return both ? v >= Number(want) : s >= String(want);
+    case 'lt':
+    case '<':
+      return both ? v < Number(want) : s < String(want);
+    case 'lte':
+    case '<=':
+      return both ? v <= Number(want) : s <= String(want);
+    default:
+      return true;
+  }
+}
+
+/** 取数后先按 widget 级 filters（保存进 spec 的 w.filters）过滤行，再交给渲染 */
+function applyWidgetFilters(map: Record<string, any>) {
+  widgets.value.forEach((w) => {
+    const d = map?.[w.id];
+    const fs = (Array.isArray(w.filters) ? w.filters : []).filter(
+      (f: any) =>
+        f?.field &&
+        (f.op === 'notnull' || (f.value !== '' && f.value !== null && f.value !== undefined)),
+    );
+    if (!fs.length || !d?.columns || !Array.isArray(d.rows)) return;
+    const rows = d.rows.filter((r: any[]) =>
+      fs.every((f: any) => matchWidgetFilter(r, d.columns, f)),
+    );
+    map[w.id] = { ...d, rows, rowCount: rows.length };
+  });
+}
+
 async function reloadData() {
   if (!id.value) return;
   try {
     const data: any = await screenApi.preview(id.value, { params: currentParams() });
-    Object.assign(dataMap, data?.widgets || {});
+    const map = data?.widgets || {};
+    applyWidgetFilters(map);
+    Object.assign(dataMap, map);
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.message || e?.message || '刷新失败');
   }

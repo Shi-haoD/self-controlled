@@ -1,5 +1,7 @@
 <script lang="ts" setup>
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+
+import { useAccessStore } from '@vben/stores';
 
 import { message } from 'ant-design-vue';
 
@@ -7,6 +9,24 @@ import ModelPicker from '#/components/model-picker/index.vue';
 import { requestClient } from '#/api/request';
 import { pptApi } from '#/api/ppt';
 import { reportApi } from '#/api/report';
+import { useAuthStore } from '#/store';
+
+const apiBase =
+  (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
+
+/**
+ * 与 api/ppt.ts 的 currentToken() 取法一致（那边未导出，这里内联复用）：
+ * requestClient 只在 axios 拦截器里加 token，裸 fetch 必须自己带。
+ */
+function currentToken(): string {
+  try {
+    const t = (useAccessStore() as any)?.accessToken;
+    if (t) return t;
+  } catch {
+    /* ignore */
+  }
+  return localStorage.getItem('accessToken') || '';
+}
 
 const today = new Date();
 /** 本地时区的 YYYY-MM-DD（避免 toISOString 的 UTC 偏移） */
@@ -76,11 +96,28 @@ async function uploadPptTemplate(ev: Event) {
     const fd = new FormData();
     fd.append('file', file);
     fd.append('name', file.name.replace(/\.[^.]+$/, ''));
-    const r: any = await requestClient.post('/ppt/templates/upload', fd, {
-      headers: { 'Content-Type': 'multipart/form-data' },
-      timeout: 120_000,
+    // 裸 fetch 发 FormData（与 api/ppt.ts 的 upload 一致）：requestClient 默认带
+    // Content-Type: application/json（packages/effects/request/.../request-client.ts:62），
+    // FormData 会被按 JSON 处理，后端按 multipart 解析直接 422；裸 fetch 由浏览器生成带 boundary 的 header。
+    // 路径同 api/ppt.ts：后端只有 /api/v1/ppt/upload（backend/app/api/v1/ppt.py 的 @router.post("/upload")）。
+    const resp = await fetch(`${apiBase}/ppt/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${currentToken()}` },
+      body: fd,
     });
-    const id = r?.data?.id ?? r?.id;
+    if (resp.status === 401) {
+      try {
+        await useAuthStore().logout();
+      } catch {
+        /* ignore */
+      }
+      throw new Error('登录已过期，请重新登录后再上传');
+    }
+    const body: any = await resp.json().catch(() => ({}));
+    if (!resp.ok || body.code !== 0) {
+      throw new Error(body?.message || `上传失败 ${resp.status}`);
+    }
+    const id = body?.data?.id;
     await loadPptMeta();
     if (id) pptTemplateId.value = id;
     message.success('模板已上传');
@@ -115,6 +152,11 @@ function stopPoll() {
     stepTimer.value = null;
   }
 }
+
+// 离开页面时停掉轮询，否则定时器仍在后台请求任务状态
+onBeforeUnmount(() => {
+  stopPoll();
+});
 
 /** 轮询任务，onStep 每轮回调，onDone 拿到结果 */
 async function pollTask(

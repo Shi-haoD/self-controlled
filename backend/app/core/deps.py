@@ -1,3 +1,4 @@
+import logging
 from typing import Generator, Optional
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordBearer
@@ -6,6 +7,8 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.config import settings
 from app.crud.user import user_crud
+
+logger = logging.getLogger(__name__)
 
 # OAuth2 认证规则
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
@@ -35,31 +38,24 @@ def get_current_user(
         token = authorization[7:]  # 移除"Bearer "前缀
     
     try:
-        print(f"DEBUG: 接收的authorization头: {authorization}")
-        print(f"DEBUG: 处理后的token: {token}")
         payload = jwt.decode(token, settings.JWT_SECRET, algorithms=["HS256"])
-        print(f"DEBUG: 解码成功的payload: {payload}")
         user_id: str = payload.get("sub")
-        print(f"DEBUG: 提取的用户ID: {user_id}")
         if user_id is None:
-            print("DEBUG: 用户ID为空")
+            logger.debug("JWT 校验失败：缺少 sub")
             raise credentials_exception
     except JWTError as e:
-        print(f"DEBUG: JWT解码失败: {str(e)}")
+        # 不打印 token / payload，避免敏感信息进入日志
+        logger.debug("JWT 解析失败: %s", e.__class__.__name__)
         raise credentials_exception
 
     # 查询数据库用户
     try:
         user_id_int = int(user_id)
-        print(f"DEBUG: 转换后的用户ID: {user_id_int}")
         user = user_crud.get(db, id=user_id_int)
-        print(f"DEBUG: 数据库查询结果: {user}")
-        print(f"DEBUG: 用户是否存在: {user is not None}")
         if user is None:
-            print("DEBUG: 数据库中未找到该用户")
+            logger.debug("JWT 对应用户不存在: %s", user_id_int)
             raise credentials_exception
-        print(f"DEBUG: 返回用户对象: {user.username}")
         return user
-    except Exception as e:
-        print(f"DEBUG: 数据库查询异常: {str(e)}")
+    except Exception as e:  # noqa: BLE001
+        logger.debug("用户查询失败: %s", e.__class__.__name__)
         raise credentials_exception

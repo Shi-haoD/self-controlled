@@ -9,13 +9,14 @@ from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Depends, Query
-from sqlalchemy import func, text
+from sqlalchemy import case, func, text
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import require_perm
 from app.models.biz import BizDaily, BizIssue, BizLedger, BizPlan, BizProject
 from app.models.user import User
+from app.utils.record_scope import work_record_clause
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -61,12 +62,25 @@ def ds_daily_work(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, An
         q = q.filter(BizDaily.work_date >= d1)
     if d2:
         q = q.filter(BizDaily.work_date <= d2)
+    # 「记录数」统一口径：排除纯休息行；休息明细不进工作记录数据集
+    q = q.filter(work_record_clause(BizDaily))
+    # 先把真实总数数出来，再截断明细（否则 rowCount 会变成 500）
+    total = q.count()
+    # 汇总工时也走 SQL，保证与 records 一样不受 500 行截断影响
+    total_hours = float(
+        q.with_entities(func.coalesce(func.sum(BizDaily.actual_hours), 0)).scalar() or 0
+    )
+    # 项目数也按全量统计，避免明细被截断后 digest 少算
+    project_total = int(
+        q.with_entities(func.count(func.distinct(BizDaily.project)))
+        .filter(BizDaily.project.isnot(None), BizDaily.project != "")
+        .scalar()
+        or 0
+    )
     rows = q.order_by(BizDaily.work_date.desc()).limit(MAX_ROWS).all()
     out = []
-    hours = 0.0
     for r in rows:
         h = _num(getattr(r, "actual_hours", 0))
-        hours += h
         out.append(
             {
                 "日期": str(r.work_date or ""),
@@ -81,10 +95,14 @@ def ds_daily_work(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, An
     return {
         "columns": ["日期", "项目", "内容", "工作类型", "难度", "工时", "休息类型"],
         "rows": out,
+        # rowCount 是截断前的真实总行数，truncated 表示明细是否被 MAX_ROWS 截断
+        "rowCount": total,
+        "truncated": total > len(out),
         "digest": {
-            "records": len(out),
-            "hours": round(hours, 1),
-            "projects": len({r["项目"] for r in out if r["项目"]}),
+            # 记录数用真实总数，不受 500 行截断影响
+            "records": total,
+            "hours": round(total_hours, 1),
+            "projects": project_total,
         },
     }
 
@@ -102,14 +120,24 @@ def ds_daily_by_project(db: Session, user: User, body: Dict[str, Any]) -> Dict[s
     if d2:
         q = q.filter(BizDaily.work_date <= d2)
     q = q.filter(BizDaily.project.isnot(None), BizDaily.project != "")
-    rows = q.group_by(BizDaily.project).order_by(func.sum(BizDaily.actual_hours).desc()).limit(MAX_ROWS).all()
+    # 「记录数」统一口径：排除纯休息行（本数据集是工作投入视角，无休息列）
+    q = q.filter(work_record_clause(BizDaily))
+    all_rows = (
+        q.group_by(BizDaily.project)
+        .order_by(func.sum(BizDaily.actual_hours).desc())
+        .all()
+    )
+    rows = all_rows[:MAX_ROWS]
+    total = len(all_rows)
     out = [{"项目": r[0], "记录数": int(r[1] or 0), "工时": _num(r[2])} for r in rows]
     return {
         "columns": ["项目", "记录数", "工时"],
         "rows": out,
+        "rowCount": total,
+        "truncated": total > len(out),
         "digest": {
-            "projectCount": len(out),
-            "totalHours": round(sum(r["工时"] for r in out), 1),
+            "projectCount": total,
+            "totalHours": round(sum(_num(r[2]) for r in all_rows), 1),
             "top": out[:5],
         },
     }
@@ -121,7 +149,8 @@ def ds_daily_by_month(db: Session, user: User, body: Dict[str, Any]) -> Dict[str
     month_col = func.date_trunc(text("'month'"), BizDaily.work_date)
     q = db.query(
         month_col,
-        func.count(BizDaily.id),
+        # 记录数排除纯休息行；工时/休息工时仍按全部行统计
+        func.sum(case((work_record_clause(BizDaily), 1), else_=0)),
         func.coalesce(func.sum(BizDaily.actual_hours), 0),
         func.coalesce(func.sum(BizDaily.rest_hours), 0),
     )
@@ -138,6 +167,8 @@ def ds_daily_by_month(db: Session, user: User, body: Dict[str, Any]) -> Dict[str
     return {
         "columns": ["月份", "记录数", "工时", "休息工时"],
         "rows": out,
+        "rowCount": len(out),
+        "truncated": False,
         "digest": {
             "months": len(out),
             "totalHours": round(sum(r["工时"] for r in out), 1),
@@ -156,6 +187,7 @@ def ds_ledger(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
     only_open = bool(body.get("onlyOpen"))
     if only_open:
         q = q.filter(BizLedger.status.notin_(["已完成", "已关闭", "已取消"]))
+    total = q.count()
     rows = q.order_by(BizLedger.record_date.desc()).limit(MAX_ROWS).all()
     out = [
         {
@@ -169,13 +201,21 @@ def ds_ledger(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
         }
         for r in rows
     ]
+    # 状态分布按全量统计（不受 500 行明细截断影响）
     by_status: Dict[str, int] = {}
-    for r in out:
-        by_status[r["状态"] or "未填"] = by_status.get(r["状态"] or "未填", 0) + 1
+    for k, v in (
+        q.with_entities(BizLedger.status, func.count(BizLedger.id))
+        .group_by(BizLedger.status)
+        .all()
+    ):
+        key = k or "未填"
+        by_status[key] = by_status.get(key, 0) + int(v or 0)
     return {
         "columns": ["日期", "项目", "事项", "类型", "紧急度", "状态", "来源"],
         "rows": out,
-        "digest": {"total": len(out), "byStatus": by_status, "open": sum(v for k, v in by_status.items() if k not in ("已完成", "已关闭", "已取消"))},
+        "rowCount": total,
+        "truncated": total > len(out),
+        "digest": {"total": total, "byStatus": by_status, "open": sum(v for k, v in by_status.items() if k not in ("已完成", "已关闭", "已取消"))},
     }
 
 
@@ -184,6 +224,8 @@ def ds_plan(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
     q = db.query(BizPlan)
     if year:
         q = q.filter(BizPlan.year == int(year))
+    total = q.count()
+    done = q.filter(BizPlan.result == "完成").count()
     rows = q.order_by(BizPlan.month, BizPlan.id).limit(MAX_ROWS).all()
     out = [
         {
@@ -196,11 +238,12 @@ def ds_plan(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
         }
         for r in rows
     ]
-    done = sum(1 for r in out if r["结果"] == "完成")
     return {
         "columns": ["月份", "类别", "计划内容", "结果", "实现日期", "用时"],
         "rows": out,
-        "digest": {"total": len(out), "done": done, "rate": round(done / len(out) * 100, 1) if out else 0},
+        "rowCount": total,
+        "truncated": total > len(out),
+        "digest": {"total": total, "done": done, "rate": round(done / total * 100, 1) if total else 0},
     }
 
 
@@ -208,6 +251,8 @@ def ds_issue(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
     q = db.query(BizIssue)
     if body.get("onlyOpen"):
         q = q.filter(BizIssue.status.notin_(["已解决", "已关闭"]))
+    total = q.count()
+    open_total = q.filter(BizIssue.status.notin_(["已解决", "已关闭"])).count()
     rows = q.order_by(BizIssue.id.desc()).limit(MAX_ROWS).all()
     out = [
         {
@@ -222,11 +267,14 @@ def ds_issue(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "columns": ["类别", "问题", "严重程度", "状态", "提出人"],
         "rows": out,
-        "digest": {"total": len(out), "open": sum(1 for r in out if r["状态"] not in ("已解决", "已关闭"))},
+        "rowCount": total,
+        "truncated": total > len(out),
+        "digest": {"total": total, "open": open_total},
     }
 
 
 def ds_project(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
+    total = db.query(func.count(BizProject.id)).scalar() or 0
     rows = db.query(BizProject).order_by(BizProject.sort_order, BizProject.id).limit(MAX_ROWS).all()
     hours = dict(
         db.query(BizDaily.project, func.coalesce(func.sum(BizDaily.actual_hours), 0))
@@ -248,8 +296,10 @@ def ds_project(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "columns": ["项目", "状态", "紧急度", "进度", "负责人", "累计工时"],
         "rows": out,
+        "rowCount": total,
+        "truncated": total > len(out),
         "digest": {
-            "total": len(out),
+            "total": total,
             "running": sum(1 for r in out if r["状态"] == "进行中"),
             "paused": sum(1 for r in out if r["状态"] == "已暂停"),
         },
@@ -354,7 +404,9 @@ async def preview_dataset(
             "name": cfg["name"],
             "columns": data.get("columns") or [],
             "rows": rows[:limit],
-            "rowCount": len(rows),
+            # rowCount/truncated 透传取数函数给出的真实总数与截断标记
+            "rowCount": int(data.get("rowCount", len(rows))),
+            "truncated": bool(data.get("truncated", False)),
             "digest": data.get("digest") or {},
         }
     )

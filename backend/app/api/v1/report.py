@@ -21,10 +21,11 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
-from app.core.perms import require_perm
+from app.core.perms import is_superuser, require_perm
 from app.models.ai import AiConfig, AiProvider
 from app.models.biz import BizDaily, BizIssue, BizMaintain, BizPlan, BizProject, BizStudy
 from app.models.user import User
+from app.utils.record_scope import is_rest_only
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -125,7 +126,8 @@ def dashboard(
     return success_response(
         data={
             "kpi": {
-                "records": len(dailies),
+                # 「记录数」统一口径：排除纯休息行（rest_hours > 0 且 content 为空）
+                "records": len([d for d in dailies if not is_rest_only(d)]),
                     "actualHours": total_actual,
                 "projects": len(projects),
                 "projectsActive": len([p for p in projects if p.status == "进行中"]),
@@ -279,7 +281,8 @@ def _data_digest(db: Session, start: date, end: date, is_admin: bool, user_id: i
 
     return {
         "period": f"{start.isoformat()} ~ {end.isoformat()}",
-        "records": len(dailies),
+        # 「记录数」统一口径：排除纯休息行（rest_hours > 0 且 content 为空）
+        "records": len([d for d in dailies if not is_rest_only(d)]),
         "actualHours": round(sum(d.actual_hours or 0 for d in dailies), 1),
         "topProjects": sorted(by_project.items(), key=lambda x: -x[1])[:8],
         "workTypes": sorted(by_type.items(), key=lambda x: -x[1]),
@@ -580,11 +583,19 @@ ENTITY_MODEL = {
     summary="导出 CSV",
     dependencies=[Depends(require_perm("work.stats.view"))],
 )
-def export_csv(entity: str, db: Session = Depends(get_db)):
+def export_csv(
+    entity: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     model = ENTITY_MODEL.get(entity)
     if not model:
         return fail_response(message="未知实体", code=4040)
-    rows = db.query(model).order_by(model.id).all()
+    q = db.query(model)
+    # 非管理员只导出自己的记录；没有 user_id 的共享实体（项目/计划等）不隔离
+    if not is_superuser(current_user, db) and hasattr(model, "user_id"):
+        q = q.filter(model.user_id == current_user.id)
+    rows = q.order_by(model.id).all()
     cols = [c.name for c in model.__table__.columns]
 
     buf = io.StringIO()
@@ -622,6 +633,9 @@ async def analytics(
     current_user: User = Depends(get_current_user),
 ):
     q = db.query(BizDaily)
+    # 非管理员只看自己的日常记录，避免统计口径串数据
+    if not is_superuser(current_user, db):
+        q = q.filter(BizDaily.user_id == current_user.id)
     if start:
         q = q.filter(BizDaily.work_date >= date.fromisoformat(start[:10]))
     if end:
@@ -631,20 +645,13 @@ async def analytics(
     def hours(d):
         return float(d.actual_hours or 0)
 
-    def is_rest_only(d) -> bool:
-        """纯休息行：没有工作类型、没有工作内容，只有休息"""
-        return (
-            not (d.work_type or "").strip()
-            and not (d.content or "").strip()
-            and bool(d.rest_type or (d.rest_hours or 0))
-        )
-
-    # 工作维度的统计一律排除纯休息行（否则会出现「未填项目 / 未填」一大块）
+    # 工作维度的统计一律排除纯休息行（否则会出现「未填项目 / 未填」一大块）；
+    # 判据统一走 utils/record_scope.is_rest_only（rest_hours > 0 且 content 为空）
     work_rows = [d for d in rows if not is_rest_only(d)]
 
     by_day = {}
     day_count = {}
-    for d in rows:
+    for d in work_rows:
         if not d.work_date:
             continue
         k = d.work_date.isoformat()
@@ -823,7 +830,8 @@ async def analytics(
             "treemap": tree,
             "cross": cross,
             "totals": {
-                "records": len(rows),
+                # 「记录数」统一口径：排除纯休息行；休息工时另见 rest.total
+                "records": len(work_rows),
                 "days": len([k for k in by_day if by_day[k] > 0]),
                 "hours": round(sum(hours(d) for d in rows), 1),
                 "projects": len(by_pm),
