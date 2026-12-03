@@ -106,10 +106,20 @@ function remainText(p: any) {
   return `剩 ${p.remainDays} 天`;
 }
 
+/** 年份筛选：默认「全部年份」，2027 临近时可切到 2027 / 2026 单独看 */
+const nowYear = new Date().getFullYear();
+const yearOptions = computed(() => {
+  const list = [nowYear, nowYear + 1, nowYear - 1, nowYear - 2];
+  return Array.from(new Set(list)).sort((a, b) => b - a);
+});
+const year = ref<number | ''>('');
+
 async function load() {
   loading.value = true;
   try {
-    const res: any = await requestClient.get('/bug/project-board');
+    const res: any = await requestClient.get('/bug/project-board', {
+      params: year.value ? { year: year.value } : {},
+    });
     projects.value = res?.projects || [];
     summary.value = res?.summary || {};
   } catch (e: any) {
@@ -244,15 +254,31 @@ onMounted(load);
         <span class="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700">维护中 {{ summary.maintain ?? 0 }}</span>
         <span class="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-700">已完成 {{ summary.done ?? 0 }}</span>
         <span class="rounded bg-rose-50 px-1.5 py-0.5 text-rose-700">未关闭 Bug {{ summary.bugsOpen ?? 0 }}</span>
-        <span class="rounded bg-gray-100 px-2 py-0.5 text-gray-600 dark:bg-gray-800 dark:text-gray-300">累计工时 {{ summary.hours ?? 0 }}h</span>
+        <span class="rounded bg-gray-100 px-2 py-0.5 text-gray-600 dark:bg-gray-800 dark:text-gray-300">
+          {{ year ? year + ' 年工时' : '累计工时' }} {{ summary.hours ?? 0 }}h
+        </span>
       </div>
+      <el-select
+        v-model="year"
+        size="small"
+        style="width: 118px"
+        class="ml-2"
+        @change="load"
+      >
+        <el-option label="全部年份" :value="''" />
+        <el-option
+          v-for="y in yearOptions"
+          :key="y"
+          :label="`${y} 年`"
+          :value="y"
+        />
+      </el-select>
       <el-input
         v-model="keyword"
         placeholder="搜索项目/负责人"
         clearable
         size="small"
-        style="width: 180px"
-        class="ml-2"
+        style="width: 170px"
       />
       <el-radio-group v-model="sortBy" size="small" class="ml-auto">
         <el-radio-button value="hours">按工时</el-radio-button>
