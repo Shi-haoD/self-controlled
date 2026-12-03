@@ -212,8 +212,8 @@ onBeforeUnmount(() => {
   <div class="flex h-full w-full flex-col overflow-hidden">
     <div
       v-if="widget.type !== 'text'"
-      class="flex shrink-0 items-center gap-1 px-2 pt-1"
-      :class="dark ? 'text-slate-200' : 'text-gray-600'"
+      class="flex h-7 shrink-0 items-center gap-1 border-b px-2.5"
+      :class="dark ? 'border-white/10 text-slate-200' : 'border-gray-100 text-gray-600'"
     >
       <span class="truncate text-xs font-medium" :style="{ fontSize: `${widget.fontSize || 12}px` }">
         {{ widget.title || '未命名组件' }}
