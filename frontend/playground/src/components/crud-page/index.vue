@@ -7,7 +7,6 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { onBeforeRouteLeave } from 'vue-router';
 
 import { useAccess } from '@vben/access';
 
@@ -1635,27 +1634,13 @@ onMounted(async () => {
   }, 1000);
 });
 
-// Univer 会往容器里插大量自己管理的 DOM，前端路由在离开这类页面后，
-// 后续任何页面都渲染成空白（RouterView 直接没有子节点），已尝试 dispose /
-// 分离容器 / keepAlive / 最小化卸载均无效。这里用整页跳转兜底：离开表格页时
-// 直接刷新到目标地址，保证目标页面一定能正常渲染。
-onBeforeRouteLeave((to) => {
-  if (sessionStorage.getItem('__grid_leave__')) {
-    return true;
-  }
-  sessionStorage.setItem('__grid_leave__', '1');
-  const base = window.location.origin + window.location.pathname;
-  window.location.replace(base + '#' + to.fullPath);
-  return false;
-});
 onBeforeUnmount(() => {
   // 只做最小的收尾：清定时器 + 移除 resize 监听。
   // 不要 dispose Univer、不要 remove 它的容器、不要清引用 ——
-  // 这些操作会和 Vue 的卸载流程打架，导致 RouterView 之后整个渲染成空。
+  // 这些操作会和 Vue 的卸载流程打架。
   clearInterval(pollTimer);
   clearTimeout(verifyTimer);
   window.removeEventListener('resize', onResize);
-  sessionStorage.removeItem('__grid_leave__');
 });
 </script>
 
@@ -1797,9 +1782,10 @@ onBeforeUnmount(() => {
       </span>
       <span>Ctrl+Z 撤销 · Ctrl+C/V 与 Excel 互通</span>
     </div>
-  </div>
 
-    <!-- 附件（图片 / PDF） -->
+    <!-- 附件（图片 / PDF）。必须放在根 div 内部：放到根节点外面会让组件变成
+         多根节点（Fragment），上层 Transition/KeepAlive 卸载时出错，
+         表现为「离开表格页后所有页面空白」 -->
     <el-dialog v-model="attachDialog.visible" :title="`附件 · ${attachDialog.title}`" width="560px" append-to-body>
       <AttachmentField v-model="attachDialog.list" />
       <div class="mt-2 text-[11px] text-gray-400">
@@ -1810,6 +1796,7 @@ onBeforeUnmount(() => {
         <el-button type="primary" :loading="attachDialog.saving" @click="saveAttach">保存</el-button>
       </template>
     </el-dialog>
+  </div>
 </template>
 
 <style>
