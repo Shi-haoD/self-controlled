@@ -496,6 +496,7 @@ async function syncFromSheet() {
       seen.add(id);
       if (!canUpdate.value) continue;
       const body: Record<string, any> = {};
+      const skipped: string[] = [];
       fields.forEach((f, c) => {
         let v = line[c + 1];
         if (v === undefined || v === null) v = '';
@@ -504,10 +505,18 @@ async function syncFromSheet() {
         const old = record[f.key] === null || record[f.key] === undefined ? '' : String(record[f.key]);
         const nv = v === null ? '' : String(v);
         if (old !== nv) {
+          // 必填字段被清空：不发请求（后端 NOT NULL 会 500），提示后保留原值
+          if ((f as any).required && String(nv).trim() === '') {
+            skipped.push(String((f as any).label || f.key));
+            return;
+          }
           body[f.key] = v;
           record[f.key] = v;
         }
       });
+      if (skipped.length) {
+        ElMessage.warning(`${skipped.join('、')} 不能为空，已忽略这次修改`);
+      }
       if (props.entity === 'daily' && body.rest_type !== undefined) {
         const auto = REST_HOURS[String(body.rest_type || '').trim()];
         if (auto !== undefined && Number(record.rest_hours ?? 0) !== auto) {
