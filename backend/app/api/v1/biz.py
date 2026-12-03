@@ -22,6 +22,7 @@ from sqlalchemy import Boolean as SABoolean
 from sqlalchemy import Float as SAFloat
 from sqlalchemy import Integer as SAInteger
 from sqlalchemy import String as SAString
+from sqlalchemy import Text as SAText
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
@@ -128,6 +129,40 @@ def _dict(obj) -> Dict[str, Any]:
             continue
         out[col.name] = _to_json(col, getattr(obj, col.name))
     return out
+
+
+# 必填字段的中文名：空值给友好提示，而不是让数据库抛 NotNullViolation
+FIELD_LABELS = {
+    "title": "事项",
+    "content": "内容",
+    "plan_content": "计划内容",
+    "name": "名称",
+    "work_date": "日期",
+    "issue_content": "问题内容",
+    "problem": "问题",
+    "record_date": "日期",
+}
+
+
+def _blank(value) -> bool:
+    return value is None or (isinstance(value, str) and value.strip() == "")
+
+
+def _check_required(model, body: Dict[str, Any]) -> Optional[str]:
+    """返回第一条非法必填字段的中文提示；全部合法则返回 None。"""
+    for col in _writable_columns(model):
+        if col.name not in body or col.nullable:
+            continue
+        if col.primary_key:
+            continue
+        if col.server_default is not None or col.default is not None:
+            continue
+        if not isinstance(col.type, (SAString, SAText)):
+            continue
+        if _blank(body[col.name]):
+            label = FIELD_LABELS.get(col.name) or col.name
+            return f"「{label}」不能为空"
+    return None
 
 
 def _coerce(col, value):
@@ -371,6 +406,10 @@ def _register(prefix: str, entities: Dict[str, Tuple], tag: str):
             return fail_response(message=f"未知实体 {entity}", code=4004)
         _ensure(db, current_user, f"{ENTITY_PERM.get(entity, entity)}.create")
         model = entities[entity][0]
+        # 必填校验：避免空值直接落到 NOT NULL 列，抛 NotNullViolation
+        missing = _check_required(model, body)
+        if missing:
+            return fail_response(message=missing, code=4003)
         obj = model()
 
         for col in _writable_columns(model):
@@ -415,6 +454,10 @@ def _register(prefix: str, entities: Dict[str, Tuple], tag: str):
             return fail_response(message=f"未知实体 {entity}", code=4004)
         _ensure(db, current_user, f"{ENTITY_PERM.get(entity, entity)}.update")
         model = entities[entity][0]
+        # 必填校验：清空必填项时给友好提示（而不是 NotNullViolation 500）
+        missing = _check_required(model, body)
+        if missing:
+            return fail_response(message=missing, code=4003)
         obj = db.query(model).filter(model.id == item_id).first()
         if not obj:
             return fail_response(message="记录不存在", code=4004)
