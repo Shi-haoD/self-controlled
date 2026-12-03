@@ -17,9 +17,51 @@ const projects = ref<any[]>([]);
 const summary = ref<any>({});
 const keyword = ref('');
 const sortBy = ref<'hours' | 'records'>('hours');
+/** 状态筛选：全部 / 开发中 / 维护中 / 已完成 / 已暂停 / 已废弃 */
+const statusFilter = ref<string>('全部');
+
+const STATUS_META: Record<string, { label: string; cls: string; dot: string; hint: string }> = {
+  进行中: {
+    label: '进行中',
+    cls: 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300',
+    dot: 'bg-blue-500',
+    hint: '还没开发完',
+  },
+  维护中: {
+    label: '维护中',
+    cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
+    dot: 'bg-amber-500',
+    hint: '已上线，需要长期维护',
+  },
+  已完成: {
+    label: '已完成',
+    cls: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300',
+    dot: 'bg-emerald-500',
+    hint: '开发完成，但仍可能产生维护工作',
+  },
+  已暂停: {
+    label: '已暂停',
+    cls: 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200',
+    dot: 'bg-slate-500',
+    hint: '临时停下',
+  },
+  已废弃: {
+    label: '已废弃',
+    cls: 'bg-gray-200 text-gray-500 line-through dark:bg-gray-800 dark:text-gray-400',
+    dot: 'bg-gray-400',
+    hint: '不再投入',
+  },
+};
+
+function statusMeta(s?: string) {
+  return STATUS_META[s || ''] || { label: s || '未设置', cls: 'bg-gray-100 text-gray-600', dot: 'bg-gray-400', hint: '' };
+}
 
 const filtered = computed(() => {
   let list = projects.value;
+  if (statusFilter.value !== '全部') {
+    list = list.filter((p) => (p.status || '未设置') === statusFilter.value);
+  }
   if (keyword.value) {
     const k = keyword.value.toLowerCase();
     list = list.filter(
@@ -39,13 +81,15 @@ const filtered = computed(() => {
   });
 });
 
-const statusStyle: Record<string, string> = {
-  进行中: 'bg-blue-50 text-blue-700',
-  已废弃: 'bg-gray-200 text-gray-500 line-through',
-  已完成: 'bg-emerald-50 text-emerald-700',
-  暂停: 'bg-amber-50 text-amber-700',
-  规划中: 'bg-gray-100 text-gray-600',
-};
+/** 状态筛选按钮（带数量） */
+const statusTabs = computed(() => [
+  { key: '全部', label: '全部', count: summary.value?.total ?? projects.value.length },
+  { key: '进行中', label: '进行中', count: summary.value?.doing ?? 0 },
+  { key: '维护中', label: '维护中', count: summary.value?.maintain ?? 0 },
+  { key: '已完成', label: '已完成', count: summary.value?.done ?? 0 },
+  { key: '已暂停', label: '已暂停', count: summary.value?.paused ?? 0 },
+  { key: '已废弃', label: '已废弃', count: summary.value?.scrapped ?? 0 },
+]);
 
 /** 该项目工时占总工时的百分比 */
 function shareOf(p: any) {
@@ -197,6 +241,8 @@ onMounted(load);
       <span class="text-xs text-gray-400">共 {{ summary.total ?? 0 }} 个项目</span>
       <div class="ml-2 flex gap-2 text-[11px]">
         <span class="rounded bg-blue-50 px-1.5 py-0.5 text-blue-700">进行中 {{ summary.doing ?? 0 }}</span>
+        <span class="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700">维护中 {{ summary.maintain ?? 0 }}</span>
+        <span class="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-700">已完成 {{ summary.done ?? 0 }}</span>
         <span class="rounded bg-rose-50 px-1.5 py-0.5 text-rose-700">未关闭 Bug {{ summary.bugsOpen ?? 0 }}</span>
         <span class="rounded bg-gray-100 px-2 py-0.5 text-gray-600 dark:bg-gray-800 dark:text-gray-300">累计工时 {{ summary.hours ?? 0 }}h</span>
       </div>
@@ -215,6 +261,40 @@ onMounted(load);
       <el-button size="small" @click="load">刷新</el-button>
     </div>
 
+    <!-- 状态筛选 + 状态说明 -->
+    <div
+      class="flex flex-wrap items-center gap-2 rounded-lg border bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900"
+    >
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button
+          v-for="t in statusTabs"
+          :key="t.key"
+          type="button"
+          class="flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs transition"
+          :class="
+            statusFilter === t.key
+              ? 'border-primary bg-primary/10 font-medium text-primary'
+              : 'border-gray-200 text-gray-600 hover:border-primary/40 dark:border-gray-700 dark:text-gray-300'
+          "
+          @click="statusFilter = t.key"
+        >
+          <span
+            v-if="t.key !== '全部'"
+            class="h-1.5 w-1.5 rounded-full"
+            :class="statusMeta(t.key).dot"
+          ></span>
+          {{ t.label }}
+          <span class="text-[11px] text-gray-400">{{ t.count }}</span>
+        </button>
+      </div>
+      <div class="flex w-full flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-gray-400">
+        <span><span class="text-blue-600">进行中</span> = 还没开发完</span>
+        <span><span class="text-amber-600">维护中</span> = 已上线，需要长期维护</span>
+        <span><span class="text-emerald-600">已完成</span> = 开发完成，但仍可能产生维护工作</span>
+        <span><span class="text-gray-500">已废弃</span> = 不再投入（仍保留在列表里）</span>
+      </div>
+    </div>
+
     <!-- 卡片 -->
     <div v-loading="loading" class="min-h-0 w-full flex-1 overflow-auto">
       <div class="grid grid-cols-1 gap-2 lg:grid-cols-2 2xl:grid-cols-3">
@@ -229,8 +309,13 @@ onMounted(load);
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-1.5">
                 <span class="truncate text-base font-semibold text-gray-800 dark:text-gray-100">{{ p.name }}</span>
-                <span class="rounded px-1.5 py-0.5 text-xs" :class="statusStyle[p.status] || 'bg-gray-100'">
-                  {{ p.status }}
+                <span
+                  class="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium"
+                  :class="statusMeta(p.status).cls"
+                  :title="statusMeta(p.status).hint"
+                >
+                  <span class="h-1.5 w-1.5 rounded-full" :class="statusMeta(p.status).dot"></span>
+                  {{ statusMeta(p.status).label }}
                 </span>
               </div>
               <div class="mt-1 flex flex-wrap gap-x-3 text-xs text-gray-400">
