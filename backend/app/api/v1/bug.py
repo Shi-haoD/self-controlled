@@ -243,6 +243,19 @@ async def bug_delete(
     return success_response(message="已删除")
 
 
+def _ids_of(raw):
+    """owner_ids / dept_ids 是 JSON 字符串，转成 int 数组"""
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [int(x) for x in raw if str(x).strip().isdigit()]
+    try:
+        v = json.loads(raw)
+        return [int(x) for x in v] if isinstance(v, list) else []
+    except Exception:
+        return []
+
+
 @router.get(
     "/project-board",
     summary="项目管理看板（周期/工时/Bug/计划）",
@@ -311,6 +324,8 @@ async def project_board(
                 "progress": p.progress or 0,
                 "startDate": s.isoformat() if s else None,
                 "endDate": e.isoformat() if e else None,
+                "ownerIds": _ids_of(p.owner_ids),
+                "deptIds": _ids_of(p.dept_ids),
                 "cycle": cycle,
                 "remainDays": remain,
                 "hours": round(h, 1),

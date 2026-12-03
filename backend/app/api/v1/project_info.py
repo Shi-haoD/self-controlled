@@ -214,6 +214,18 @@ def save_info(
     if "attachments" in body:
         row.attachments = json.dumps(body["attachments"], ensure_ascii=False)
 
+    # 负责人 / 负责部门（多选）：写 owner_ids/dept_ids，并同步成名称字符串
+    if "ownerIds" in body or "deptIds" in body:
+        if "ownerIds" in body:
+            ids = [int(x) for x in (body.get("ownerIds") or []) if str(x).strip().isdigit()]
+            project.owner_ids = json.dumps(ids, ensure_ascii=False)
+        if "deptIds" in body:
+            ids = [int(x) for x in (body.get("deptIds") or []) if str(x).strip().isdigit()]
+            project.dept_ids = json.dumps(ids, ensure_ascii=False)
+        from app.api.v1.biz import _sync_project_names
+
+        _sync_project_names(db, project)
+
     db.commit()
     db.refresh(row)
     return success_response(data={"id": row.id}, message="已保存")
@@ -263,6 +275,8 @@ def project_detail(
                 "code": p.code,
                 "owner": p.owner,
                 "dept": p.dept,
+                "ownerIds": _ids(p.owner_ids),
+                "deptIds": _ids(p.dept_ids),
                 "status": p.status,
                 "priority": p.priority,
                 "progress": p.progress,

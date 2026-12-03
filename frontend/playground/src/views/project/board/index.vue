@@ -114,6 +114,20 @@ const yearOptions = computed(() => {
 });
 const year = ref<number | ''>('');
 
+/** 负责人 / 负责部门 多选数据（来自系统管理的用户管理、部门管理） */
+const ownerOptions = ref<Array<{ id: number; name: string }>>([]);
+const deptOptions = ref<Array<{ id: number; name: string }>>([]);
+async function loadPeopleOptions() {
+  try {
+    const res: any = await requestClient.get('/biz/options');
+    ownerOptions.value = res?.ownerOptions || [];
+    deptOptions.value = res?.deptOptions || [];
+  } catch {
+    ownerOptions.value = [];
+    deptOptions.value = [];
+  }
+}
+
 async function load() {
   loading.value = true;
   try {
@@ -145,6 +159,8 @@ function resetEditState() {
     end_date: '',
     owner: '',
     dept: '',
+    owner_ids: [] as number[],
+    dept_ids: [] as number[],
     online_url: '',
     description: '',
   });
@@ -179,6 +195,8 @@ const editForm = reactive<any>({
   end_date: '',
   owner: '',
   dept: '',
+  owner_ids: [],
+  dept_ids: [],
   online_url: '',
   description: '',
 });
@@ -196,6 +214,8 @@ function startEdit() {
   editForm.end_date = p.endDate || '';
   editForm.owner = p.owner || '';
   editForm.dept = p.dept || '';
+  editForm.owner_ids = Array.isArray(p.ownerIds) ? [...p.ownerIds] : [];
+  editForm.dept_ids = Array.isArray(p.deptIds) ? [...p.deptIds] : [];
   editForm.online_url = detail.value?.info?.onlineUrl || p.onlineUrl || '';
   editForm.description = p.description || '';
   editMode.value = true;
@@ -217,8 +237,8 @@ async function saveEdit() {
       progress: Number(editForm.progress || 0),
       start_date: editForm.start_date || null,
       end_date: editForm.end_date || null,
-      owner: editForm.owner,
-      dept: editForm.dept,
+      owner_ids: editForm.owner_ids,
+      dept_ids: editForm.dept_ids,
       online_url: editForm.online_url,
       description: editForm.description,
     });
@@ -238,7 +258,10 @@ function goBugs(p: any) {
   router.push({ path: '/project/bug', query: { project: p.name } });
 }
 
-onMounted(load);
+onMounted(() => {
+  load();
+  loadPeopleOptions();
+});
 </script>
 
 <template>
@@ -486,10 +509,40 @@ onMounted(load);
                   <el-date-picker v-model="editForm.end_date" type="date" value-format="YYYY-MM-DD" style="width: 100%" />
                 </el-form-item>
                 <el-form-item label="负责人">
-                  <el-input v-model="editForm.owner" />
+                  <el-select
+                    v-model="editForm.owner_ids"
+                    multiple
+                    filterable
+                    collapse-tags
+                    collapse-tags-tooltip
+                    placeholder="可选择多个负责人"
+                    style="width: 100%"
+                  >
+                    <el-option
+                      v-for="u in ownerOptions"
+                      :key="u.id"
+                      :label="u.name"
+                      :value="u.id"
+                    />
+                  </el-select>
                 </el-form-item>
-                <el-form-item label="部门">
-                  <el-input v-model="editForm.dept" />
+                <el-form-item label="负责部门">
+                  <el-select
+                    v-model="editForm.dept_ids"
+                    multiple
+                    filterable
+                    collapse-tags
+                    collapse-tags-tooltip
+                    placeholder="可选择多个部门"
+                    style="width: 100%"
+                  >
+                    <el-option
+                      v-for="d in deptOptions"
+                      :key="d.id"
+                      :label="d.name"
+                      :value="d.id"
+                    />
+                  </el-select>
                 </el-form-item>
                 <el-form-item label="进度 %">
                   <el-input-number v-model="editForm.progress" :min="0" :max="100" style="width: 100%" />
