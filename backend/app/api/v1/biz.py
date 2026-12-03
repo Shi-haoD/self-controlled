@@ -12,11 +12,13 @@
   /api/v1/biz/options         下拉选项聚合
 """
 
+import ast
 import json
+import os
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from sqlalchemy import Date as SADate
 from sqlalchemy import DateTime as SADateTime
 from sqlalchemy import Boolean as SABoolean
@@ -130,11 +132,14 @@ def _dict(obj) -> Dict[str, Any]:
             continue
         val = _to_json(col, getattr(obj, col.name))
         # owner_ids / dept_ids 这类多选字段库里存的是 JSON 字符串，这里还原成数组
-        if col.name.endswith("_ids") and isinstance(val, str) and val.strip().startswith("["):
+        if (col.name.endswith("_ids") or col.name == "attachments") and isinstance(val, str) and val.strip().startswith("["):
             try:
                 val = json.loads(val)
             except Exception:
-                pass
+                try:
+                    val = ast.literal_eval(val)
+                except Exception:
+                    pass
         out[col.name] = val
     return out
 
@@ -201,12 +206,13 @@ def _coerce(col, value):
             return float(value)
         if isinstance(t, SAInteger):
             return int(float(value))
-        if isinstance(t, SAString):
-            return str(value)
-        # owner_ids / dept_ids 等 Text 列存 JSON 数组
-        if isinstance(t, SAText) and getattr(col, "name", "").endswith("_ids"):
+        # owner_ids / dept_ids / attachments 等 Text 列存 JSON 数组
+        # 注意：SQLAlchemy 里 Text 是 String 的子类，这段必须放在 SAString 之前
+        if getattr(col, "name", "").endswith("_ids") or getattr(col, "name", "") == "attachments":
             if isinstance(value, (list, tuple)):
                 return json.dumps(list(value), ensure_ascii=False)
+            return str(value)
+        if isinstance(t, SAString):
             return str(value)
     except (ValueError, TypeError):
         return None
@@ -692,6 +698,51 @@ def delete_dict_item(
 # ---------------------------------------------------------------------------
 # 下拉选项聚合：字典 + 实际数据里的去重值
 # ---------------------------------------------------------------------------
+D_UP_DIR = os.path.join(os.environ.get("UPLOAD_DIR", "/app/uploads"), "daily")
+D_ALLOW = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".pdf"}
+D_MAX = 20 * 1024 * 1024
+
+
+def _d_safe(name: str) -> str:
+    keep = []
+    for ch in name:
+        if ch.isalnum() or ch in ("-", "_", "."):
+            keep.append(ch)
+        elif "\u4e00" <= ch <= "\u9fa5":
+            keep.append(ch)
+        else:
+            keep.append("_")
+    return "".join(keep)[:60] or "file"
+
+
+@router.post("/biz/daily/upload", tags=["Biz"], summary="上传日常记录附件（图片 / PDF）")
+async def daily_upload(file: UploadFile = File(...), current_user: User = Depends(get_current_user)):
+    import uuid as _uuid
+
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in D_ALLOW:
+        return fail_response(message="只支持图片（jpg/png/gif/webp/bmp）或 PDF", code=4000)
+    raw = await file.read()
+    if not raw:
+        return fail_response(message="文件为空", code=4000)
+    if len(raw) > D_MAX:
+        return fail_response(message="文件超过 20MB", code=4000)
+    os.makedirs(D_UP_DIR, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    stored = f"{stamp}-{_uuid.uuid4().hex[:6]}-{_d_safe(file.filename or 'file')}"
+    with open(os.path.join(D_UP_DIR, stored), "wb") as f:
+        f.write(raw)
+    return success_response(
+        data={
+            "name": file.filename,
+            "url": f"/uploads/daily/{stored}",
+            "size": len(raw),
+            "type": "pdf" if ext == ".pdf" else "image",
+        },
+        message="已上传",
+    )
+
+
 @router.get("/biz/options", tags=["Biz"], summary="下拉选项集合")
 def options(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     def dict_values(code: str) -> List[str]:

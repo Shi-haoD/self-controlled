@@ -47,6 +47,7 @@ class BizDaily(Base):
     actual_hours = Column(Float, default=0, comment="实际工时")
     diff_hours = Column(Float, default=0, comment="实际-预计")
     file_note = Column(Text, comment="文件备注")
+    attachments = Column(Text, comment="附件（JSON 数组：图片/PDF）")
     blocker_note = Column(Text, comment="干扰因素/解决备注")
     rest_type = Column(String(30), comment="休息类型：双休/法定放假/请假半天…")
     rest_hours = Column(Float, default=0, comment="休息时间")

@@ -11,6 +11,7 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { useAccess } from '@vben/access';
 
 import { bizApi } from '#/api/biz';
+import AttachmentField from '#/components/attachment-field/index.vue';
 
 export interface FieldDef {
   key: string;
@@ -38,6 +39,8 @@ const props = withDefaults(
     keywordSearch?: boolean;
     filters?: FieldDef[];
     dateField?: string;
+    /** 附件列（字段名），双击该列弹出附件上传框 */
+    attachmentField?: string;
     permPage?: string;
     optionItems?: Record<string, Array<{ label: string; value: any }>>;
     /** 排序字段（第一个为主键，倒序；例如 ['category','found_date']） */
@@ -95,7 +98,7 @@ function applyYear(v: number | '') {
 const hostHeight = ref(560);
 
 const tableFields = computed(() =>
-  props.fields.filter((f) => f.showInTable !== false && f.showInForm !== false),
+  props.fields.filter((f) => f.showInTable !== false),
 );
 
 let univerAPI: any = null;
@@ -191,6 +194,70 @@ function resolvePickerPos(ev: MouseEvent): { x: number; y: number } {
   };
 }
 
+/* ---------------- 附件（图片 / PDF） ---------------- */
+const attachDialog = reactive({
+  visible: false,
+  row: 0,
+  id: null as null | number,
+  title: '',
+  list: [] as any[],
+  saving: false,
+});
+
+function openAttach(rowIdx: number) {
+  const idx = rowIdx - 1;
+  const rec = rows.value[idx];
+  if (!rec) return;
+  attachDialog.row = rowIdx;
+  attachDialog.id = rec.id;
+  attachDialog.title = `${rec.work_date || ''} ${rec.project || ''}`.trim() || `第 ${rowIdx} 行`;
+  let arr: any[] = [];
+  const raw = (rec as any).attachments;
+  if (Array.isArray(raw)) arr = [...raw];
+  else if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      arr = JSON.parse(raw);
+    } catch {
+      arr = [];
+    }
+  }
+  attachDialog.list = arr;
+  attachDialog.visible = true;
+}
+
+async function saveAttach() {
+  if (!attachDialog.id) return;
+  attachDialog.saving = true;
+  try {
+    await bizApi.update(props.entity.module, props.entity.name, attachDialog.id, {
+      attachments: attachDialog.list,
+    });
+    const idx = attachDialog.row - 1;
+    if (rows.value[idx]) (rows.value[idx] as any).attachments = [...attachDialog.list];
+    const sheet = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+    const col = (props.attachmentField ? tableFields.value.findIndex((f) => f.key === props.attachmentField) : -1) + 1;
+    if (sheet && col > 0) {
+      sheet.getRange?.(attachDialog.row, col, 1, 1)?.setValue?.(attachCountText(attachDialog.list));
+    }
+    attachDialog.visible = false;
+    ElMessage.success('附件已保存');
+  } catch (e: any) {
+    ElMessage.error(e?.message || '保存失败');
+  } finally {
+    attachDialog.saving = false;
+  }
+}
+
+function attachCountText(list: any[]) {
+  if (!list?.length) return '';
+  const img = list.filter((x) => x.type === 'image').length;
+  const pdf = list.length - img;
+  const parts = [];
+  if (img) parts.push(`图${img}`);
+  if (pdf) parts.push(`PDF${pdf}`);
+  return `📎 ${list.length}（${parts.join(' ')}）`;
+}
+
 function tryOpenDatePicker(ev: MouseEvent) {
   if (Date.now() < datePicker.guardUntil) return;
   const pos = activeCellPos();
@@ -199,6 +266,10 @@ function tryOpenDatePicker(ev: MouseEvent) {
   const fieldIdx = pos.col - 1;
   if (fieldIdx < 0) return;
   const field = tableFields.value[fieldIdx];
+  if (props.attachmentField && field?.key === props.attachmentField) {
+    openAttach(pos.row);
+    return;
+  }
   if (!field || field.type !== 'date') return;
   let cur = '';
   try {
@@ -975,6 +1046,25 @@ function buildSnapshot() {
     rowValues[0] = r.id === null || r.id === undefined ? '' : String(r.id);
     fields.forEach((f, i) => {
       const c = i + 1;
+      // 附件列：显示「📎 N（图x PDFy）」，双击单元格打开上传框
+      if (props.attachmentField && f.key === props.attachmentField) {
+        let list: any[] = [];
+        const raw = (r as any)[f.key];
+        if (Array.isArray(raw)) list = raw;
+        else if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+          try {
+            list = JSON.parse(raw);
+          } catch {
+            list = [];
+          }
+        }
+        rowValues[c] = String(list.length || '');
+        cellData[rowKey][c] = {
+          v: list.length ? attachCountText(list) : '',
+          s: { ...bodyStyle, cl: list.length ? { rgb: '#2563EB' } : null },
+        };
+        return;
+      }
       const v = r[f.key];
       rowValues[c] = v === null || v === undefined ? '' : String(v);
       // 空单元格也写样式，保证整列上下居中
@@ -1636,6 +1726,18 @@ onBeforeUnmount(() => {
       <span>Ctrl+Z 撤销 · Ctrl+C/V 与 Excel 互通</span>
     </div>
   </div>
+
+    <!-- 附件（图片 / PDF） -->
+    <el-dialog v-model="attachDialog.visible" :title="`附件 · ${attachDialog.title}`" width="560px" append-to-body>
+      <AttachmentField v-model="attachDialog.list" />
+      <div class="mt-2 text-[11px] text-gray-400">
+        支持图片（jpg/png/gif/webp/bmp）与 PDF，单个不超过 20MB；双击单元格可再次打开。
+      </div>
+      <template #footer>
+        <el-button @click="attachDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="attachDialog.saving" @click="saveAttach">保存</el-button>
+      </template>
+    </el-dialog>
 </template>
 
 <style>

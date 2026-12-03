@@ -10,6 +10,7 @@ import { useRoute } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 
 import { bizApi } from '#/api/biz';
+import AttachmentField from '#/components/attachment-field/index.vue';
 import { calendarApi, type CalDay, type CalEvent } from '#/api/calendar';
 
 const route = useRoute();
@@ -262,6 +263,7 @@ function openRecord(date?: string | null, item?: any) {
     rest_type: item?.restType || '',
     rest_hours: item?.restHours ?? item?.restHours === 0 ? item?.restHours : null,
     remark: item?.remark || '',
+    attachments: Array.isArray(item?.attachments) ? [...item.attachments] : [],
   });
   recordDialog.value = true;
 }
@@ -308,6 +310,7 @@ async function saveRecord() {  if (!recordForm.work_date) return ElMessage.warni
       rest_type: recordForm.rest_type || null,
       rest_hours: recordForm.rest_hours ?? null,
       remark: recordForm.remark || null,
+      attachments: recordForm.attachments || [],
     };
     if (recordForm.id) {
       await bizApi.update('biz', 'daily', recordForm.id, body);
@@ -629,6 +632,11 @@ onMounted(async () => {
         </el-form-item>
         <el-form-item label="备注">
           <el-input v-model="recordForm.remark" type="textarea" :rows="2" />
+        </el-form-item>
+
+        <el-form-item label="附件">
+          <AttachmentField v-model="recordForm.attachments" />
+          <div class="mt-1 text-[11px] text-gray-400">支持图片（jpg/png/gif/webp/bmp）与 PDF，单个不超过 20MB</div>
         </el-form-item>
       </el-form>
       <template #footer>

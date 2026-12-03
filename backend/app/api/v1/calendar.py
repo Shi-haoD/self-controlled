@@ -1,5 +1,6 @@
 """日历：月视图（工作日/周末/法定节假日 + 日常记录 + 日程）+ 全局提醒"""
 
+import json
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
@@ -35,6 +36,28 @@ def _cn_holiday(name: str) -> str:
     if not name:
         return ""
     return HOLIDAY_CN.get(name, name)
+
+
+def _attachments(raw):
+    """attachments 存的是 JSON 字符串，这里还原成数组"""
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return raw
+    try:
+        val = json.loads(raw)
+        if isinstance(val, list):
+            return val
+    except Exception:
+        pass
+    # 兼容历史数据：早期写成 Python repr（单引号），用 literal_eval 兜底
+    try:
+        import ast as _ast
+
+        val = _ast.literal_eval(raw)
+        return val if isinstance(val, list) else []
+    except Exception:
+        return []
 
 
 def _day_kind(d: date) -> Dict[str, Any]:
@@ -147,6 +170,7 @@ async def month_view(
                 "urgency": r.urgency,
                 "planHours": float(r.plan_hours or 0),
                 "remark": r.remark,
+                "attachments": _attachments(r.attachments),
             }
         )
 
