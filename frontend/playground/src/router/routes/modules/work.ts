@@ -19,13 +19,13 @@ const routes: RouteRecordRaw[] = [
       {
         path: '/work/daily',
         name: 'WorkDaily',
-        meta: { icon: 'lucide:calendar-days', title: '日常记录' },
+        meta: { icon: 'lucide:calendar-days', title: '日常记录', keepAlive: true },
         component: () => import('#/views/work/daily/index.vue'),
       },
       {
         path: '/work/ledger',
         name: 'WorkLedger',
-        meta: { icon: 'lucide:clipboard-list', title: '工作台账' },
+        meta: { icon: 'lucide:clipboard-list', title: '工作台账', keepAlive: true },
         component: () => import('#/views/work/ledger/index.vue'),
       },
       {
@@ -37,13 +37,13 @@ const routes: RouteRecordRaw[] = [
       {
         path: '/work/issue',
         name: 'WorkIssue',
-        meta: { icon: 'lucide:bug', title: '问题记录' },
+        meta: { icon: 'lucide:bug', title: '问题记录', keepAlive: true },
         component: () => import('#/views/work/issue/index.vue'),
       },
       {
         path: '/work/study',
         name: 'WorkStudy',
-        meta: { icon: 'lucide:book-open', title: '学习记录' },
+        meta: { icon: 'lucide:book-open', title: '学习记录', keepAlive: true },
         component: () => import('#/views/work/study/index.vue'),
       },
       {

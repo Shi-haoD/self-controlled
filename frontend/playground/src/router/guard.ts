@@ -11,6 +11,43 @@ import { useAuthStore } from '#/store';
 import { generateAccess } from './access';
 
 /**
+ * 使用 Univer 表格的页面（crud-page）。Univer 会自己往容器里塞一堆 DOM，
+ * 前端路由在这些页面之间/之后切换时，Vue 的 patch 会被它的 DOM 破坏，
+ * 结果是「点完工作台账，再点别的页面全白」。已尝试过 dispose、detach 容器、
+ * keepAlive 均无法稳定解决，这里直接用整页跳转：离开这类页面时刷新一次，
+ * 保证目标页面一定能正常渲染。
+ */
+const GRID_ROUTE_NAMES = new Set([
+  'WorkDaily',
+  'WorkIssue',
+  'WorkLedger',
+  'WorkStudy',
+]);
+const GRID_LEAVE_FLAG = '__vben_grid_leave__';
+
+function setupGridLeaveGuard(router: Router) {
+  router.beforeEach((to, from) => {
+    const fromName = String(from.name || '');
+    const toName = String(to.name || '');
+    if (!fromName || !GRID_ROUTE_NAMES.has(fromName) || fromName === toName) {
+      return true;
+    }
+    if (sessionStorage.getItem(GRID_LEAVE_FLAG)) {
+      return true;
+    }
+    sessionStorage.setItem(GRID_LEAVE_FLAG, '1');
+    const base = `${window.location.origin}${window.location.pathname}`;
+    window.location.replace(`${base}#${to.fullPath}`);
+    return false;
+  });
+
+  router.afterEach(() => {
+    // 整页刷新已经完成，清掉标记，避免影响后续的正常跳转
+    sessionStorage.removeItem(GRID_LEAVE_FLAG);
+  });
+}
+
+/**
  * 通用守卫配置
  * @param router
  */
@@ -127,6 +164,8 @@ function setupAccessGuard(router: Router) {
  * @param router
  */
 function createRouterGuard(router: Router) {
+  /** 离开表格页时强制整页跳转 */
+  setupGridLeaveGuard(router);
   /** 通用 */
   setupCommonGuard(router);
   /** 权限访问 */
