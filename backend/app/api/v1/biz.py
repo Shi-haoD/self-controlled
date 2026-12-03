@@ -721,6 +721,11 @@ def options(db: Session = Depends(get_db), current_user: User = Depends(get_curr
             "ledgerOwners": [
                 r[0] for r in db.query(User.real_name).filter(User.real_name.isnot(None)).distinct().all() if r[0]
             ] or ["刘世豪"],
+            # Bug 提出人/处理人下拉用：id + 真实姓名 + 用户名
+            "bugUsers": [
+                {"id": u.id, "name": u.real_name or u.username, "username": u.username}
+                for u in db.query(User).order_by(User.id).all()
+            ],
         }
     )
 
