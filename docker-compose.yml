@@ -60,7 +60,27 @@ services:
     networks:
       - self_network
     command: >
-      sh -c "cd /app/sql && python init_database.py && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"
+      sh -c "uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"
+
+  # 数据库初始化（只在首次部署时手动执行一次）
+  #   docker compose --profile init run --rm init-db
+  # 注意：backend/sql/database_ddl.sql 含 DROP TABLE ... CASCADE，
+  # 绝不能放在 backend 启动命令里，否则每次重启都会清空业务数据。
+  init-db:
+    profiles: ["init"]
+    build:
+      context: ./backend
+      dockerfile: ../docker/backend/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-self_controlled}
+      TZ: ${TZ:-Asia/Shanghai}
+    networks:
+      - self_network
+    command: >
+      sh -c "cd /app/sql && python init_database.py"
 
   # 前端服务
   frontend:

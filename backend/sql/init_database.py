@@ -261,6 +261,23 @@ def execute_sql_step_by_step():
         return False
 
 
+def _has_existing_data(db_url: str) -> bool:
+    """库里已有 sys_user 且有记录时，说明是既有环境，默认拒绝重建。"""
+    try:
+        conn = psycopg.connect(db_url, connect_timeout=8)
+        try:
+            cur = conn.cursor()
+            cur.execute("select to_regclass('public.sys_user') is not null")
+            if not cur.fetchone()[0]:
+                return False
+            cur.execute("select count(*) from sys_user")
+            return cur.fetchone()[0] > 0
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def main():
     """主函数"""
     print("=" * 60)
@@ -278,8 +295,17 @@ def main():
             db_url = db_url.replace('postgresql+psycopg2://', 'postgresql://').replace('postgresql+psycopg://', 'postgresql://')
             print(f"🔧 自动转换数据库 URL 格式")
 
+        # ⚠️ 安全闸门：database_ddl.sql 开头是 DROP TABLE ... CASCADE。
+        # 库里已有数据时默认拒绝执行，避免误删生产数据。
+        if _has_existing_data(db_url) and '--force' not in sys.argv:
+            print("\n⛔ 检测到已有数据（sys_user 非空），已跳过重建。")
+            print("   这份 DDL 会 DROP TABLE ... CASCADE。")
+            print("   确认要清空重来时请显式加参数：python init_database.py --force")
+            return
+
         # 逐行执行 SQL 语句
         success = execute_sql_step_by_step()
+
 
         if success:
             # 加密用户密码
