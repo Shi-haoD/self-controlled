@@ -556,38 +556,48 @@ onMounted(async () => {
           </div>
         </div>
 
-        <div v-if="variant === 'pivot'" class="grid grid-cols-3 gap-2">
-          <div
-            v-for="b in [
-              { key: 'rows', label: '行维度', color: 'blue' },
-              { key: 'cols', label: '列维度', color: 'emerald' },
-              { key: 'values', label: '值', color: 'amber' },
-            ]"
-            :key="b.key"
-            class="min-h-[86px] rounded-lg border-2 border-dashed p-1.5"
-            :class="
-              b.key === 'rows'
-                ? 'border-blue-200 bg-blue-50/40 dark:border-blue-800 dark:bg-blue-900/10'
-                : b.key === 'cols'
-                  ? 'border-emerald-200 bg-emerald-50/40 dark:border-emerald-800 dark:bg-emerald-900/10'
-                  : 'border-amber-200 bg-amber-50/40 dark:border-amber-800 dark:bg-amber-900/10'
-            "
-            @dragover.prevent
-            @drop="onDrop(b.key as any)"
-          >
-            <div class="mb-1 text-[11px] font-medium text-gray-500">{{ b.label }}</div>
-            <div class="flex flex-wrap gap-1">
-              <span
-                v-for="f in (bucket as any)[b.key]"
-                :key="f"
-                class="flex cursor-move items-center gap-1 rounded bg-white px-1.5 py-0.5 text-[11px] shadow-sm dark:bg-gray-800"
-                draggable="true"
-                @dragstart="dragField = f"
-              >
-                {{ f }}
-                <a class="text-gray-400 hover:text-rose-500" @click="removeField(f)">×</a>
-              </span>
-              <span v-if="!(bucket as any)[b.key].length" class="text-[11px] text-gray-400">拖字段到这里</span>
+        <div v-if="variant === 'pivot'" class="rounded-lg border bg-white p-2 dark:border-gray-700 dark:bg-gray-900">
+          <div class="mb-1.5 flex items-center gap-2 text-xs font-medium">
+            设置
+            <span class="text-[11px] font-normal text-gray-400">把左侧字段拖到下面，或双击字段加到行维度</span>
+            <el-button class="ml-auto" size="small" text type="danger" @click="bucket.rows = []; bucket.cols = []; bucket.values = []">清空</el-button>
+          </div>
+          <div class="flex flex-col gap-1.5">
+            <div
+              v-for="b in [
+                { key: 'rows', label: '行维度', hint: '分组的维度，可多层' },
+                { key: 'cols', label: '列维度', hint: '横向展开的维度' },
+                { key: 'values', label: '值', hint: '要汇总的数值列' },
+              ]"
+              :key="b.key"
+              class="flex min-h-[42px] items-center gap-2 rounded border border-dashed px-2 py-1"
+              :class="
+                b.key === 'rows'
+                  ? 'border-blue-300 bg-blue-50/50 dark:border-blue-800 dark:bg-blue-900/10'
+                  : b.key === 'cols'
+                    ? 'border-emerald-300 bg-emerald-50/50 dark:border-emerald-800 dark:bg-emerald-900/10'
+                    : 'border-amber-300 bg-amber-50/50 dark:border-amber-800 dark:bg-amber-900/10'
+              "
+              @dragover.prevent
+              @drop="onDrop(b.key as any)"
+            >
+              <div class="w-24 shrink-0">
+                <div class="text-[11px] font-medium text-gray-600 dark:text-gray-300">{{ b.label }}</div>
+                <div class="truncate text-[10px] text-gray-400">{{ b.hint }}</div>
+              </div>
+              <div class="flex flex-1 flex-wrap items-center gap-1">
+                <span
+                  v-for="f in (bucket as any)[b.key]"
+                  :key="f"
+                  class="flex cursor-move items-center gap-1 rounded bg-white px-1.5 py-0.5 text-[11px] shadow-sm dark:bg-gray-800"
+                  draggable="true"
+                  @dragstart="dragField = f"
+                >
+                  {{ colLabel(f) }}
+                  <a class="text-gray-400 hover:text-rose-500" @click="removeField(f)">×</a>
+                </span>
+                <span v-if="!(bucket as any)[b.key].length" class="text-[11px] text-gray-400">拖字段到这里</span>
+              </div>
             </div>
           </div>
         </div>
