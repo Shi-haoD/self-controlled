@@ -276,6 +276,34 @@ ENRICH_KEY = {
 }
 
 
+def project_order_key():
+    """项目统一排序键 —— 与「项目信息」页一致：
+
+    未设置排序（NULL 或 0）的排到最后，其余按 sort_order 升序，再按 id。
+    所有项目下拉（台账/日常/问题/学习/Bug/项目链接）都用这个顺序。
+    """
+    return (
+        (BizProject.sort_order.is_(None)) | (BizProject.sort_order == 0),
+        BizProject.sort_order,
+        BizProject.id,
+    )
+
+
+def ordered_project_names(db: Session, include_scrapped: bool = False) -> List[str]:
+    q = db.query(BizProject.name).filter(BizProject.name.isnot(None))
+    if not include_scrapped:
+        q = q.filter((BizProject.status.is_(None)) | (BizProject.status != "已废弃"))
+    return [r[0] for r in q.order_by(*project_order_key()).all() if r[0]]
+
+
+def order_names_by_project(db: Session, names: List[str]) -> List[str]:
+    """把任意项目名列表按「项目信息」的排序重排；库里没有的名字按拼音/字面排在最后。"""
+    rank = {n: i for i, n in enumerate(ordered_project_names(db, include_scrapped=True))}
+    known = sorted([n for n in names if n in rank], key=lambda n: rank[n])
+    unknown = sorted([n for n in names if n not in rank])
+    return known + unknown
+
+
 def _enrich(entity: str, items: List[Dict[str, Any]], db: Session) -> List[Dict[str, Any]]:
     """给系统管理实体补充关联名称 / 统计，让页面不显示裸 ID"""
     if not items:
@@ -339,6 +367,9 @@ def _list_entity(model, searchable, order_col, scoped, db, user, request: Reques
     if order_by and hasattr(model, order_by):
         col = getattr(model, order_by)
         query = query.order_by(col.desc() if params.get("orderDir") != "asc" else col.asc())
+    elif getattr(model, "__tablename__", "") == "biz_project":
+        # 项目默认排序与「项目信息」页保持一致：未设置排序(0/NULL)的排最后
+        query = query.order_by(*project_order_key())
     elif getattr(model, "__tablename__", "") == "biz_ledger":
         # 工作台账默认排序：
         #   ① 未解决（待处理/处理中）排前面，且日期越久远越靠上（积压最久的先处理）
@@ -677,15 +708,8 @@ def options(db: Session = Depends(get_db), current_user: User = Depends(get_curr
         return sorted({r[0] for r in rows if r[0]})
 
     # 已废弃的项目不出现在任何下拉里（其它地方查不到）
-    active_names = [
-        r[0]
-        for r in db.query(BizProject.name)
-        .filter(BizProject.name.isnot(None))
-        .filter((BizProject.status.is_(None)) | (BizProject.status != "已废弃"))
-        .all()
-        if r[0]
-    ]
-    projects = sorted(set(active_names)) or distinct(BizDaily.project)
+    active_names = ordered_project_names(db)
+    projects = active_names or distinct(BizDaily.project)
 
     # 字典项配色：{ 字典code: { label: {bg, fg} } }
     color_rows = (
@@ -753,15 +777,20 @@ def options(db: Session = Depends(get_db), current_user: User = Depends(get_curr
                 for u in db.query(User).order_by(User.id).all()
             ],
             # 日常记录的「项目」筛选用：取记录里真实出现过的项目值（含未建档的项目，如「其他非开发工作」）
-            "dailyProjects": [
-                r[0]
-                for r in db.query(BizDaily.project)
-                .filter(BizDaily.project.isnot(None), func.btrim(BizDaily.project) != "")
-                .distinct()
-                .order_by(BizDaily.project)
-                .all()
-                if r[0]
-            ],
+            # 顺序跟「项目信息」页一致，未建档的项目排在最后
+            "dailyProjects": order_names_by_project(
+                db,
+                sorted(
+                    {
+                        r[0]
+                        for r in db.query(BizDaily.project)
+                        .filter(BizDaily.project.isnot(None), func.btrim(BizDaily.project) != "")
+                        .distinct()
+                        .all()
+                        if r[0]
+                    }
+                ),
+            ),
             # 负责人 / 负责部门 多选（来自系统管理的用户管理、部门管理）
             "ownerOptions": [
                 {"id": u.id, "name": u.real_name or u.username, "username": u.username}
