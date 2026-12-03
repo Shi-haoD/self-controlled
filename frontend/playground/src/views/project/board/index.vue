@@ -106,13 +106,13 @@ function remainText(p: any) {
   return `剩 ${p.remainDays} 天`;
 }
 
-/** 年份筛选：默认「全部年份」，2027 临近时可切到 2027 / 2026 单独看 */
+/** 年份筛选：默认当前年，可切到往年/次年或「全部年份」 */
 const nowYear = new Date().getFullYear();
 const yearOptions = computed(() => {
   const list = [nowYear, nowYear + 1, nowYear - 1, nowYear - 2];
   return Array.from(new Set(list)).sort((a, b) => b - a);
 });
-const year = ref<number | ''>('');
+const year = ref<number | ''>(nowYear);
 
 /** 负责人 / 负责部门 多选数据（来自系统管理的用户管理、部门管理） */
 const ownerOptions = ref<Array<{ id: number; name: string }>>([]);
