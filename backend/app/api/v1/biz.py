@@ -699,8 +699,31 @@ def delete_dict_item(
 # 下拉选项聚合：字典 + 实际数据里的去重值
 # ---------------------------------------------------------------------------
 D_UP_DIR = os.path.join(os.environ.get("UPLOAD_DIR", "/app/uploads"), "daily")
-D_ALLOW = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".pdf"}
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
+D_ALLOW = IMAGE_EXT | {
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".xls",
+    ".xlsx",
+    ".ppt",
+    ".pptx",
+    ".txt",
+    ".md",
+    ".csv",
+    ".zip",
+    ".rar",
+    ".7z",
+}
 D_MAX = 20 * 1024 * 1024
+
+
+def _d_kind(ext: str) -> str:
+    if ext in IMAGE_EXT:
+        return "image"
+    if ext == ".pdf":
+        return "pdf"
+    return "file"
 
 
 def _d_safe(name: str) -> str:
@@ -715,13 +738,21 @@ def _d_safe(name: str) -> str:
     return "".join(keep)[:60] or "file"
 
 
-@router.post("/biz/daily/upload", tags=["Biz"], summary="上传日常记录附件（图片 / PDF）")
+@router.post(
+    "/biz/daily/upload",
+    tags=["Biz"],
+    summary="上传日常记录附件（图片 / PDF / 文档 / 压缩包）",
+    dependencies=[Depends(require_perm("work.daily.create"))],
+)
 async def daily_upload(file: UploadFile = File(...), current_user: User = Depends(get_current_user)):
     import uuid as _uuid
 
     ext = os.path.splitext(file.filename or "")[1].lower()
     if ext not in D_ALLOW:
-        return fail_response(message="只支持图片（jpg/png/gif/webp/bmp）或 PDF", code=4000)
+        return fail_response(
+            message="不支持的文件类型（支持图片 / PDF / Word / Excel / PPT / txt / md / csv / zip / rar / 7z）",
+            code=4000,
+        )
     raw = await file.read()
     if not raw:
         return fail_response(message="文件为空", code=4000)
@@ -737,7 +768,8 @@ async def daily_upload(file: UploadFile = File(...), current_user: User = Depend
             "name": file.filename,
             "url": f"/uploads/daily/{stored}",
             "size": len(raw),
-            "type": "pdf" if ext == ".pdf" else "image",
+            "type": _d_kind(ext),
+            "ext": ext.lstrip("."),
         },
         message="已上传",
     )

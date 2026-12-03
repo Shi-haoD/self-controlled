@@ -229,7 +229,7 @@ async function saveAttach() {
   if (!attachDialog.id) return;
   attachDialog.saving = true;
   try {
-    await bizApi.update(props.entity.module, props.entity.name, attachDialog.id, {
+    await bizApi.update(props.prefix, props.entity, attachDialog.id, {
       attachments: attachDialog.list,
     });
     const idx = attachDialog.row - 1;
@@ -251,11 +251,13 @@ async function saveAttach() {
 function attachCountText(list: any[]) {
   if (!list?.length) return '';
   const img = list.filter((x) => x.type === 'image').length;
-  const pdf = list.length - img;
+  const pdf = list.filter((x) => x.type === 'pdf').length;
+  const doc = list.length - img - pdf;
   const parts = [];
   if (img) parts.push(`图${img}`);
   if (pdf) parts.push(`PDF${pdf}`);
-  return `📎 ${list.length}（${parts.join(' ')}）`;
+  if (doc) parts.push(`文件${doc}`);
+  return `📎${list.length} ${parts.join('·')}`;
 }
 
 function tryOpenDatePicker(ev: MouseEvent) {
@@ -1017,7 +1019,7 @@ function buildSnapshot() {
     vt: 2,
     ht: 1,
     fs: 12,
-    bl: 1,
+    
   };
   const bodyStyle = { vt: 2, tb: 1, fs: 12 };
 

@@ -136,10 +136,11 @@ def preview_table(
         kind, conn = _open(c)
         try:
             cur = conn.cursor()
+            # 注意：必须使用已通过 _safe_table 校验的 tname，不能再用原始 schema/table 拼 SQL
             if kind == "postgres":
-                sql = f'select * from "{schema}"."{table}" limit {limit}' if schema else f'select * from "{table}" limit {limit}'
+                sql = f'select * from {tname} limit {limit}'
             else:
-                sql = f"select * from `{table}` limit {limit}"
+                sql = f"select * from `{tname}` limit {limit}"
             cur.execute(sql)
             cols = [d[0] for d in (cur.description or [])]
             rows = []
@@ -261,6 +262,8 @@ def distinct_values(
     c = db.query(BizConn).get(cid)
     if not c:
         return fail_response(message="连接不存在", code=4004)
+    if schema and not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", schema):
+        return fail_response(message="schema 不合法", code=4000)
     limit = max(1, min(int(limit or 200), 1000))
     try:
         kind, conn = _open(c)

@@ -222,7 +222,7 @@ async function quickResult(row: any, val: string) {
 /* ---------- 导出 ---------- */
 async function exportExcel() {
   try {
-    const token = JSON.parse(localStorage.getItem('undefined-5.5.9-prod-access') || '{}')?.accessToken;
+    const token = useAccessStore().accessToken;
     const base = (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
     const resp = await fetch(`${base}/plan/export`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},

@@ -204,6 +204,11 @@ const editForm = reactive<any>({
 const STATUS_OPTS = ['进行中', '维护中', '已完成', '已暂停', '未开始', '已废弃'];
 const PRIORITY_OPTS = ['高', '中', '低'];
 
+function openOnline() {
+  const url = (detail.value as any)?.info?.onlineUrl;
+  if (url) window.open(url, '_blank');
+}
+
 function startEdit() {
   const p = detail.value?.project || {};
   editForm.name = p.name || '';
@@ -746,7 +751,7 @@ onMounted(() => {
         <div class="flex items-center gap-2">
           <el-button
             size="small"
-            @click="detail?.info?.onlineUrl && window.open(detail.info.onlineUrl, '_blank')"
+            @click="openOnline()"
             :disabled="!detail?.info?.onlineUrl"
           >
             打开线上

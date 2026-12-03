@@ -261,11 +261,60 @@ function openRecord(date?: string | null, item?: any) {
     plan_hours: item?.planHours ?? null,
     actual_hours: item?.hours ?? null,
     rest_type: item?.restType || '',
-    rest_hours: item?.restHours ?? item?.restHours === 0 ? item?.restHours : null,
+    rest_hours: item?.restHours ?? null,
     remark: item?.remark || '',
     attachments: Array.isArray(item?.attachments) ? [...item.attachments] : [],
   });
   recordDialog.value = true;
+}
+
+function openAttach(u: string) {
+  if (u) window.open(u, '_blank');
+}
+
+function attachCountOf(d: any) {
+  const items: any[] = d?.items || [];
+  return items.reduce((a, it) => a + (Array.isArray(it.attachments) ? it.attachments.length : 0), 0);
+}
+
+// 抽屉里直接给某条记录传附件（图片 / 文件）
+function quickUpload(row: any) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.multiple = true;
+  input.accept =
+    '.jpg,.jpeg,.png,.gif,.webp,.bmp,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.csv,.zip,.rar,.7z';
+  input.onchange = async () => {
+    const files = Array.from(input.files || []);
+    if (!files.length) return;
+    try {
+      const list = [...((row as any).attachments || [])];
+      let ok = 0;
+      for (const f of files) {
+        if (f.size > 20 * 1024 * 1024) {
+          ElMessage.warning(`${f.name} 超过 20MB，已跳过`);
+          continue;
+        }
+        const r: any = await bizApi.uploadDailyFile(f);
+        if (r) {
+          list.push({ name: r.name, url: r.url, size: r.size, type: r.type });
+          ok += 1;
+        }
+      }
+      if (!ok) return;
+      await bizApi.update('biz', 'daily', row.id, { attachments: list });
+      ElMessage.success(`已上传 ${ok} 个附件`);
+      const keepDate = selected.value?.date;
+      await load();
+      if (keepDate) {
+        const d = days.value.find((x: any) => x.date === keepDate);
+        if (d) openDay(d);
+      }
+    } catch (err: any) {
+      ElMessage.error(err?.message || err?.response?.data?.message || '上传失败');
+    }
+  };
+  input.click();
 }
 
 // 选了休息类型 且 休息时长 > 0 → 自动清除工作类型/难易程度/紧急程度（以及项目）
@@ -413,6 +462,13 @@ onMounted(async () => {
               {{ d.holidayName || kindMeta[d.kind]?.label }}
             </span>
             <span class="ml-auto flex items-center gap-1">
+              <span
+                v-if="attachCountOf(d) > 0"
+                class="rounded bg-sky-100 px-1 text-[10px] text-sky-600"
+                :title="`${attachCountOf(d)} 个附件`"
+              >
+                📎{{ attachCountOf(d) }}
+              </span>
               <span v-if="d.record.hours > 0" class="text-[10px] font-medium text-blue-600">
                 {{ d.record.hours }}h
               </span>
@@ -518,6 +574,33 @@ onMounted(async () => {
             <div v-if="it.restType" class="mt-0.5">
               <span class="rounded bg-amber-100 px-1 text-amber-700">{{ it.restType }}</span>
               <span class="ml-1 text-orange-500">休息 {{ it.restHours }}h</span>
+            </div>
+            <div
+              v-if="(it as any).attachments && (it as any).attachments.length"
+              class="mt-1 flex flex-wrap items-center gap-1"
+            >
+              <template v-for="a in (it as any).attachments" :key="a.url">
+                <img
+                  v-if="a.type === 'image'"
+                  :src="a.url"
+                  :alt="a.name"
+                  :title="a.name"
+                  class="h-9 w-9 cursor-pointer rounded border object-cover"
+                  @click="openAttach(a.url)"
+                />
+                <span
+                  v-else
+                  class="inline-flex h-9 max-w-[130px] cursor-pointer items-center gap-1 rounded border px-1.5 text-[10px] text-gray-600 hover:border-primary hover:text-primary dark:border-gray-600 dark:text-gray-300"
+                  :title="a.name"
+                  @click="openAttach(a.url)"
+                >
+                  <span class="font-semibold">{{ (a.name.split('.').pop() || '').toUpperCase().slice(0, 4) }}</span>
+                  <span class="truncate">{{ a.name }}</span>
+                </span>
+              </template>
+            </div>
+            <div class="mt-1 flex items-center gap-2">
+              <el-button link size="small" type="primary" @click="quickUpload(it)">＋ 图片/文件</el-button>
             </div>
           </div>
           <div v-if="!selected.items.length" class="py-3 text-center text-xs text-gray-400">
