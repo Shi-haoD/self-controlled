@@ -42,11 +42,23 @@ async def lifespan(app: FastAPI):
         try:
             import asyncio as _asyncio
 
-            from app.api.v1.automation import scheduler_loop
+            from app.api.v1.automation import scheduler_loop, seed_rest_days
             from app.core.database import SessionLocal
 
             _asyncio.create_task(scheduler_loop(SessionLocal))
             logger.info("自动化调度已启动（每分钟检查）")
+            # 内置的法定节假日 / 补班日：启动时幂等同步进 biz_rest_day
+            try:
+                _db = SessionLocal()
+                try:
+                    _res = seed_rest_days(_db)
+                    logger.info(
+                        f"法定节假日同步完成：新增 {_res['created']} 条，已存在 {_res['skipped']} 条"
+                    )
+                finally:
+                    _db.close()
+            except Exception as _se:  # noqa: BLE001
+                logger.error(f"法定节假日同步失败: {_se}")
         except Exception as _e:  # noqa: BLE001
             logger.error(f"自动化调度启动失败: {_e}")
     except Exception as e:  # noqa: BLE001

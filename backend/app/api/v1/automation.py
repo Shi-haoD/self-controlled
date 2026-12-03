@@ -210,10 +210,118 @@ def _json(raw: Optional[str]) -> Dict[str, Any]:
 def _is_rest_day(db: Session, day: date, cfg: Dict[str, Any]):
     special = db.query(BizRestDay).filter(BizRestDay.day == day).first()
     if special:
-        return special.rest_type or "双休", int(special.hours or 8)
+        stype = (special.rest_type or "").strip()
+        hours = int(special.hours or 0)
+        # 「补班」（调休上班）是工作日，直接返回 None，不能再落到下面的周末分支
+        if stype == "补班" or hours <= 0:
+            return None
+        return stype or "双休", hours or 8
     if day.weekday() >= 5:
         return cfg.get("weekendRestType") or "双休", int(cfg.get("weekendHours") or 8)
     return None
+
+
+# ---------------------------------------------------------------------------
+# 法定节假日 / 调休上班日（内置数据，每年国务院办公厅发通知后加到字典里即可）
+#
+# 只登记「工作日中的节假日」——周末本来就会被周末规则补上，不重复登记；
+# 「补班」是周末上班日，登记成 补班/0h，判定时按工作日处理。
+# ---------------------------------------------------------------------------
+HOLIDAY_PRESETS: Dict[int, Dict[str, Any]] = {
+    2026: {
+        "note": "国办发明电〔2025〕7号",
+        "holidays": {
+            "2026-01-01": "元旦",
+            "2026-01-02": "元旦",
+            "2026-02-16": "春节",
+            "2026-02-17": "春节",
+            "2026-02-18": "春节",
+            "2026-02-19": "春节",
+            "2026-02-20": "春节",
+            "2026-02-23": "春节",
+            "2026-04-06": "清明节",
+            "2026-05-01": "劳动节",
+            "2026-05-04": "劳动节",
+            "2026-05-05": "劳动节",
+            "2026-06-19": "端午节",
+            "2026-09-25": "中秋节",
+            "2026-10-01": "国庆节",
+            "2026-10-02": "国庆节",
+            "2026-10-05": "国庆节",
+            "2026-10-06": "国庆节",
+            "2026-10-07": "国庆节",
+        },
+        "makeup": [
+            "2026-01-04",
+            "2026-02-14",
+            "2026-02-28",
+            "2026-05-09",
+            "2026-09-20",
+            "2026-10-10",
+        ],
+    },
+    2027: {
+        "note": "国办发明电〔2026〕10号",
+        "holidays": {
+            "2027-01-01": "元旦",
+            "2027-02-05": "春节",
+            "2027-02-08": "春节",
+            "2027-02-09": "春节",
+            "2027-02-10": "春节",
+            "2027-02-11": "春节",
+            "2027-02-12": "春节",
+            "2027-04-05": "清明节",
+            "2027-05-03": "劳动节",
+            "2027-05-04": "劳动节",
+            "2027-05-05": "劳动节",
+            "2027-06-09": "端午节",
+            "2027-09-15": "中秋节",
+            "2027-10-01": "国庆节",
+            "2027-10-04": "国庆节",
+            "2027-10-05": "国庆节",
+            "2027-10-06": "国庆节",
+            "2027-10-07": "国庆节",
+        },
+        "makeup": [
+            "2027-01-31",
+            "2027-02-14",
+            "2027-05-08",
+            "2027-09-26",
+            "2027-10-09",
+        ],
+    },
+}
+
+
+def seed_rest_days(db: Session, years: Optional[List[int]] = None) -> Dict[str, Any]:
+    """把内置节假日/补班日写进 biz_rest_day（幂等：已有该日期就跳过，不覆盖手工修改）"""
+    target = years or list(HOLIDAY_PRESETS.keys())
+    created = skipped = 0
+    details: List[Dict[str, Any]] = []
+    for y in target:
+        preset = HOLIDAY_PRESETS.get(int(y))
+        if not preset:
+            continue
+        note = preset.get("note") or ""
+        items: List[tuple] = []
+        for day_str, name in (preset.get("holidays") or {}).items():
+            items.append((day_str, "法定节假日", 8, f"法定节假日·{name}（{note}）"))
+        for day_str in preset.get("makeup") or []:
+            items.append((day_str, "补班", 0, f"调休上班·补班（{note}）"))
+        for day_str, rest_type, hours, remark in items:
+            try:
+                day = date.fromisoformat(day_str)
+            except Exception:
+                continue
+            exists = db.query(BizRestDay).filter(BizRestDay.day == day).first()
+            if exists:
+                skipped += 1
+                continue
+            db.add(BizRestDay(day=day, rest_type=rest_type, hours=hours, remark=remark[:200]))
+            created += 1
+            details.append({"day": day_str, "rest_type": rest_type, "hours": hours})
+    db.commit()
+    return {"created": created, "skipped": skipped, "years": target, "items": details}
 
 
 def _notify(db: Session, title: str, content: str, user_id: int = 1, mtype: str = "automation"):
@@ -451,7 +559,7 @@ ACTIONS_IMPL: Dict[str, Callable[[Session, BizAutoJob, date], Dict[str, Any]]] =
 def _condition_ok(db: Session, job: BizAutoJob, day: date) -> Optional[str]:
     cond = _json(job.condition_config)
     t = cond.get("type") or "always"
-    is_rest = day.weekday() >= 5 or db.query(BizRestDay).filter(BizRestDay.day == day).first() is not None
+    is_rest = _is_rest_day(db, day, {}) is not None
     if t == "rest_day" and not is_rest:
         return f"{day} 不是休息日（条件不满足）"
     if t == "workday" and is_rest:
@@ -628,8 +736,17 @@ def list_logs(limit: int = 50, db: Session = Depends(get_db), current_user: User
 
 # 特殊休息日
 @router.get("/ai/automation/rest-days", summary="特殊休息日", dependencies=[Depends(require_perm("ai.automation.view"))])
-def list_rest_days(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    rows = db.query(BizRestDay).order_by(BizRestDay.day.desc()).limit(200).all()
+def list_rest_days(
+    year: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    q = db.query(BizRestDay)
+    if year:
+        from sqlalchemy import extract as _extract
+
+        q = q.filter(_extract("year", BizRestDay.day) == int(year))
+    rows = q.order_by(BizRestDay.day.asc()).limit(400).all()
     return success_response(
         data=[
             {
@@ -642,6 +759,27 @@ def list_rest_days(db: Session = Depends(get_db), current_user: User = Depends(g
             for r in rows
         ]
     )
+
+
+@router.post(
+    "/ai/automation/rest-days/seed",
+    summary="同步内置法定节假日 / 补班日",
+    dependencies=[Depends(require_perm("ai.automation.update"))],
+)
+def seed_rest_days_api(
+    body: Optional[Dict[str, Any]] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    years = None
+    if body and body.get("years"):
+        try:
+            years = [int(y) for y in body["years"]]
+        except Exception:
+            years = None
+    res = seed_rest_days(db, years)
+    return success_response(data=res, message=f"已同步：新增 {res['created']} 条，跳过 {res['skipped']} 条")
+
 
 
 @router.post("/ai/automation/rest-days", summary="新增休息日", dependencies=[Depends(require_perm("ai.automation.update"))])
