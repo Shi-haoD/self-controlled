@@ -326,6 +326,19 @@ def _list_entity(model, searchable, order_col, scoped, db, user, request: Reques
     if order_by and hasattr(model, order_by):
         col = getattr(model, order_by)
         query = query.order_by(col.desc() if params.get("orderDir") != "asc" else col.asc())
+    elif getattr(model, "__tablename__", "") == "biz_ledger":
+        # 工作台账默认排序：
+        #   ① 未解决（待处理/处理中）排前面，且日期越久远越靠上（积压最久的先处理）
+        #   ② 已解决/已关闭沉到最后，按日期倒序（最近解决的在前）
+        from sqlalchemy import case as _case
+
+        done_flag = _case((BizLedger.status.in_(("已解决", "已完成", "关闭", "已关闭")), 1), else_=0)
+        query = query.order_by(
+            done_flag.asc(),
+            _case((done_flag == 0, BizLedger.record_date)).asc().nulls_last(),
+            _case((done_flag == 1, BizLedger.record_date)).desc().nulls_last(),
+            BizLedger.id.asc(),
+        )
     else:
         query = query.order_by(order_col.desc() if hasattr(order_col, "desc") else order_col)
 

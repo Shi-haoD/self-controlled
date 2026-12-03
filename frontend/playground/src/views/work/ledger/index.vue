@@ -64,5 +64,7 @@ const filters = [
     :options="options"
     date-field="record_date"
     :page-size="300"
+    auto-sort
+    tone-resolved
   />
 </template>
