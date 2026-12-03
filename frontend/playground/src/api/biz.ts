@@ -1,3 +1,4 @@
+import { useAccessStore } from '@vben/stores';
 import { requestClient } from '#/api/request';
 
 export interface ListResult<T = any> {
@@ -60,6 +61,36 @@ export const bizApi = {
       users: Array<{ label: string; value: number }>;
       menus: Array<{ label: string; value: number }>;
     }>('/admin/options'),
+  // 日常记录附件（图片 / PDF）
+  uploadDailyFile: async (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const base = (import.meta as any).env?.VITE_GLOB_API_URL || '/api';
+    let token = '';
+    try {
+      token = (useAccessStore() as any)?.accessToken || '';
+    } catch {
+      token = '';
+    }
+    if (!token) {
+      try {
+        token = localStorage.getItem('accessToken') || '';
+      } catch {
+        token = '';
+      }
+    }
+    const res = await fetch(`${base}/biz/daily/upload`, {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      body: fd,
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || json.code !== 0) {
+      throw new Error(json?.message || (res.status === 401 ? '登录已过期，请重新登录' : '上传失败'));
+    }
+    return json.data as { name: string; url: string; size: number; type: 'image' | 'pdf' };
+  },
+
   deptTree: () => requestClient.get<any[]>('/admin/depts/tree'),
   roleUsers: (roleId: number) => requestClient.get<any[]>(`/admin/roles/${roleId}/users`),
   deptUsers: (deptId: number) => requestClient.get<any[]>(`/admin/depts/${deptId}/users`),

@@ -23,6 +23,7 @@ const fields = [
   { key: 'rest_type', label: '休息类型', type: 'select', optionsKey: 'restTypes', width: '125px', allowEmpty: true, placeholder: '未设置' },
   { key: 'rest_hours', label: '休息时间', type: 'number', width: '90px' },
   { key: 'remark', label: '其他备注', type: 'textarea', showInTable: false },
+  { key: 'attachments', label: '附件', width: '120px', showInForm: false },
 ];
 
 const filters = [
@@ -43,6 +44,7 @@ const filters = [
     :filters="filters"
     :options="options"
     date-field="work_date"
+    attachment-field="attachments"
     :page-size="15"
   />
 </template>
