@@ -754,11 +754,25 @@ async function syncFromSheet() {
   // 删除检测统一交给 verifyRows（这里不再整表重载，避免把删掉的行又刷回来）
 
   // 台账类：保存后按后端排序规则重排（待处理/日期较远的在前，已解决的沉底）
+  // 注意：重排会整表重渲染，如果用户此刻正在编辑其它单元格，那次编辑会被覆盖掉。
+  // 所以这里延迟更久，并且发现仍在编辑中就一直往后推，直到用户离开编辑态。
   if (props.autoSort && (Object.keys(changedAny).length || createdAny)) {
     clearTimeout(sortTimer);
-    sortTimer = setTimeout(() => {
-      load();
-    }, 600);
+    const trySort = (delay: number) => {
+      sortTimer = setTimeout(() => {
+        const editing = !!document.querySelector(
+          '.univer-editor-container input, .univer-editor-container textarea',
+        );
+        // 还有未同步的编辑 / 用户仍在编辑：推迟，避免整表重渲染吃掉这次修改
+        if (editing || syncTimer) {
+          trySort(600);
+          return;
+        }
+        sortTimer = null;
+        load();
+      }, delay);
+    };
+    trySort(1200);
   }
 }
 
@@ -901,6 +915,11 @@ function bindEvents() {
   try {
     univerAPI.addEvent(univerAPI.Event.SheetValueChanged, () => {
       editCols = currentEditCols();
+      // 用户又在编辑：取消还没执行的「保存后重排」，避免重渲染把这次编辑冲掉
+      if (sortTimer) {
+        clearTimeout(sortTimer);
+        sortTimer = null;
+      }
       scheduleSync();
     });
     univerAPI.addEvent(univerAPI.Event.SelectionChanged, () => {
@@ -1502,12 +1521,18 @@ function applyValidations() {
     tableFields.value.forEach((f, idx) => {
       const col = idx + 1;
       if (f.type !== 'select') return;
-      const list = selectOptions(f).filter((x) => x !== '');
+      // 列表 = 字典选项 + 当前列里已有的历史值（避免旧数据不在选项里被当成非法值）
+      const current = rows.value
+        .map((r: any) => String(r?.[f.key] ?? '').trim())
+        .filter((x: string) => x !== '');
+      const list = Array.from(new Set([...selectOptions(f).filter((x) => x !== ''), ...current]));
       if (!list.length) return;
+      // allowInvalid 必须为 true：Univer 在 allowInvalid=false 时会**拒绝写入**并弹英文错误框
+      // （sheets-data-validation.list.error），表现为「改了没保存」。多选列存的是「A、B」也不在列表里。
       const rule = univerAPI
         .newDataValidation()
         .requireValueInList(list, false, !!f.multiple)
-        .setAllowInvalid(false)
+        .setAllowInvalid(true)
         .setAllowBlank(true)
         .build();
       sh.getRange(1, col, rowCount, 1).setDataValidation(rule);
