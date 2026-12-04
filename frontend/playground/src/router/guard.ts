@@ -25,8 +25,19 @@ const GRID_ROUTE_NAMES = new Set([
 ]);
 const GRID_LEAVE_FLAG = '__vben_grid_leave__';
 
+/**
+ * 旧版兜底：Univer 页面离开时整页刷新。
+ * 2b1「点完表格页再点别的白屏」的真正根因已在 crud-page 修掉
+ * （组件模板曾是多根节点，导致上层 Transition 卸载异常）。
+ * 保留函数与开关，默认走软跳转（SPA），如需回退把下面改成 true 即可。
+ */
+const FORCE_RELOAD_ON_GRID_LEAVE = false;
+
 function setupGridLeaveGuard(router: Router) {
   router.beforeEach((to, from) => {
+    if (!FORCE_RELOAD_ON_GRID_LEAVE) {
+      return true;
+    }
     const fromName = String(from.name || '');
     const toName = String(to.name || '');
     if (!fromName || !GRID_ROUTE_NAMES.has(fromName) || fromName === toName) {

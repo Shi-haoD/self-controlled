@@ -52,17 +52,20 @@ def _month_range(n: int = 12) -> List[str]:
     dependencies=[Depends(require_perm("work.stats.view"))],
 )
 def dashboard(
-    db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+    year: Optional[int] = Query(None, description="年度计划的年份，默认当前年"),
+    months: int = Query(12, ge=1, le=36, description="月度趋势回溯月数，默认 12"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     is_admin = (current_user.username or "") == "admin"
-    months = _month_range(12)
+    months_range = _month_range(months)
 
     daily_q = db.query(BizDaily)
     if not is_admin:
         daily_q = daily_q.filter(BizDaily.user_id == current_user.id)
     dailies = daily_q.all()
 
-    month_bucket: Dict[str, Dict[str, float]] = {m: {"plan": 0.0, "actual": 0.0} for m in months}
+    month_bucket: Dict[str, Dict[str, float]] = {m: {"plan": 0.0, "actual": 0.0} for m in months_range}
     for d in dailies:
         if not d.work_date:
             continue
@@ -137,8 +140,8 @@ def dashboard(
                 "studyHours": round(sum(s.hours or 0 for s in studies), 2),
             },
             "byMonth": {
-                "months": months,
-                "actual": [round(month_bucket[m]["actual"], 2) for m in months],
+                "months": months_range,
+                "actual": [round(month_bucket[m]["actual"], 2) for m in months_range],
             },
             "byProject": {"names": [p[0] for p in proj_sorted], "values": [p[1] for p in proj_sorted]},
             "byType": {"names": list(type_bucket.keys()), "values": list(type_bucket.values())},
