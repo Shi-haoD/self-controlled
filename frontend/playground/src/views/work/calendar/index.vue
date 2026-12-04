@@ -563,7 +563,7 @@ onMounted(async () => {
             :key="it.id"
             class="mb-1 rounded border px-2 py-1.5 text-xs dark:border-gray-700"
           >
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
               <span class="font-medium">{{ it.project || '（无项目）' }}</span>
               <span v-if="it.workType" class="rounded bg-gray-100 px-1 dark:bg-gray-700">{{ it.workType }}</span>
               <span class="ml-auto text-blue-600">{{ it.hours }}h</span>
@@ -738,7 +738,7 @@ onMounted(async () => {
           <el-date-picker v-model="eventForm.event_date" type="date" value-format="YYYY-MM-DD" style="width: 100%" />
         </el-form-item>
         <el-form-item label="时间">
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <el-time-picker v-model="eventForm.start_time" format="HH:mm" value-format="HH:mm" placeholder="开始" style="width: 130px" />
             <span class="text-gray-400">-</span>
             <el-time-picker v-model="eventForm.end_time" format="HH:mm" value-format="HH:mm" placeholder="结束" style="width: 130px" />

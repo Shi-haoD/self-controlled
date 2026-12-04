@@ -1818,7 +1818,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="flex h-full w-full min-w-0 flex-col gap-1 p-0">
     <el-form
-      class="w-full rounded-lg border bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900"
+      class="crud-toolbar w-full rounded-lg border bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900"
       :inline="true"
       size="small"
       label-width="auto"
@@ -1898,7 +1898,7 @@ onBeforeUnmount(() => {
       </el-form-item>
     </el-form>
 
-    <div class="relative min-h-0 w-full flex-1 overflow-hidden rounded-lg border dark:border-gray-700">
+    <div class="crud-table relative min-h-0 w-full min-w-0 flex-1 overflow-hidden rounded-lg border dark:border-gray-700">
       <div
         v-show="!denied && !libError"
         ref="host"
@@ -1985,5 +1985,38 @@ onBeforeUnmount(() => {
 /* Univer 容器铺满 */
 .univer-container {
   height: 100%;
+}
+
+/* 移动端：筛选/操作按钮换行显示，工具栏不撑破页面 */
+@media (max-width: 768px) {
+  .el-form--inline.crud-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    overflow-x: auto;
+  }
+
+  /* Univer 画布在窄屏可横向滚动 */
+  .crud-table {
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .el-form--inline.crud-toolbar .el-form-item {
+    margin-right: 8px;
+    margin-bottom: 6px;
+    max-width: 100%;
+  }
+
+  /* 操作按钮组在窄屏内换行，而不是横向撑破工具栏 */
+  .el-form--inline.crud-toolbar .el-form-item__content {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .el-form--inline.crud-toolbar .float-right {
+    float: none;
+    margin-left: 0;
+  }
 }
 </style>
