@@ -235,6 +235,39 @@ function pctOf(v: number, vi: number) {
   return `${((v / total) * 100).toFixed(1)}%`;
 }
 
+/** 条件格式：数值热力（按当前页数值 min~max 映射背景深浅，纯展示不改 spec） */
+const heatOn = ref(false);
+const heatRange = computed(() => {
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  const take = (v: any) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n === 0) return;
+    if (n < min) min = n;
+    if (n > max) max = n;
+  };
+  for (const rk of result.value.rowKeys) {
+    const cols = result.value.cells[rk] || {};
+    for (const ck of Object.keys(cols)) {
+      const arr = cols[ck];
+      if (Array.isArray(arr)) arr.forEach(take);
+      else take(arr);
+    }
+  }
+  return { min: Number.isFinite(min) ? min : 0, max: Number.isFinite(max) ? max : 0 };
+});
+/** 数值 → 背景色（青蓝渐变，越深值越大） */
+function heatStyle(v: any) {
+  if (!heatOn.value) return {};
+  const n = Number(v);
+  if (!Number.isFinite(n) || n === 0) return {};
+  const { min, max } = heatRange.value;
+  const span = max - min || 1;
+  const t = Math.max(0, Math.min(1, (n - min) / span));
+  const alpha = 0.08 + t * 0.42;
+  return { background: `rgba(37, 99, 235, ${alpha.toFixed(3)})` };
+}
+
 /** 图表视图（纯 CSS 条形，不引额外依赖） */
 const chartView = ref(false);
 const barRows = computed(() =>
@@ -484,6 +517,7 @@ async function save() {
               cols: bucket.cols,
               values: bucket.values.map((v) => ({ field: v.field, agg: v.agg })),
             },
+            heat: heatOn.value,
             filters: filters.value,
           }
         : {
@@ -545,6 +579,7 @@ async function load() {
           agg: (v.agg || 'sum') as Agg,
         }));
         agg.value = (w.pivot?.values?.[0]?.agg || 'sum') as Agg;
+        heatOn.value = !!w.heat;
         tableCols.value = w.table?.cols || [];
         if (w.table?.pageSize) pageSize.value = w.table.pageSize;
         await run();
@@ -890,6 +925,7 @@ onBeforeUnmount(() => {
         >
           <el-checkbox v-model="showPct" size="small">显示占比</el-checkbox>
           <el-checkbox v-model="chartView" size="small">图表视图</el-checkbox>
+        <el-checkbox v-model="heatOn" size="small">数值热力</el-checkbox>
           <span v-if="bucket.values.length > 1" class="text-gray-400">图表/排序：</span>
           <el-radio-group v-if="bucket.values.length > 1" v-model="activeValue" size="small">
             <el-radio-button v-for="(v, vi) in bucket.values" :key="v.field" :value="vi">
@@ -991,6 +1027,7 @@ onBeforeUnmount(() => {
                       :key="ck + '-' + vi"
                       class="border px-2 py-1 text-right"
                     >
+                      :style="heatStyle(result.cells[rk]?.[ck]?.[vi])"
                       {{ fmtNum(result.cells[rk]?.[ck]?.[vi] ?? 0) }}
                       <span v-if="showPct" class="ml-1 text-gray-400">
                         ({{ pctOf(result.cells[rk]?.[ck]?.[vi] ?? 0, vi) }})
@@ -1002,6 +1039,7 @@ onBeforeUnmount(() => {
                       v-for="(v, vi) in pivotMetrics"
                       :key="'total-' + vi"
                       class="border px-2 py-1 text-right font-medium"
+                      :style="heatStyle(result.rowTotals[rk]?.[vi])"
                     >
                       {{ fmtNum(result.rowTotals[rk]?.[vi] ?? 0) }}
                       <span v-if="showPct" class="ml-1 text-gray-400">
@@ -1015,6 +1053,7 @@ onBeforeUnmount(() => {
                     v-for="(v, vi) in pivotMetrics"
                     :key="'metric-' + vi"
                     class="border px-2 py-1 text-right font-medium"
+                    :style="heatStyle(result.rowTotals[rk]?.[vi])"
                   >
                     {{ fmtNum(result.rowTotals[rk]?.[vi] ?? 0) }}
                     <span v-if="showPct" class="ml-1 text-gray-400">
