@@ -282,6 +282,12 @@ onMounted(() => {
         <span class="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700">维护中 {{ summary.maintain ?? 0 }}</span>
         <span class="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-700">已完成 {{ summary.done ?? 0 }}</span>
         <span class="rounded bg-rose-50 px-1.5 py-0.5 text-rose-700">未关闭 Bug {{ summary.bugsOpen ?? 0 }}</span>
+        <span
+          class="rounded bg-indigo-50 px-1.5 py-0.5 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300"
+          :title="`${summary.planYear || year || '本'} 年年度计划完成情况`"
+        >
+          {{ summary.planYear || year || '本年' }} 年计划 {{ summary.plansDone ?? 0 }}/{{ summary.plansTotal ?? 0 }}
+        </span>
         <span class="rounded bg-gray-100 px-2 py-0.5 text-gray-600 dark:bg-gray-800 dark:text-gray-300">
           {{ year ? year + ' 年工时' : '累计工时' }} {{ summary.hours ?? 0 }}h
         </span>
@@ -421,8 +427,8 @@ onMounted(() => {
               </div>
             </div>
             <div class="rounded-lg bg-gray-50 py-1.5 dark:bg-gray-800">
-              <div class="text-xs text-gray-400">计划</div>
-              <div class="text-sm font-semibold text-gray-700 dark:text-gray-200">{{ p.plans }}</div>
+              <div class="text-xs text-gray-400">近期记录</div>
+              <div class="text-sm font-semibold text-gray-700 dark:text-gray-200">{{ p.lastWork ? p.lastWork.slice(5) : '—' }}</div>
             </div>
           </div>
 
@@ -483,9 +489,9 @@ onMounted(() => {
               </div>
             </div>
             <div class="rounded-lg border bg-gray-50 px-3 py-2 dark:border-gray-700 dark:bg-gray-800">
-              <div class="text-[11px] text-gray-500">关联计划</div>
+              <div class="text-[11px] text-gray-500">{{ summary.planYear || year || '本年' }} 年计划</div>
               <div class="mt-0.5 text-lg font-semibold text-gray-800 dark:text-gray-100">
-                {{ detail.stats.plans }}
+                {{ summary.plansDone ?? 0 }}<span class="text-xs font-normal text-gray-400">/{{ summary.plansTotal ?? 0 }}</span>
               </div>
             </div>
           </div>

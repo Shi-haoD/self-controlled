@@ -109,13 +109,31 @@ const planDone = computed(() => {
 const periodRestHours = computed(() =>
   periodRecords.value.reduce((n, r) => n + Number(r.rest_hours || 0), 0),
 );
+// 休息天数不含请假（请假单独用「本期请假天数」），避免半天假被重复计一次
+const periodRestOnlyHours = computed(() =>
+  periodRecords.value.reduce(
+    (n, r) => (String(r.rest_type || '').includes('请假') ? n : n + Number(r.rest_hours || 0)),
+    0,
+  ),
+);
+const periodLeaveHours = computed(() =>
+  periodRecords.value.reduce(
+    (n, r) => (String(r.rest_type || '').includes('请假') ? n + Number(r.rest_hours || 0) : n),
+    0,
+  ),
+);
 const kpi = computed(() => [
   { label: '本期记录', value: `${periodWorkRecords.value.length} 条`, color: 'text-blue-600' },
   { label: '本期工作天数', value: `${new Set(periodWorkRecords.value.map((r) => r.work_date)).size} 天`, color: 'text-gray-800' },
   {
     label: '本期休息天数',
-    value: `${Number((periodRestHours.value / 8).toFixed(1))} 天`,
+    value: `${Number((periodRestOnlyHours.value / 8).toFixed(1))} 天`,
     color: 'text-orange-500',
+  },
+  {
+    label: '本期请假',
+    value: `${Number((periodLeaveHours.value / 8).toFixed(1))} 天`,
+    color: 'text-rose-500',
   },
   { label: '累计记录', value: `${workRecords.value.length} 条`, color: 'text-indigo-600' },
   { label: '本期项目', value: `${projectCount.value} 个`, color: 'text-emerald-600' },

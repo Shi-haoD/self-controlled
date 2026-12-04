@@ -36,3 +36,33 @@ def work_record_clause(model):
         model.rest_hours <= 0,
         and_(model.content.isnot(None), func.trim(model.content) != ""),
     )
+
+
+LEAVE_KEYWORD = "请假"
+
+
+def is_leave(row) -> bool:
+    """该休息行是否属于「请假」（rest_type 含「请假」）。"""
+    return LEAVE_KEYWORD in (getattr(row, "rest_type", "") or "")
+
+
+def sum_rest_hours(rows):
+    """拆分休息小时：返回 (非请假休息小时, 请假小时)，均保留 1 位小数。
+
+    「休息天数」只统计双休/法定节假日/补班/单休等，请假单独一列，避免半天假
+    被同时算进休息天数和请假天数（此前的重复计算问题）。
+    """
+    rest = 0.0
+    leave = 0.0
+    for r in rows:
+        try:
+            h = float(getattr(r, "rest_hours", 0) or 0)
+        except (TypeError, ValueError):
+            h = 0.0
+        if h <= 0:
+            continue
+        if is_leave(r):
+            leave += h
+        else:
+            rest += h
+    return round(rest, 1), round(leave, 1)

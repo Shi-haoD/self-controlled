@@ -70,15 +70,23 @@ const weekWork = computed(() =>
 const monthWork = computed(() =>
   records.value.filter((r) => String(r.work_date || '').startsWith(monthKey)),
 );
-/** 本月休息天数：按小时折算（8 小时 = 1 天，半天假 = 0.5 天） */
-const monthRestDays = computed(() => {
-  const hours = monthWork.value.reduce((a, r) => {
-    if (Number(r.rest_hours || 0) <= 0) return a;
-    // 同一天可能有工作记录 + 半天假，休息时长单独累加
-    return a + Number(r.rest_hours || 0);
-  }, 0);
-  return Number((hours / 8).toFixed(1));
-});
+/** 本月休息天数：按小时折算（8 小时 = 1 天），不含请假（请假单独统计） */
+const monthRestOnlyHours = computed(() =>
+  monthWork.value.reduce((a, r) => {
+    const h = Number(r.rest_hours || 0);
+    if (h <= 0 || String(r.rest_type || '').includes('请假')) return a;
+    return a + h;
+  }, 0),
+);
+const monthLeaveHours = computed(() =>
+  monthWork.value.reduce((a, r) => {
+    const h = Number(r.rest_hours || 0);
+    if (h <= 0 || !String(r.rest_type || '').includes('请假')) return a;
+    return a + h;
+  }, 0),
+);
+const monthRestDays = computed(() => Number((monthRestOnlyHours.value / 8).toFixed(1)));
+const monthLeaveDays = computed(() => Number((monthLeaveHours.value / 8).toFixed(1)));
 
 const sumHours = (list: any[]) => Number(list.reduce((a, r) => a + hourOf(r), 0).toFixed(1));
 const sumRestHours = (list: any[]) =>
@@ -110,7 +118,7 @@ const kpis = computed(() => [
     label: '本月休息',
     value: monthRestDays.value,
     unit: '天',
-    sub: '含双休 / 请假',
+    sub: monthLeaveDays.value > 0 ? `不含请假（请假 ${monthLeaveDays.value} 天）` : '含双休 / 法定节假日',
     color: 'text-orange-500',
   },
 ]);
