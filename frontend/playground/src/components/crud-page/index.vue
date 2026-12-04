@@ -903,7 +903,11 @@ function bindEvents() {
       editCols = currentEditCols();
       scheduleSync();
     });
-    univerAPI.addEvent(univerAPI.Event.SelectionChanged, () => scheduleVerify());
+    univerAPI.addEvent(univerAPI.Event.SelectionChanged, () => {
+      scheduleVerify();
+      // 列宽拖拽没有专门事件：选中/点击变化时顺便对比并节流保存
+      persistColumnWidths();
+    });
     // 日期浮层：点外部 / Esc / 滚轮 / 滚动 都关闭
     document.addEventListener('mousedown', closePickerOnOutside, true);
     document.addEventListener('keydown', closePickerOnEsc, true);
@@ -984,6 +988,114 @@ function saveLayout() {
     if (!sheetData) return;
     const layout = { columnData: sheetData.columnData || {}, rowData: sheetData.rowData || {} };
     localStorage.setItem(LAYOUT_KEY(), JSON.stringify(layout));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 列宽持久化：按实体存「列索引 → 像素宽」，重建表格时套用 */
+const GRID_WIDTHS_KEY = () => `grid-widths:${props.entity}`;
+let widthsTimer: any = null;
+let lastWidthsJson = '';
+
+function loadGridWidths(): Record<string, number> | null {
+  try {
+    const raw = localStorage.getItem(GRID_WIDTHS_KEY());
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveGridWidths(widths: Record<string, number>) {
+  try {
+    const json = JSON.stringify(widths);
+    localStorage.setItem(GRID_WIDTHS_KEY(), json);
+    lastWidthsJson = json;
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 当前表格的列宽快照（按列索引）；getColumnWidth 不可用时退回 wb.save() 快照，且只读一次 */
+function readGridWidths(): Record<string, number> | null {
+  try {
+    const wb = univerAPI?.getActiveWorkbook?.();
+    const sh = wb?.getActiveSheet?.();
+    if (!sh) return null;
+    // 只关心真实存在的列（隐藏 ID 列 + 字段列），避免遍历 Univer 的空白列
+    const count = Math.max(tableFields.value.length + 1, 8);
+    let useGetter = typeof sh.getColumnWidth === 'function';
+    let snap: any = null;
+    const sheetSnapshot = () => {
+      if (!snap) {
+        try {
+          const s = wb?.save?.();
+          snap = s?.sheets?.[currentSheetId] || Object.values(s?.sheets || {})[0] || null;
+        } catch {
+          snap = null;
+        }
+      }
+      return snap;
+    };
+    const out: Record<string, number> = {};
+    for (let i = 0; i < count; i += 1) {
+      let w = 0;
+      if (useGetter) {
+        try {
+          const v = Number(sh.getColumnWidth(i));
+          if (Number.isFinite(v) && v > 0) w = Math.round(v);
+          else useGetter = false;
+        } catch {
+          useGetter = false;
+        }
+      }
+      if (!w) {
+        const v = Number(sheetSnapshot()?.columnData?.[i]?.w);
+        if (Number.isFinite(v) && v > 0) w = Math.round(v);
+      }
+      if (w > 0) out[String(i)] = w;
+    }
+    return Object.keys(out).length ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 对比并落盘列宽：默认 1.2s 节流；immediate=true 立即写（卸载时用） */
+function persistColumnWidths(immediate = false) {
+  if (!univerAPI) return;
+  const widths = readGridWidths();
+  if (!widths) return;
+  if (JSON.stringify(widths) === lastWidthsJson) return;
+  if (immediate) {
+    saveGridWidths(widths);
+    return;
+  }
+  clearTimeout(widthsTimer);
+  widthsTimer = setTimeout(() => saveGridWidths(widths), 1200);
+}
+
+/** 把 localStorage 里的列宽应用到当前工作表（createWorkbook 之后再兜底一次） */
+function applyGridWidths() {
+  try {
+    const sh = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+    if (!sh || typeof sh.setColumnWidth !== 'function') return;
+    const saved = loadGridWidths();
+    if (!saved) return;
+    Object.entries(saved).forEach(([k, v]) => {
+      const idx = Number(k);
+      const w = Number(v);
+      if (!Number.isFinite(idx) || idx < 0 || idx > tableFields.value.length) return;
+      if (!Number.isFinite(w) || w < 20) return;
+      try {
+        sh.setColumnWidth(idx, w);
+      } catch {
+        /* ignore */
+      }
+    });
   } catch {
     /* ignore */
   }
@@ -1126,6 +1238,19 @@ function buildSnapshot() {
     columnData[c] = { w };
   });
 
+  // 套用用户拖拽调整过的列宽（grid-widths:<entity>，键为列索引）
+  const savedWidths = loadGridWidths();
+  if (savedWidths) {
+    Object.entries(savedWidths).forEach(([k, v]) => {
+      const idx = Number(k);
+      const w = Number(v);
+      if (!Number.isFinite(idx) || !Number.isFinite(w) || w <= 0) return;
+      if (!columnData[idx]) return;
+      columnData[idx].w = Math.max(40, Math.min(800, w));
+      if (idx < widths.length) widths[idx] = columnData[idx].w;
+    });
+  }
+
   const rowData: Record<string, any> = {};
   rows.value.forEach((r, i) => {
     const rowKey = i + 1;
@@ -1168,13 +1293,8 @@ function buildSnapshot() {
     rowData[rowKey] = { h: autoRowHeight(rowValues, widths) };
   });
 
-  // 合并用户手动调整过的列宽 / 行高
+  // 合并用户手动调整过的行高（列宽已由 grid-widths 单独持久化并套用）
   const saved = loadLayout();
-  if (saved?.columnData) {
-    Object.entries(saved.columnData).forEach(([k, v]: any) => {
-      if (columnData[k] && v?.w) columnData[k].w = v.w;
-    });
-  }
   if (saved?.rowData) {
     Object.assign(rowData, saved.rowData);
   }
@@ -1221,6 +1341,11 @@ async function renderSheet() {
     } catch {
       /* ignore */
     }
+    // 快照里的 columnData 之外再兜底套一次，兼容不同版本的创建/列宽时序
+    applyGridWidths();
+    // 以渲染后的宽度为基线：只有用户真正拖动列宽后才落盘，避免默认宽度被固化
+    const renderedWidths = readGridWidths();
+    lastWidthsJson = renderedWidths ? JSON.stringify(renderedWidths) : '';
     applyValidations();
     applyCellColors();
   } catch (e: any) {
@@ -1538,9 +1663,12 @@ function resetFilter() {
 function fitWidth() {
   try {
     localStorage.removeItem(LAYOUT_KEY());
+    // 自适应后清掉持久化列宽，避免旧宽度覆盖新计算值
+    localStorage.removeItem(GRID_WIDTHS_KEY());
   } catch {
     /* ignore */
   }
+  lastWidthsJson = '';
   renderSheet();
 }
 
@@ -1670,6 +1798,8 @@ onMounted(async () => {
   pollTimer = setInterval(() => {
     if (document.visibilityState !== 'visible' || !tableFocused()) return;
     verifyRows();
+    // 每 5 秒对比一次列宽（拖拽后没有专门的列宽事件），有变化才节流落盘
+    persistColumnWidths();
   }, 5000);
 });
 
@@ -1679,6 +1809,8 @@ onBeforeUnmount(() => {
   // 这些操作会和 Vue 的卸载流程打架。
   clearInterval(pollTimer);
   clearTimeout(verifyTimer);
+  persistColumnWidths(true);
+  clearTimeout(widthsTimer);
   window.removeEventListener('resize', onResize);
 });
 </script>

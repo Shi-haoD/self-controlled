@@ -14,6 +14,7 @@
 
 import ast
 import json
+import logging
 import os
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -31,7 +32,7 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import get_user_permissions, is_superuser, require_any, require_perm
-from app.core.security import get_password_hash
+from app.core.security import generate_temp_password, get_password_hash
 from app.models.biz import (
     BizProjLink,
     BizBug,
@@ -56,6 +57,7 @@ from app.utils.record_scope import is_rest_only, work_record_clause
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # 实体注册表：(模型, 中文名, 可搜索字段, 默认排序列, 是否按用户隔离)
@@ -255,6 +257,13 @@ def _writable_columns(model):
         for c in model.__table__.columns
         if c.name not in ("id", "create_time", "update_time")
     ]
+
+
+def _is_admin_user(obj) -> bool:
+    """判断用户是否管理员（role_id=1 或登录名为 admin），用于决定是否强制首次改密。"""
+    role_id = getattr(obj, "role_id", None)
+    username = (getattr(obj, "username", "") or "").strip().lower()
+    return role_id == 1 or username == "admin"
 
 
 # ---------------------------------------------------------------------------
@@ -514,12 +523,13 @@ def _register(prefix: str, entities: Dict[str, Tuple], tag: str):
         # 项目：多选负责人/部门 → 同步成名称字符串（看板/统计按名称匹配）
         if model is BizProject:
             _sync_project_names(db, obj)
-                    # 用户：密码加密
+        # 用户：密码加密 + 新建非管理员用户首次登录强制改密（admin 自身保持 False）
         if model is User:
             pwd = body.get("password") or "123456"
             obj.password = get_password_hash(pwd)
             if not obj.real_name:
                 obj.real_name = obj.username
+            obj.must_change_password = not _is_admin_user(obj)
         # 日常记录：自动补填报人 + 计算工时差
         if model is BizDaily:
             obj.user_id = current_user.id
@@ -1167,6 +1177,46 @@ def reset_password(
     row.password = get_password_hash(pwd)
     db.commit()
     return success_response(message="密码已重置")
+
+
+@router.post(
+    "/admin/users/{user_id}/reset-password",
+    tags=["Admin"],
+    summary="管理员重置用户密码（生成临时密码）",
+    dependencies=[Depends(require_perm("system.user.resetPwd"))],
+)
+def admin_reset_user_password(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    管理员重置指定用户密码：
+    - 随机生成 12 位临时密码（字母+数字，去掉 0/O/1/l/I 易混淆字符）
+    - 同时写入 must_change_password=True，用户下次登录必须先改密
+    - 明文临时密码仅在本接口返回一次，数据库只保存哈希
+    鉴权：system.user.resetPwd 权限（与「重置密码」按钮同权限码）。
+    """
+    row = db.query(User).filter(User.id == user_id).first()
+    if not row:
+        return fail_response(message="用户不存在", code=4004)
+
+    temp_password = generate_temp_password(12)
+    try:
+        row.password = get_password_hash(temp_password)
+    except ValueError as e:  # 理论上不会发生，兜底 bcrypt 长度限制
+        return fail_response(message=f"重置失败：{e}", code=4001)
+    row.must_change_password = True
+    db.commit()
+
+    logger.info(
+        "管理员重置用户密码：操作人=%s 目标用户=%s(ID:%s)",
+        current_user.username, row.username, row.id,
+    )
+    return success_response(
+        data={"password": temp_password},
+        message="密码已重置，用户首次登录需修改密码",
+    )
 
 
 

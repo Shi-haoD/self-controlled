@@ -32,9 +32,13 @@ export const useAuthStore = defineStore('auth', () => {
   ) {
     // 异步处理用户登录操作并获取 accessToken
     let userInfo: null | UserInfo = null;
+    // 是否需要强制修改密码（首次登录 / 管理员重置密码后）
+    let mustChangePassword = false;
     try {
       loginLoading.value = true;
-      const { accessToken } = await loginApi(params);
+      const loginResult = await loginApi(params);
+      const { accessToken } = loginResult;
+      mustChangePassword = Boolean(loginResult.mustChangePassword);
 
       // 如果成功获取到 accessToken
       if (accessToken) {
@@ -75,6 +79,7 @@ export const useAuthStore = defineStore('auth', () => {
 
     return {
       userInfo,
+      mustChangePassword,
     };
   }
 

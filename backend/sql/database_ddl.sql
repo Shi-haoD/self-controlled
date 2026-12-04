@@ -87,6 +87,7 @@ CREATE TABLE sys_user (
     position VARCHAR(100),
     role_id INT,
     status SMALLINT DEFAULT 1,
+    must_change_password BOOLEAN DEFAULT FALSE,
     last_login TIMESTAMP,
     create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -104,6 +105,7 @@ COMMENT ON COLUMN sys_user.dept_id IS '所属部门ID，关联sys_department表'
 COMMENT ON COLUMN sys_user.position IS '职位';
 COMMENT ON COLUMN sys_user.role_id IS '角色ID，关联sys_role表';
 COMMENT ON COLUMN sys_user.status IS '账号状态：1-启用，0-禁用';
+COMMENT ON COLUMN sys_user.must_change_password IS '首次登录需改密';
 COMMENT ON COLUMN sys_user.last_login IS '最后登录时间';
 COMMENT ON COLUMN sys_user.create_time IS '创建时间';
 COMMENT ON COLUMN sys_user.update_time IS '更新时间';

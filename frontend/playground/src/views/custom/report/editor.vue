@@ -33,13 +33,34 @@ const rows = ref<any[][]>([]);
 const running = ref(false);
 const errText = ref('');
 
-const bucket = reactive<{ rows: string[]; cols: string[]; values: string[] }>({
+type Agg = 'sum' | 'count' | 'avg' | 'max' | 'min';
+/** 一个值度量：字段 + 该字段自己的聚合方式（多值时可各不相同） */
+type PivotValueCfg = { field: string; agg: Agg };
+
+const bucket = reactive<{ rows: string[]; cols: string[]; values: PivotValueCfg[] }>({
   rows: [],
   cols: [],
   values: [],
 });
 
-const agg = ref<'sum' | 'count' | 'avg' | 'max' | 'min'>('sum');
+/** 新加入「值」的默认聚合；改动时同步应用到已配置的值 */
+const agg = ref<Agg>('sum');
+
+const AGG_OPTS: { v: Agg; l: string }[] = [
+  { v: 'sum', l: '求和' },
+  { v: 'count', l: '计数' },
+  { v: 'avg', l: '平均' },
+  { v: 'max', l: '最大' },
+  { v: 'min', l: '最小' },
+];
+const AGG_LABEL: Record<Agg, string> = {
+  sum: '求和',
+  count: '计数',
+  avg: '平均',
+  max: '最大',
+  min: '最小',
+};
+const aggLabelOf = (a?: Agg) => AGG_LABEL[a || 'sum'] || '求和';
 
 // 报表形态：透视表 / 普通明细表
 const variant = ref<'pivot' | 'table'>('pivot');
@@ -120,10 +141,6 @@ const pageCount = computed(() => {
   return Math.max(1, Math.ceil(total / pageSize.value));
 });
 watch(columns, () => { page.value = 1; });
-// 切形态 / 改过滤 / 改每页条数后，当前页可能越界，夹回最后一页
-watch(pageCount, (n) => {
-  if (page.value > n) page.value = n;
-});
 
 const pagedKeys = computed(() => {
   const start = (page.value - 1) * pageSize.value;
@@ -134,7 +151,7 @@ const result = computed(() => {
   const r = buildPivot(columns.value, filteredRows.value, {
     rows: bucket.rows,
     cols: bucket.cols,
-    values: bucket.values.map((f) => ({ field: f, agg: agg.value })),
+    values: bucket.values.map((v) => ({ field: v.field, agg: v.agg })),
   });
   // 无列维度时不显示「合计」列（否则与末尾合计重复）
   if (!bucket.cols.length) r.colKeys = [];
@@ -150,6 +167,12 @@ const result = computed(() => {
 
 const showTotalCol = computed(() => bucket.cols.length > 0);
 
+// 切形态 / 改过滤 / 改每页条数后，当前页可能越界，夹回最后一页
+// 注意：必须放在 result / pageCount 依赖链之后，否则 watch 首次求值会踩到 result 的 TDZ
+watch(pageCount, (n) => {
+  if (page.value > n) page.value = n;
+});
+
 /** 多值度量时，预览显示哪一个（0 起） */
 const activeValue = ref(0);
 watch(
@@ -159,10 +182,10 @@ watch(
   },
 );
 
-/** 占比：当前值 / 总计 */
+/** 占比：某个度量的当前值 / 该度量总计 */
 const showPct = ref(false);
-function pctOf(v: number) {
-  const total = result.value.grandTotals?.[activeValue.value] ?? 0;
+function pctOf(v: number, vi: number) {
+  const total = result.value.grandTotals?.[vi] ?? 0;
   if (!total) return '0%';
   return `${((v / total) * 100).toFixed(1)}%`;
 }
@@ -191,15 +214,25 @@ async function loadFilterOptions(f: any) {
   }
 }
 
-/** 导出当前透视结果为 CSV */
+/** 导出当前透视结果为 CSV（多值度量并列展开） */
 function exportCsv() {
-  const head = [bucket.rows.join(' / ') || '全部', ...result.value.colKeys];
-  if (showTotalCol) head.push('合计');
+  const metricHead = (v: PivotValueCfg) => `${v.field}·${aggLabelOf(v.agg)}`;
+  const noCol = !result.value.colKeys.length;
+  const head: string[] = [bucket.rows.join(' / ') || '全部'];
+  result.value.colKeys.forEach((ck) =>
+    bucket.values.forEach((v) => head.push(`${ck} · ${metricHead(v)}`)),
+  );
+  if (noCol) bucket.values.forEach((v) => head.push(metricHead(v)));
+  if (showTotalCol.value) bucket.values.forEach((v) => head.push(`合计 · ${metricHead(v)}`));
   const lines = [head.map((h) => `"${h}"`).join(',')];
   pagedKeys.value.forEach((rk) => {
-    const cells = result.value.colKeys.map((ck) => result.value.cells[rk]?.[ck]?.[0] ?? 0);
-    const row = [rk, ...cells];
-    if (showTotalCol) row.push(result.value.rowTotals[rk]?.[0] ?? 0);
+    const row: any[] = [rk];
+    result.value.colKeys.forEach((ck) =>
+      bucket.values.forEach((_, vi) => row.push(result.value.cells[rk]?.[ck]?.[vi] ?? 0)),
+    );
+    // 无列维度时，正文展示的就是行合计，导出同样用行合计
+    if (noCol) bucket.values.forEach((_, vi) => row.push(result.value.rowTotals[rk]?.[vi] ?? 0));
+    if (showTotalCol.value) bucket.values.forEach((_, vi) => row.push(result.value.rowTotals[rk]?.[vi] ?? 0));
     lines.push(row.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','));
   });
   const blob = new Blob([`\uFEFF${lines.join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
@@ -215,13 +248,27 @@ const plainRows = computed(() => {
   const start = (page.value - 1) * pageSize.value;
   return filteredRows.value.slice(start, start + pageSize.value);
 });
-const fmtCell = (v: any) => (v === null || v === undefined ? '' : String(v));const aggLabel = computed(
+const fmtCell = (v: any) => (v === null || v === undefined ? '' : String(v));
+
+/** 透视表展示的度量列；未配置值时占位一列，避免表头/表体错位 */
+const pivotMetrics = computed<PivotValueCfg[]>(() =>
+  bucket.values.length ? bucket.values : [{ field: '值', agg: agg.value }],
+);
+const metricCount = computed(() => pivotMetrics.value.length);
+const pivotColspan = computed(
   () =>
-    ({ sum: '求和', count: '计数', avg: '平均', max: '最大', min: '最小' })[agg.value] || '求和',
+    1 +
+    result.value.colKeys.length * metricCount.value +
+    (showTotalCol.value ? metricCount.value : 0),
 );
 
 const unusedFields = computed(() =>
-  columns.value.filter((c) => !bucket.rows.includes(c) && !bucket.cols.includes(c) && !bucket.values.includes(c)),
+  columns.value.filter(
+    (c) =>
+      !bucket.rows.includes(c) &&
+      !bucket.cols.includes(c) &&
+      !bucket.values.some((v) => v.field === c),
+  ),
 );
 
 async function loadConns() {
@@ -324,7 +371,7 @@ async function run() {
           best = i;
         }
       });
-      if (best >= 0) bucket.values = [columns.value[best]!];
+      if (best >= 0) bucket.values = [{ field: columns.value[best]!, agg: agg.value }];
     }
   } catch (e: any) {
     errText.value = e?.response?.data?.message || e?.message || '查询失败';
@@ -338,20 +385,30 @@ async function run() {
 function onDrop(target: 'rows' | 'cols' | 'values') {
   const f = dragField.value;
   if (!f) return;
+  // 从「值」拖到别处再拖回来时，保留原来的聚合方式
+  const prevAgg = bucket.values.find((x) => x.field === f)?.agg;
   removeField(f);
-  (bucket[target] as string[]).push(f);
+  if (target === 'rows') bucket.rows.push(f);
+  else if (target === 'cols') bucket.cols.push(f);
+  else bucket.values.push({ field: f, agg: prevAgg ?? agg.value });
   dragField.value = '';
 }
 
 function removeField(f: string) {
   bucket.rows = bucket.rows.filter((x) => x !== f);
   bucket.cols = bucket.cols.filter((x) => x !== f);
-  bucket.values = bucket.values.filter((x) => x !== f);
+  bucket.values = bucket.values.filter((x) => x.field !== f);
+}
+
+function removeValue(f: string) {
+  bucket.values = bucket.values.filter((x) => x.field !== f);
 }
 
 function move(f: string, target: 'rows' | 'cols' | 'values') {
   removeField(f);
-  (bucket[target] as string[]).push(f);
+  if (target === 'rows') bucket.rows.push(f);
+  else if (target === 'cols') bucket.cols.push(f);
+  else bucket.values.push({ field: f, agg: agg.value });
 }
 
 async function save() {
@@ -380,7 +437,7 @@ async function save() {
             pivot: {
               rows: bucket.rows,
               cols: bucket.cols,
-              values: bucket.values.map((f) => ({ field: f, agg: agg.value })),
+              values: bucket.values.map((v) => ({ field: v.field, agg: v.agg })),
             },
             filters: filters.value,
           }
@@ -438,8 +495,11 @@ async function load() {
         sql.value = w.sql || sql.value;
         bucket.rows = w.pivot?.rows || [];
         bucket.cols = w.pivot?.cols || [];
-        bucket.values = (w.pivot?.values || []).map((v: any) => v.field);
-        agg.value = w.pivot?.values?.[0]?.agg || 'sum';
+        bucket.values = (w.pivot?.values || []).map((v: any) => ({
+          field: v.field,
+          agg: (v.agg || 'sum') as Agg,
+        }));
+        agg.value = (w.pivot?.values?.[0]?.agg || 'sum') as Agg;
         tableCols.value = w.table?.cols || [];
         if (w.table?.pageSize) pageSize.value = w.table.pageSize;
         await run();
@@ -553,13 +613,9 @@ onMounted(async () => {
           <div class="mt-1 flex items-center gap-2 text-[11px] text-gray-400">
             <span>{{ rows.length }} 行 · {{ columns.length }} 列</span>
             <span v-if="errText" class="text-rose-500">{{ errText }}</span>
-            <span class="ml-auto">聚合：</span>
+            <span class="ml-auto">新增值聚合：</span>
             <el-select v-model="agg" size="small" style="width: 90px">
-              <el-option label="求和" value="sum" />
-              <el-option label="计数" value="count" />
-              <el-option label="平均" value="avg" />
-              <el-option label="最大" value="max" />
-              <el-option label="最小" value="min" />
+              <el-option v-for="o in AGG_OPTS" :key="o.v" :label="o.l" :value="o.v" />
             </el-select>
           </div>
         </div>
@@ -594,16 +650,39 @@ onMounted(async () => {
                 <div class="truncate text-[10px] text-gray-400">{{ b.hint }}</div>
               </div>
               <div class="flex flex-1 flex-wrap items-center gap-1">
-                <span
-                  v-for="f in (bucket as any)[b.key]"
-                  :key="f"
-                  class="flex cursor-move items-center gap-1 rounded bg-white px-1.5 py-0.5 text-[11px] shadow-sm dark:bg-gray-800"
-                  draggable="true"
-                  @dragstart="dragField = f"
-                >
-                  {{ colLabel(f) }}
-                  <a class="text-gray-400 hover:text-rose-500" @click="removeField(f)">×</a>
-                </span>
+                <template v-if="b.key === 'values'">
+                  <span
+                    v-for="f in bucket.values"
+                    :key="f.field"
+                    class="flex cursor-move items-center gap-1 rounded bg-white px-1.5 py-0.5 text-[11px] shadow-sm dark:bg-gray-800"
+                    draggable="true"
+                    @dragstart="dragField = f.field"
+                  >
+                    {{ colLabel(f.field) }}
+                    <el-select
+                      :model-value="f.agg"
+                      size="small"
+                      style="width: 76px"
+                      @change="(v: any) => (f.agg = v)"
+                      @dragstart.stop.prevent
+                    >
+                      <el-option v-for="o in AGG_OPTS" :key="o.v" :label="o.l" :value="o.v" />
+                    </el-select>
+                    <a class="text-gray-400 hover:text-rose-500" @click="removeValue(f.field)">×</a>
+                  </span>
+                </template>
+                <template v-else>
+                  <span
+                    v-for="f in (bucket as any)[b.key]"
+                    :key="f"
+                    class="flex cursor-move items-center gap-1 rounded bg-white px-1.5 py-0.5 text-[11px] shadow-sm dark:bg-gray-800"
+                    draggable="true"
+                    @dragstart="dragField = f"
+                  >
+                    {{ colLabel(f) }}
+                    <a class="text-gray-400 hover:text-rose-500" @click="removeField(f)">×</a>
+                  </span>
+                </template>
                 <span v-if="!(bucket as any)[b.key].length" class="text-[11px] text-gray-400">拖字段到这里</span>
               </div>
             </div>
@@ -655,7 +734,7 @@ onMounted(async () => {
           <div v-if="!pageFilters.length" class="py-1 text-[11px] text-gray-400">无筛选项</div>
           <div v-for="(f, i) in pageFilters" :key="i" class="mb-1 flex flex-wrap items-center gap-1.5">
             <el-select v-model="f.field" size="small" style="width: 170px" filterable @change="f.label = colComments[f.field] || f.field">
-              <el-option v-for="c in columns" :key="c" :label="cLabel(c)" :value="c" />
+              <el-option v-for="c in columns" :key="c" :label="colLabel(c)" :value="c" />
             </el-select>
             <el-input v-model="f.label" size="small" style="width: 130px" placeholder="显示名称" />
             <el-select v-model="f.control" size="small" style="width: 100px">
@@ -737,8 +816,11 @@ onMounted(async () => {
         >
           <el-checkbox v-model="showPct" size="small">显示占比</el-checkbox>
           <el-checkbox v-model="chartView" size="small">图表视图</el-checkbox>
+          <span v-if="bucket.values.length > 1" class="text-gray-400">图表/排序：</span>
           <el-radio-group v-if="bucket.values.length > 1" v-model="activeValue" size="small">
-            <el-radio-button v-for="(v, vi) in bucket.values" :key="v" :value="vi">{{ v }}</el-radio-button>
+            <el-radio-button v-for="(v, vi) in bucket.values" :key="v.field" :value="vi">
+              {{ v.field }}
+            </el-radio-button>
           </el-radio-group>
           <el-button class="ml-auto" size="small" text @click="exportCsv">导出 CSV</el-button>
         </div>
@@ -771,52 +853,138 @@ onMounted(async () => {
         >
           <table class="w-full border-collapse text-[11px]">
             <thead class="sticky top-0 bg-gray-50 text-gray-500">
-              <tr>
+              <!-- 有列维度：第一行按列维度分组（每组跨所有度量），第二行列出各度量 -->
+              <tr v-if="result.colKeys.length">
+                <th rowspan="2" class="border px-2 py-1 text-left font-normal">
+                  {{ bucket.rows.join(' / ') || '全部' }}
+                </th>
+                <th
+                  v-for="ck in result.colKeys"
+                  :key="ck"
+                  :colspan="metricCount"
+                  class="border px-2 py-1 text-center font-normal"
+                >
+                  {{ ck }}
+                </th>
+                <th
+                  v-if="showTotalCol"
+                  :colspan="metricCount"
+                  class="border px-2 py-1 text-center font-normal"
+                >
+                  合计
+                </th>
+              </tr>
+              <tr v-if="result.colKeys.length">
+                <template v-for="ck in result.colKeys" :key="ck">
+                  <th
+                    v-for="(v, vi) in pivotMetrics"
+                    :key="ck + '-' + vi"
+                    class="border px-2 py-1 text-right font-normal"
+                  >
+                    {{ colLabel(v.field) }} · {{ aggLabelOf(v.agg) }}
+                  </th>
+                </template>
+                <template v-if="showTotalCol">
+                  <th
+                    v-for="(v, vi) in pivotMetrics"
+                    :key="'total-' + vi"
+                    class="border px-2 py-1 text-right font-normal"
+                  >
+                    {{ colLabel(v.field) }} · {{ aggLabelOf(v.agg) }}
+                  </th>
+                </template>
+              </tr>
+              <tr v-else>
                 <th class="border px-2 py-1 text-left font-normal">
                   {{ bucket.rows.join(' / ') || '全部' }}
                 </th>
-                <th v-for="ck in result.colKeys" :key="ck" class="border px-2 py-1 text-right font-normal">
-                  {{ ck }}
+                <th
+                  v-for="(v, vi) in pivotMetrics"
+                  :key="'metric-' + vi"
+                  class="border px-2 py-1 text-right font-normal"
+                >
+                  {{ colLabel(v.field) }} · {{ aggLabelOf(v.agg) }}
                 </th>
-                <th v-if="!showTotalCol" class="border px-2 py-1 text-right font-normal">
-                  {{ bucket.values[activeValue] }}{{ bucket.values.length ? ' · ' + aggLabel : '' }}
-                </th>
-                <th v-if="showTotalCol" class="border px-2 py-1 text-right font-normal">合计</th>
               </tr>
             </thead>
             <tbody class="text-gray-700">
               <tr v-for="rk in pagedKeys" :key="rk">
                 <td class="border px-2 py-1">{{ rk }}</td>
-                <td v-for="ck in result.colKeys" :key="ck" class="border px-2 py-1 text-right">
-                  {{ fmtNum(result.cells[rk]?.[ck]?.[activeValue] ?? 0) }}
-                  <span v-if="showPct" class="ml-1 text-gray-400">
-                    ({{ pctOf(result.cells[rk]?.[ck]?.[activeValue] ?? 0) }})
-                  </span>
-                </td>
-                <td v-if="showTotalCol" class="border px-2 py-1 text-right font-medium">
-                  {{ fmtNum(result.rowTotals[rk]?.[activeValue] ?? 0) }}
-                  <span v-if="showPct" class="ml-1 text-gray-400">
-                    ({{ pctOf(result.rowTotals[rk]?.[activeValue] ?? 0) }})
-                  </span>
-                </td>
-                <td v-if="!showTotalCol" class="border px-2 py-1 text-right font-medium">
-                  {{ fmtNum(result.rowTotals[rk]?.[activeValue] ?? 0) }}
-                  <span v-if="showPct" class="ml-1 text-gray-400">
-                    ({{ pctOf(result.rowTotals[rk]?.[activeValue] ?? 0) }})
-                  </span>
-                </td>
+                <template v-if="result.colKeys.length">
+                  <template v-for="ck in result.colKeys" :key="ck">
+                    <td
+                      v-for="(v, vi) in pivotMetrics"
+                      :key="ck + '-' + vi"
+                      class="border px-2 py-1 text-right"
+                    >
+                      {{ fmtNum(result.cells[rk]?.[ck]?.[vi] ?? 0) }}
+                      <span v-if="showPct" class="ml-1 text-gray-400">
+                        ({{ pctOf(result.cells[rk]?.[ck]?.[vi] ?? 0, vi) }})
+                      </span>
+                    </td>
+                  </template>
+                  <template v-if="showTotalCol">
+                    <td
+                      v-for="(v, vi) in pivotMetrics"
+                      :key="'total-' + vi"
+                      class="border px-2 py-1 text-right font-medium"
+                    >
+                      {{ fmtNum(result.rowTotals[rk]?.[vi] ?? 0) }}
+                      <span v-if="showPct" class="ml-1 text-gray-400">
+                        ({{ pctOf(result.rowTotals[rk]?.[vi] ?? 0, vi) }})
+                      </span>
+                    </td>
+                  </template>
+                </template>
+                <template v-else>
+                  <td
+                    v-for="(v, vi) in pivotMetrics"
+                    :key="'metric-' + vi"
+                    class="border px-2 py-1 text-right font-medium"
+                  >
+                    {{ fmtNum(result.rowTotals[rk]?.[vi] ?? 0) }}
+                    <span v-if="showPct" class="ml-1 text-gray-400">
+                      ({{ pctOf(result.rowTotals[rk]?.[vi] ?? 0, vi) }})
+                    </span>
+                  </td>
+                </template>
               </tr>
               <tr v-if="!result.rowKeys.length">
-                <td :colspan="result.colKeys.length + 2" class="py-8 text-center text-gray-400">
+                <td :colspan="pivotColspan" class="py-8 text-center text-gray-400">
                   配置行/列/值后显示透视结果
                 </td>
               </tr>
               <tr v-else class="bg-gray-50 font-medium">
                 <td class="border px-2 py-1">合计</td>
-                <td v-for="ck in result.colKeys" :key="ck" class="border px-2 py-1 text-right">
-                  {{ fmtNum(result.colTotals[ck]?.[activeValue] ?? 0) }}
-                </td>
-                <td class="border px-2 py-1 text-right">{{ fmtNum(result.grandTotals[activeValue] ?? 0) }}</td>
+                <template v-if="result.colKeys.length">
+                  <template v-for="ck in result.colKeys" :key="ck">
+                    <td
+                      v-for="(v, vi) in pivotMetrics"
+                      :key="ck + '-' + vi"
+                      class="border px-2 py-1 text-right"
+                    >
+                      {{ fmtNum(result.colTotals[ck]?.[vi] ?? 0) }}
+                    </td>
+                  </template>
+                  <template v-if="showTotalCol">
+                    <td
+                      v-for="(v, vi) in pivotMetrics"
+                      :key="'total-' + vi"
+                      class="border px-2 py-1 text-right"
+                    >
+                      {{ fmtNum(result.grandTotals[vi] ?? 0) }}
+                    </td>
+                  </template>
+                </template>
+                <template v-else>
+                  <td
+                    v-for="(v, vi) in pivotMetrics"
+                    :key="'metric-' + vi"
+                    class="border px-2 py-1 text-right"
+                  >
+                    {{ fmtNum(result.grandTotals[vi] ?? 0) }}
+                  </td>
+                </template>
               </tr>
             </tbody>
           </table>

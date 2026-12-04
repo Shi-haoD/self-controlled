@@ -1,3 +1,5 @@
+import secrets
+import string
 from datetime import datetime, timedelta
 from typing import Any, Union
 from passlib.context import CryptContext
@@ -30,6 +32,24 @@ def get_password_hash(password: str) -> str:
     except ValueError as e:
         # 适配bcrypt 72字节限制等硬性约束
         raise ValueError(f"密码格式非法：{str(e)}") from e
+
+
+# 临时密码字符集：去掉 0/O/1/l/I 等易混淆字符，避免管理员看错、用户输错
+TEMP_PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ" + "abcdefghijkmnopqrstuvwxyz" + "23456789"
+
+
+def generate_temp_password(length: int = 12) -> str:
+    """生成管理员重置用的临时密码。
+
+    规则：默认 12 位，仅含大小写字母与数字（去掉易混淆字符），
+    并保证至少包含 1 个字母和 1 个数字，方便口头/聊天工具转达。
+    """
+    if length < 8:
+        length = 8
+    while True:
+        pwd = "".join(secrets.choice(TEMP_PASSWORD_ALPHABET) for _ in range(length))
+        if any(ch in string.digits for ch in pwd) and any(ch in string.ascii_letters for ch in pwd):
+            return pwd
 
 
 # -------------------------- JWT 操作 --------------------------
