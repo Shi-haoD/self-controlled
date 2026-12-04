@@ -566,12 +566,18 @@ function currentEditCols(): [number, number] | null {
  * 3. 数字列：空 → null，无法解析 → null（不再产生 NaN，NaN 会让接口 422/500）
  * 这样「内容里有空格或换行」不会再导致保存失败。
  */
+const INVALID_CELL = Symbol('invalid-cell');
+
 function normalizeCellValue(raw: any, type?: string): any {
   if (raw === undefined || raw === null) return null;
   if (type === 'number') {
     if (String(raw).trim() === '') return null;
-    const n = Number(String(raw).replace(/[\s\u3000]/g, ''));
-    return Number.isFinite(n) ? n : null;
+    // 允许「1 2」「1,000」「1 000」这类带空格/千分位的输入
+    const cleaned = String(raw).replace(/[\s\u3000]/g, '').replace(/,/g, '');
+    const n = Number(cleaned);
+    // 解析不出来时返回 INVALID_CELL：调用方跳过该字段，
+    // 绝不能写 null —— 否则会把库里原本的值清空（用户看到的就是「没存上」）
+    return Number.isFinite(n) ? n : INVALID_CELL;
   }
   const s = String(raw).replace(/\r\n?/g, '\n');
   const trimmed = s.replace(/^[\s\u3000]+|[\s\u3000]+$/g, '');
@@ -659,6 +665,11 @@ async function syncFromSheet() {
       fields.forEach((f, c) => {
         const raw = line[c + 1];
         const v = normalizeCellValue(raw, f.type);
+        if (v === INVALID_CELL) {
+          // 数字列里填了非数字（如 "abc"）：保留库里原值，只提示，不落库
+          skipped.push(`${String((f as any).label || f.key)} 只能填数字`);
+          return;
+        }
         const old = record[f.key] === null || record[f.key] === undefined ? '' : String(record[f.key]);
         const nv = v === null ? '' : String(v);
         if (old !== nv) {
@@ -668,7 +679,7 @@ async function syncFromSheet() {
           if ((f as any).required && String(nv).trim() === '') {
             const touched = !!editCols && c + 1 >= editCols[0] && c + 1 <= editCols[1];
             if (touched) {
-              skipped.push(String((f as any).label || f.key));
+              skipped.push(`${String((f as any).label || f.key)} 不能为空`);
             } else {
               // 自动把内存里的真实值写回表格，修掉「表格空白但库里有值」的错位
               try {
@@ -687,7 +698,7 @@ async function syncFromSheet() {
         }
       });
       if (skipped.length) {
-        ElMessage.warning(`${skipped.join('、')} 不能为空，已忽略这次修改`);
+        ElMessage.warning(`已忽略：${skipped.join('、')}`);
       }
       if (props.entity === 'daily' && body.rest_type !== undefined) {
         const auto = REST_HOURS[String(body.rest_type || '').trim()];
