@@ -12,6 +12,7 @@ from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
 from app.models.biz import BizCalendarEvent, BizDaily
 from app.models.user import User
+from app.utils.record_scope import sum_rest_hours
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -173,12 +174,10 @@ async def month_view(
             }
         )
 
-    # 休息天数口径与工作台一致：按 8 小时/天折算（见 dashboard/workspace 的 monthRestDays），
-    # 不再数「有休息记录的天数」；请假天数同理折算，半天假 = 0.5 天。
-    rest_hours_total = round(sum(float(r.rest_hours or 0) for r in rows), 1)
-    leave_hours_total = round(
-        sum(float(r.rest_hours or 0) for r in rows if r.rest_type and "请假" in r.rest_type), 1
-    )
+    # 休息天数口径：按 8 小时/天折算；「休息天数」不再包含请假，
+    # 请假单独用 leaveDays 表示，避免半天假同时算进休息与请假（重复计数）。
+    rest_only_hours, leave_hours_total = sum_rest_hours(rows)
+    rest_hours_total = round(rest_only_hours + leave_hours_total, 1)
 
     # 日程：按创建人隔离（biz_calendar_event 只有 username 字段，按登录名过滤）
     ev_q = db.query(BizCalendarEvent).filter(
@@ -232,8 +231,10 @@ async def month_view(
                 "makeupDays": sum(1 for x in days if x["kind"] == "makeup"),
                 "hours": round(sum(x["record"]["hours"] for x in days), 1),
                 "restHours": rest_hours_total,
+                "restHoursOnly": rest_only_hours,
+                "leaveHours": leave_hours_total,
                 "eventCount": len(events),
-                "restDays": round(rest_hours_total / 8, 1),
+                "restDays": round(rest_only_hours / 8, 1),
                 "leaveDays": round(leave_hours_total / 8, 1),
             },
         }

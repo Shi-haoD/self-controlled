@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import require_perm
-from app.models.biz import BizBug, BizDaily, BizProject
+from app.models.biz import BizBug, BizDaily, BizPlan, BizProject
 from app.models.user import User
 from app.utils.record_scope import work_record_clause
 from app.utils.response import fail_response, success_response
@@ -300,10 +300,13 @@ async def project_board(
         .all()
     )
 
-    # 看板「计划数」：BizPlan 只有 year / month / category / title 等字段，
-    # 没有 project（也没有 project_id）可关联，无法按项目统计计划。
-    # 这里固定返回 0，避免再按不存在的 project 字段过滤；后续若给 biz_plan
-    # 增加 project_id，再改为按 project_id 关联统计。
+    # 看板「计划」：BizPlan 只有 year / month / category / title 等字段，没有 project
+    # （也没有 project_id）可关联，无法按项目统计计划，所以 per-project 一律为 0；
+    # 改为在 summary 里给出「本年计划完成情况」（年度维度是真实可用的）。
+    plan_year = int(year or date.today().year)
+    plan_rows = db.query(BizPlan).filter(BizPlan.year == plan_year).all()
+    plans_total = len(plan_rows)
+    plans_done = len([x for x in plan_rows if (x.result or "") in ("完成", "已完成")])
     plan_by_project: Dict[str, int] = {}
 
     out = []
@@ -356,6 +359,9 @@ async def project_board(
                 "scrapped": len([x for x in out if x["status"] == "已废弃"]),
                 "bugsOpen": sum(x["bugsOpen"] for x in out),
                 "hours": round(sum(x["hours"] for x in out), 1),
+                "planYear": plan_year,
+                "plansTotal": plans_total,
+                "plansDone": plans_done,
             },
         }
     )
