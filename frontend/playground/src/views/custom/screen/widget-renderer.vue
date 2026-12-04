@@ -287,6 +287,33 @@ const pivotResult = computed(() => {
   if (!p || (!p.rows?.length && !p.cols?.length && !p.values?.length)) return null;
   return buildPivot(columns.value, rows.value, p);
 });
+/** 条件格式：数值热力（spec.heat 开启时，按当前报表 min~max 映射蓝色深浅） */
+const pivotHeatRange = computed(() => {
+  const r: any = pivotResult.value;
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  const take = (v: any) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n === 0) return;
+    if (n < min) min = n;
+    if (n > max) max = n;
+  };
+  (r?.rowKeys || []).forEach((rk: string) => {
+    Object.values(r.cells[rk] || {}).forEach((arr: any) => {
+      if (Array.isArray(arr)) arr.forEach(take);
+      else take(arr);
+    });
+  });
+  return { min: Number.isFinite(min) ? min : 0, max: Number.isFinite(max) ? max : 0 };
+});
+function heatBg(v: any) {
+  if (!props.widget?.heat) return '';
+  const n = Number(v);
+  if (!Number.isFinite(n) || n === 0) return '';
+  const { min, max } = pivotHeatRange.value;
+  const t = Math.max(0, Math.min(1, (n - min) / (max - min || 1)));
+  return `rgba(37, 99, 235, ${(0.08 + t * 0.42).toFixed(3)})`;
+}
 
 function mergeDeep(base: any, patch: any): any {
   if (!patch || typeof patch !== 'object') return base;
@@ -955,12 +982,14 @@ onBeforeUnmount(() => {
               :key="ck"
               class="border px-1.5 py-1 text-right"
               :class="dark ? 'border-white/10' : 'border-gray-200'"
+              :style="{ background: heatBg(pivotResult.cells[rk]?.[ck]?.[0]) }"
             >
               {{ fmtNum(pivotResult.cells[rk]?.[ck]?.[0] ?? 0) }}
             </td>
             <td
               class="border px-1.5 py-1 text-right font-medium"
               :class="dark ? 'border-white/10' : 'border-gray-200'"
+              :style="{ background: heatBg(pivotResult.rowTotals[rk]?.[0]) }"
             >
               {{ fmtNum(pivotResult.rowTotals[rk]?.[0] ?? 0) }}
             </td>
@@ -975,10 +1004,11 @@ onBeforeUnmount(() => {
               :key="ck"
               class="border px-1.5 py-1 text-right"
               :class="dark ? 'border-white/10' : 'border-gray-200'"
+              :style="{ background: heatBg(pivotResult.colTotals[ck]?.[0]) }"
             >
               {{ fmtNum(pivotResult.colTotals[ck]?.[0] ?? 0) }}
             </td>
-            <td class="border px-1.5 py-1 text-right" :class="dark ? 'border-white/10' : 'border-gray-200'">
+            <td class="border px-1.5 py-1 text-right" :class="dark ? 'border-white/10' : 'border-gray-200'" :style="{ background: heatBg(pivotResult.grandTotals[0]) }">
               {{ fmtNum(pivotResult.grandTotals[0] ?? 0) }}
             </td>
           </tr>

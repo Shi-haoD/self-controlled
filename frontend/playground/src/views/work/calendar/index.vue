@@ -272,6 +272,16 @@ function openAttach(u: string) {
   if (u) window.open(u, '_blank');
 }
 
+function restOfDay(d: any) {
+  const it = (d?.items || []).find((x: any) => Number(x.restHours) > 0);
+  if (!it) return '';
+  return `${it.restType || '休息'} ${Number(it.restHours)}h`;
+}
+function weekdayOf(date: string) {
+  const names = ['日', '一', '二', '三', '四', '五', '六'];
+  const d = new Date(`${date}T00:00:00`);
+  return Number.isNaN(d.getTime()) ? '' : `周${names[d.getDay()]}`;
+}
 function attachCountOf(d: any) {
   const items: any[] = d?.items || [];
   return items.reduce((a, it) => a + (Array.isArray(it.attachments) ? it.attachments.length : 0), 0);
@@ -431,13 +441,38 @@ onMounted(async () => {
     </div>
 
     <!-- 星期头 -->
-    <div class="grid grid-cols-7 gap-1 text-center text-xs text-gray-400">
+    <div class="hidden grid-cols-7 gap-1 text-center text-xs text-gray-400 sm:grid">
       <div v-for="w in ['周一', '周二', '周三', '周四', '周五', '周六', '周日']" :key="w">{{ w }}</div>
     </div>
 
+    <!-- 窄屏（<640px）：日历格子太挤，改成按天列表 -->
+    <div v-loading="loading" class="min-h-0 flex-1 space-y-1 overflow-y-auto sm:hidden">
+      <div
+        v-for="d in days"
+        :key="'m' + d.date"
+        class="cursor-pointer rounded border bg-white px-2.5 py-2 dark:border-gray-700 dark:bg-gray-900"
+        :class="[kindMeta[d.kind]?.cell, d.isToday ? 'ring-2 ring-primary' : '']"
+        @click="openDay(d)"
+      >
+        <div class="flex items-center gap-1.5">
+          <span class="text-sm font-semibold">{{ d.date.slice(5) }}</span>
+          <span class="text-[11px] text-gray-400">{{ weekdayOf(d.date) }}</span>
+          <span
+            v-if="d.kind !== 'work'"
+            class="rounded px-1 text-[10px]"
+            :class="kindMeta[d.kind]?.chip"
+          >{{ d.holidayName || kindMeta[d.kind]?.label }}</span>
+          <span v-if="attachCountOf(d) > 0" class="rounded bg-sky-100 px-1 text-[10px] text-sky-600">📎{{ attachCountOf(d) }}</span>
+          <span class="ml-auto text-[11px] text-gray-500">{{ d.record?.hours ? d.record.hours + 'h' : '' }}</span>
+        </div>
+        <div v-if="d.record?.projects?.length" class="mt-0.5 truncate text-[11px] text-gray-500">{{ d.record.projects.join(' / ') }}</div>
+        <div v-else-if="restOfDay(d)" class="mt-0.5 text-[11px] text-amber-600">{{ restOfDay(d) }}</div>
+        <div v-if="d.items?.length" class="mt-0.5 text-[11px] text-gray-400">共 {{ d.items.length }} 条记录</div>
+      </div>
+    </div>
     <!-- 月网格（滚轮翻月，带 0.7s 缓冲） -->
     <div v-loading="loading" class="min-h-0 w-full flex-1" @wheel.prevent="onWheelMonth">
-      <div class="grid h-full grid-cols-7 grid-rows-6 gap-1">
+      <div class="hidden h-full grid-cols-7 grid-rows-6 gap-1 sm:grid">
         <div v-for="i in leading" :key="'l' + i"></div>
 
         <div
