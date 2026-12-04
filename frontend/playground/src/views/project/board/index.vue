@@ -277,7 +277,7 @@ onMounted(() => {
     >
       <span class="text-base font-semibold">项目看板</span>
       <span class="text-xs text-gray-400">共 {{ summary.total ?? 0 }} 个项目</span>
-      <div class="ml-2 flex gap-2 text-[11px]">
+      <div class="ml-2 flex flex-wrap gap-2 text-[11px]">
         <span class="rounded bg-blue-50 px-1.5 py-0.5 text-blue-700">进行中 {{ summary.doing ?? 0 }}</span>
         <span class="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700">维护中 {{ summary.maintain ?? 0 }}</span>
         <span class="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-700">已完成 {{ summary.done ?? 0 }}</span>
@@ -351,7 +351,7 @@ onMounted(() => {
 
     <!-- 卡片 -->
     <div v-loading="loading" class="min-h-0 w-full flex-1 overflow-auto">
-      <div class="grid grid-cols-1 gap-2 lg:grid-cols-2 2xl:grid-cols-3">
+      <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 2xl:grid-cols-3">
         <div
           v-for="p in filtered"
           :key="p.id"
@@ -448,7 +448,7 @@ onMounted(() => {
       :show-close="true"
     >
       <template #header>
-        <div class="flex items-center gap-2 pr-6">
+        <div class="flex flex-wrap items-center gap-2 pr-6">
           <span class="text-base font-semibold">{{ detail?.project?.name || '项目详情' }}</span>
           <el-tag v-if="detail?.project?.status" size="small" type="success" effect="light">
             {{ detail.project.status }}
@@ -463,7 +463,7 @@ onMounted(() => {
       <div v-loading="detailLoading" class="max-h-[72vh] overflow-auto pr-1">
         <template v-if="detail">
           <!-- KPI -->
-          <div class="mb-3 grid grid-cols-2 gap-2 md:grid-cols-4">
+          <div class="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-4">
             <div class="rounded-lg border border-blue-100 bg-blue-50/60 px-3 py-2 dark:border-blue-900 dark:bg-blue-950/30">
               <div class="text-[11px] text-gray-500">累计工时</div>
               <div class="mt-0.5 text-lg font-semibold text-blue-600">
@@ -496,7 +496,7 @@ onMounted(() => {
               <el-form-item label="项目名称">
                 <el-input v-model="editForm.name" />
               </el-form-item>
-              <div class="grid grid-cols-2 gap-3">
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <el-form-item label="状态">
                   <el-select v-model="editForm.status" style="width: 100%">
                     <el-option v-for="s in STATUS_OPTS" :key="s" :label="s" :value="s" />
@@ -748,7 +748,7 @@ onMounted(() => {
       </div>
 
       <template #footer>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <el-button
             size="small"
             @click="openOnline()"

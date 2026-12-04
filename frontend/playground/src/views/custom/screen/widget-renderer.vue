@@ -109,6 +109,158 @@ function num(v: any): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+/* ---------------- 新增类型的数据整理 ---------------- */
+
+/** 颜色加透明度：#RRGGBB → rgba；其它格式原样返回（主题调色板未必是 HEX） */
+function alphaColor(c: string, a: number): string {
+  const m = /^#([0-9a-f]{6})$/i.exec(String(c || ''));
+  if (!m) return c || 'transparent';
+  const n = Number.parseInt(m[1] as string, 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+}
+
+const textColor = computed(() => String(props.themePreset?.text || (props.dark ? '#E2E8F0' : '#111827')));
+const subColor = computed(() => String(props.themePreset?.sub || (props.dark ? '#94A3B8' : '#6B7280')));
+
+/** 热力图第二维度：手填 dim2Index 优先，否则取第一个「非维度列 / 非数值列」；找不到返回 -1（退化成单行） */
+const secondDimIndex = computed(() => {
+  const raw = props.widget?.dim2Index;
+  if (raw !== undefined && raw !== null && raw !== '') {
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 0 && n < columns.value.length) return n;
+  }
+  const skip = new Set<number>([dimIndex.value, valIndex.value]);
+  for (let i = 0; i < columns.value.length; i += 1) {
+    if (skip.has(i)) continue;
+    if (!rows.value.some((r) => typeof r[i] === 'number')) return i;
+  }
+  for (let i = 0; i < columns.value.length; i += 1) {
+    if (!skip.has(i)) return i;
+  }
+  return -1;
+});
+
+/** 热力图聚合：x = 维度列，y = 第二维度列（缺省「合计」单行），值 = 数值列求和 */
+const heatData = computed(() => {
+  const xi = dimIndex.value;
+  const yi = secondDimIndex.value;
+  const vi = valIndex.value;
+  const xs: string[] = [];
+  const ys: string[] = [];
+  const xIdx = new Map<string, number>();
+  const yIdx = new Map<string, number>();
+  const cells = new Map<string, number>();
+  let max = 0;
+  rows.value.forEach((r) => {
+    const x = String(r[xi] ?? '');
+    const y = yi >= 0 ? String(r[yi] ?? '') : '合计';
+    if (!xIdx.has(x)) {
+      xIdx.set(x, xs.length);
+      xs.push(x);
+    }
+    if (!yIdx.has(y)) {
+      yIdx.set(y, ys.length);
+      ys.push(y);
+    }
+    const key = `${xIdx.get(x)}|${yIdx.get(y)}`;
+    const v = (cells.get(key) || 0) + num(r[vi]);
+    cells.set(key, v);
+    if (v > max) max = v;
+  });
+  const data = [...cells].map(([k, v]) => {
+    const parts = k.split('|');
+    return [Number(parts[0]), Number(parts[1]), v];
+  });
+  return { xs, ys, data, max: Math.max(1, max) };
+});
+
+/** 旭日图：第一列作一级、第二列作二级，值列求和（只有一列时退化成单层） */
+const sunburstData = computed(() => {
+  if (!rows.value.length) return [];
+  const multi = columns.value.length > 1;
+  const levels = new Map<string, Map<string, number>>();
+  rows.value.forEach((r) => {
+    const a = String(r[0] ?? '');
+    const b = multi ? String(r[1] ?? a) : a;
+    const v = num(r[valIndex.value]);
+    if (!levels.has(a)) levels.set(a, new Map<string, number>());
+    const m = levels.get(a) as Map<string, number>;
+    m.set(b, (m.get(b) || 0) + v);
+  });
+  return [...levels].map(([name, m]) => ({
+    name,
+    children: [...m].map(([n, v]) => ({ name: n, value: v })),
+  }));
+});
+
+/** 进度环 / 水位图共用的百分比：数值列求和 / target（默认 100） */
+const ratioStat = computed(() => {
+  const total = values.value.reduce((s, v) => s + v, 0);
+  const rawTarget = Number(props.widget?.target);
+  const target = Number.isFinite(rawTarget) && rawTarget > 0 ? rawTarget : 100;
+  const pct = Math.max(0, (total / target) * 100);
+  return { total, target, pct };
+});
+
+/** 多指标卡：≥2 行取前 3 行；只有 1 行时取前 3 个数值列 */
+const statCards = computed(() => {
+  const list = rows.value;
+  if (!list.length) return [] as { label: string; value: string; color: string }[];
+  if (list.length >= 2) {
+    return list.slice(0, 3).map((r, i) => ({
+      label: String(r[dimIndex.value] ?? '') || `指标 ${i + 1}`,
+      value: fmtNum(num(r[valIndex.value])),
+      color: palette.value[i % palette.value.length]!,
+    }));
+  }
+  const r = list[0] as any[];
+  const numeric = columns.value
+    .map((c, i) => ({ c, i }))
+    .filter(({ i }) => typeof r[i] === 'number')
+    .slice(0, 3);
+  const picked = numeric.length ? numeric : columns.value.map((c, i) => ({ c, i })).slice(0, 3);
+  return picked.map((p, k) => ({
+    label: p.c || `指标 ${k + 1}`,
+    value: fmtNum(num(r[p.i])),
+    color: palette.value[k % palette.value.length]!,
+  }));
+});
+
+/** 时间轴：第一列时间 + 第二列文本 */
+const timelineItems = computed(() =>
+  rows.value.slice(0, 20).map((r, i) => ({
+    time: String(r[0] ?? ''),
+    text: String(r[1] ?? r[0] ?? ''),
+    color: palette.value[i % palette.value.length]!,
+  })),
+);
+
+const dividerAlign = computed(() => {
+  const a = String(props.widget?.align || 'left');
+  return ['left', 'center', 'right'].includes(a) ? a : 'left';
+});
+const dividerLine = computed(() => alphaColor(subColor.value, 0.35));
+
+/** 图片加载失败标记：换地址时重置 */
+const imageFailed = ref(false);
+watch(
+  () => props.widget?.src,
+  () => {
+    imageFailed.value = false;
+  },
+);
+
+/** 标题栏：文本 / 图片 / 分割线自身就是内容，不显示外框标题 */
+const showHeader = computed(() => !['text', 'divider', 'image'].includes(String(props.widget?.type || '')));
+
+/** 空数据占位（文本 / 图片 / 分割线 / 筛选器不算无数据；报错时让错误条优先） */
+const showEmpty = computed(() => {
+  const t = String(props.widget?.type || '');
+  if (['text', 'divider', 'image', 'filter'].includes(t)) return false;
+  if (error.value || filteredEmpty.value) return false;
+  return rows.value.length === 0;
+});
+
 /** 词云：取前 20 行，按数值映射字号（纯 HTML/CSS，不引入新依赖） */
 const wordItems = computed(() => {
   const list = rows.value.slice(0, 20);
@@ -203,6 +355,203 @@ function buildOption() {
           center: ['50%', '48%'],
           label: { color: axisColor, fontSize: 11, formatter: '{b} {d}%' },
           data: categories.value.map((c, i) => ({ name: c, value: values.value[i] })),
+        },
+      ],
+    };
+    return wrap(base);
+  }
+
+  /* 漏斗：第一列名称 + 数值列，逐级收缩看转化 */
+  if (type === 'funnel') {
+    const base = {
+      color: palette.value,
+      tooltip: { trigger: 'item', formatter: '{b}：{c}' },
+      series: [
+        {
+          type: 'funnel',
+          left: '8%',
+          right: '8%',
+          top: 10,
+          bottom: 12,
+          minSize: '16%',
+          sort: 'descending',
+          gap: 2,
+          label: { color: axisColor, fontSize: 10, formatter: '{b} {c}' },
+          itemStyle: { borderWidth: 0 },
+          data: categories.value.map((c, i) => ({ name: c || `项 ${i + 1}`, value: values.value[i] ?? 0 })),
+        },
+      ],
+    };
+    return wrap(base);
+  }
+
+  /* 热力图：维度 × 第二维度，数值列求和；无第二维度时退化成单行 */
+  if (type === 'heatmap') {
+    const { xs, ys, data, max } = heatData.value;
+    const dense = xs.length * Math.max(1, ys.length) > 48;
+    const base = {
+      tooltip: { position: 'top' },
+      grid: { left: 56, right: 16, top: 16, bottom: 58, containLabel: true },
+      xAxis: {
+        type: 'category',
+        data: xs,
+        splitArea: { show: true },
+        axisLabel: { color: axisColor, fontSize: 10, rotate: xs.length > 6 ? 30 : 0, hideOverlap: true },
+        axisLine: { lineStyle: { color: splitColor } },
+        axisTick: { show: false },
+      },
+      yAxis: {
+        type: 'category',
+        data: ys,
+        splitArea: { show: true },
+        axisLabel: { color: axisColor, fontSize: 10 },
+        axisLine: { lineStyle: { color: splitColor } },
+        axisTick: { show: false },
+      },
+      visualMap: {
+        min: 0,
+        max,
+        orient: 'horizontal',
+        left: 'center',
+        bottom: 0,
+        itemWidth: 10,
+        itemHeight: 64,
+        textStyle: { color: axisColor, fontSize: 9 },
+        inRange: { color: [alphaColor(accent, 0.12), accent] },
+      },
+      series: [
+        {
+          type: 'heatmap',
+          data,
+          label: { show: !dense, color: props.dark ? '#0B1220' : '#FFFFFF', fontSize: 9, textBorderColor: 'rgba(0,0,0,.35)', textBorderWidth: 2 },
+          itemStyle: { borderColor: props.dark ? '#0B1220' : '#FFFFFF', borderWidth: 1 },
+        },
+      ],
+    };
+    return wrap(base);
+  }
+
+  /* 矩形树图：面积表示数值大小 */
+  if (type === 'treemap') {
+    const base = {
+      color: palette.value,
+      tooltip: { formatter: '{b}：{c}' },
+      series: [
+        {
+          type: 'treemap',
+          left: 4,
+          right: 4,
+          top: 6,
+          bottom: 6,
+          roam: false,
+          nodeClick: false,
+          breadcrumb: { show: false },
+          itemStyle: { borderWidth: 1, borderColor: props.dark ? '#0B1220' : '#FFFFFF', gapWidth: 1 },
+          label: { show: true, color: '#FFFFFF', fontSize: 11, formatter: '{b}\n{c}', textBorderColor: 'rgba(0,0,0,.35)', textBorderWidth: 2 },
+          data: rows.value
+            .map((r, i) => ({
+              name: String(r[dimIndex.value] ?? '') || `项 ${i + 1}`,
+              value: Math.max(0, num(r[valIndex.value])),
+            }))
+            .filter((d) => d.value > 0),
+        },
+      ],
+    };
+    return wrap(base);
+  }
+
+  /* 旭日图：前两列构造两级层级 */
+  if (type === 'sunburst') {
+    const base = {
+      color: palette.value,
+      tooltip: { trigger: 'item' },
+      series: [
+        {
+          type: 'sunburst',
+          radius: ['10%', '94%'],
+          center: ['50%', '50%'],
+          data: sunburstData.value,
+          nodeClick: false,
+          label: {
+            color: props.dark ? '#0F172A' : '#FFFFFF',
+            fontSize: 9,
+            rotate: 'radial',
+            minAngle: 8,
+            textBorderColor: 'rgba(0,0,0,.3)',
+            textBorderWidth: 2,
+          },
+          itemStyle: { borderColor: props.dark ? '#0B1220' : '#FFFFFF', borderWidth: 1 },
+          emphasis: { focus: 'ancestor' },
+        },
+      ],
+    };
+    return wrap(base);
+  }
+
+  /* 进度环：数值列求和 / target，单一百分比 */
+  if (type === 'ring') {
+    const { pct } = ratioStat.value;
+    const shown = Math.max(0, Math.min(100, pct));
+    const base = {
+      series: [
+        {
+          type: 'gauge',
+          startAngle: 90,
+          endAngle: -270,
+          min: 0,
+          max: 100,
+          radius: '82%',
+          center: ['50%', '50%'],
+          pointer: { show: false },
+          progress: { show: true, roundCap: true, width: 10, itemStyle: { color: accent } },
+          axisLine: { lineStyle: { width: 10, color: [[1, props.dark ? 'rgba(148,163,184,.18)' : '#E2E8F0']] } },
+          axisTick: { show: false },
+          splitLine: { show: false },
+          axisLabel: { show: false },
+          anchor: { show: false },
+          title: { show: false },
+          detail: {
+            offsetCenter: [0, 0],
+            fontSize: 22,
+            color: accent,
+            formatter: () => `${pct.toFixed(1)}%`,
+          },
+          data: [{ value: shown, name: props.widget?.title || '完成率' }],
+        },
+      ],
+    };
+    return wrap(base);
+  }
+
+  /* 水位图：未安装 echarts-liquidfill，用 gauge 粗环模拟水位（不加依赖） */
+  if (type === 'liquid') {
+    const { pct } = ratioStat.value;
+    const shown = Math.max(0, Math.min(100, pct));
+    const base = {
+      series: [
+        {
+          type: 'gauge',
+          startAngle: 90,
+          endAngle: -270,
+          min: 0,
+          max: 100,
+          radius: '76%',
+          center: ['50%', '52%'],
+          pointer: { show: false },
+          progress: { show: true, roundCap: false, width: 26, itemStyle: { color: accent } },
+          axisLine: { lineStyle: { width: 26, color: [[1, alphaColor(accent, 0.18)]] } },
+          axisTick: { show: false },
+          splitLine: { show: false },
+          axisLabel: { show: false },
+          anchor: { show: false },
+          title: { show: true, offsetCenter: [0, '34%'], color: axisColor, fontSize: 10 },
+          detail: {
+            offsetCenter: [0, 0],
+            fontSize: 24,
+            color: accent,
+            formatter: () => `${pct.toFixed(1)}%`,
+          },
+          data: [{ value: shown, name: props.widget?.title || '水位' }],
         },
       ],
     };
@@ -353,7 +702,18 @@ function renderChart() {
     chart = echarts.init(chartEl.value);
     // 点图联动：把点击项 name 抛给编辑器（仅类目型图表有意义）
     chart.on('click', (p: any) => {
-      const clickable = ['bar', 'line', 'pie', 'barStack', 'barH', 'area', 'scatter'];
+      const clickable = [
+        'bar',
+        'line',
+        'pie',
+        'barStack',
+        'barH',
+        'area',
+        'scatter',
+        'funnel',
+        'treemap',
+        'sunburst',
+      ];
       if (!clickable.includes(String(props.widget?.type))) return;
       const n = p?.name ?? p?.data?.name ?? '';
       if (n !== undefined && n !== null && String(n) !== '') emit('pick', String(n));
@@ -364,9 +724,23 @@ function renderChart() {
 }
 
 const needChart = computed(() =>
-  ['bar', 'line', 'pie', 'barStack', 'barH', 'area', 'scatter', 'gauge', 'radar'].includes(
-    String(props.widget?.type),
-  ),
+  [
+    'bar',
+    'line',
+    'pie',
+    'barStack',
+    'barH',
+    'area',
+    'scatter',
+    'gauge',
+    'radar',
+    'funnel',
+    'heatmap',
+    'treemap',
+    'sunburst',
+    'ring',
+    'liquid',
+  ].includes(String(props.widget?.type)),
 );
 
 watch(
@@ -380,6 +754,8 @@ watch(
     props.widget?.valIndex,
     props.widget?.linkedField,
     props.widget?.echartsOption,
+    props.widget?.target,
+    props.widget?.dim2Index,
     props.dark,
   ],
   async () => {
@@ -419,7 +795,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="flex h-full w-full flex-col overflow-hidden">
     <div
-      v-if="widget.type !== 'text'"
+      v-if="showHeader"
       class="flex h-7 shrink-0 items-center gap-1 border-b px-2.5"
       :class="dark ? 'border-white/10 text-slate-200' : 'border-gray-100 text-gray-600'"
     >
@@ -451,6 +827,28 @@ onBeforeUnmount(() => {
         {{ kpiValue }}<span class="ml-1 text-sm opacity-60">{{ widget.unit || '' }}</span>
       </div>
       <div class="text-[11px] opacity-60">{{ kpiLabel }}</div>
+    </div>
+
+    <!-- 多指标卡：一行 3 个 KPI（前 3 行 / 前 3 个数值列） -->
+    <div v-else-if="widget.type === 'statGroup'" class="grid min-h-0 flex-1 grid-cols-3 gap-2 p-2">
+      <div
+        v-for="(it, i) in statCards"
+        :key="it.label + i"
+        class="flex min-w-0 flex-col items-center justify-center rounded-lg px-1"
+        :style="{ background: alphaColor(it.color, dark ? 0.16 : 0.1) }"
+      >
+        <div
+          class="w-full truncate text-center font-semibold tabular-nums"
+          :style="{ color: it.color, fontSize: `${widget.fontSize || 26}px` }"
+          :title="it.value"
+        >
+          {{ it.value }}
+        </div>
+        <div class="w-full truncate text-center text-[11px] opacity-60" :title="it.label">{{ it.label }}</div>
+      </div>
+      <div v-if="!statCards.length" class="col-span-3 flex items-center justify-center text-[11px] opacity-50">
+        暂无数据
+      </div>
     </div>
 
     <!-- 进度条 -->
@@ -493,7 +891,17 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 图表 -->
-    <div v-else-if="needChart" ref="chartEl" class="min-h-0 flex-1"></div>
+    <div v-else-if="needChart" class="relative min-h-0 flex-1">
+      <div ref="chartEl" class="h-full w-full"></div>
+      <div v-if="showEmpty" class="pointer-events-none absolute inset-0 flex items-center justify-center">
+        <span
+          class="rounded px-2 py-1 text-[11px] opacity-60"
+          :class="dark ? 'bg-black/30' : 'bg-white/70'"
+        >
+          暂无数据
+        </span>
+      </div>
+    </div>
 
     <!-- 词云：HTML/CSS 渲染，按数值调字号，不引入新依赖 -->
     <div
@@ -611,6 +1019,62 @@ onBeforeUnmount(() => {
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <!-- 时间轴：第一列时间 + 第二列文本，竖向 HTML 时间线 -->
+    <div v-else-if="widget.type === 'timeline'" class="min-h-0 flex-1 overflow-auto px-3 py-2">
+      <div
+        v-for="(it, i) in timelineItems"
+        :key="it.time + i"
+        class="relative flex cursor-pointer gap-2 pb-3 transition hover:opacity-80"
+        @click.stop="emit('pick', it.time)"
+      >
+        <div class="flex w-3 shrink-0 flex-col items-center">
+          <span class="mt-1 h-2 w-2 shrink-0 rounded-full" :style="{ backgroundColor: it.color }"></span>
+          <span
+            v-if="i < timelineItems.length - 1"
+            class="w-px flex-1"
+            :style="{ backgroundColor: alphaColor(it.color, 0.35) }"
+          ></span>
+        </div>
+        <div class="min-w-0 flex-1">
+          <div class="truncate text-[10px] tabular-nums opacity-60" :title="it.time">{{ it.time }}</div>
+          <div class="truncate text-[12px]" :title="it.text">{{ it.text }}</div>
+        </div>
+      </div>
+      <div v-if="!timelineItems.length" class="py-6 text-center text-[11px] opacity-50">暂无数据</div>
+    </div>
+
+    <!-- 图片：铺满容器，object-fit: cover -->
+    <div v-else-if="widget.type === 'image'" class="flex min-h-0 flex-1 items-center justify-center overflow-hidden">
+      <img
+        v-if="widget.src && !imageFailed"
+        :src="widget.src"
+        alt=""
+        class="h-full w-full"
+        style="object-fit: cover"
+        @error="imageFailed = true"
+      />
+      <div v-else class="px-3 text-center text-[11px] opacity-50">
+        {{ imageFailed ? '图片加载失败，请检查地址' : '请在右侧填写图片地址' }}
+      </div>
+    </div>
+
+    <!-- 分割线 / 标题条 -->
+    <div v-else-if="widget.type === 'divider'" class="flex min-h-0 flex-1 items-center gap-2 px-3">
+      <span
+        v-if="dividerAlign === 'center'"
+        class="h-px flex-1"
+        :style="{ backgroundColor: dividerLine }"
+      ></span>
+      <span class="shrink-0 max-w-[80%] truncate text-[13px] font-medium" :style="{ color: widget.color || textColor }">
+        {{ widget.title || '分割线' }}
+      </span>
+      <span
+        v-if="dividerAlign !== 'right'"
+        class="h-px flex-1"
+        :style="{ backgroundColor: dividerLine }"
+      ></span>
     </div>
 
     <!-- 文本 -->

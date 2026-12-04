@@ -251,7 +251,10 @@ function applyTheme(t: any) {
   pushHistory();
 }
 
-const TYPES = [
+/** 组件元数据：w/h 仅新类型标注，实际默认尺寸仍以 SIZE 为准 */
+type WidgetTypeMeta = { type: string; name: string; icon: string; w?: number; h?: number; hint?: string };
+
+const TYPES: WidgetTypeMeta[] = [
   { type: 'bar', name: '柱状图', icon: '📊' },
   { type: 'line', name: '折线图', icon: '📈' },
   { type: 'pie', name: '饼图', icon: '🥧' },
@@ -268,6 +271,17 @@ const TYPES = [
   { type: 'gauge', name: '仪表盘', icon: '🎛' },
   { type: 'radar', name: '雷达图', icon: '🕸' },
   { type: 'word', name: '词云', icon: '🔠' },
+  // ↓ 扩充类型：w/h 与下方 SIZE 保持一致（SIZE 是 addWidget / changeType 实际取用的表）
+  { type: 'funnel', name: '漏斗图', icon: '🔻', w: 480, h: 360, hint: '按维度逐级收缩，看转化 / 流失' },
+  { type: 'heatmap', name: '热力图', icon: '🔥', w: 640, h: 380, hint: '两个维度交叉，值列求和后按颜色深浅展示' },
+  { type: 'treemap', name: '矩形树图', icon: '📦', w: 640, h: 380, hint: '面积表示大小，适合看构成占比' },
+  { type: 'sunburst', name: '旭日图', icon: '🌞', w: 480, h: 400, hint: '用前两列构造两层层级，看占比拆分' },
+  { type: 'ring', name: '进度环', icon: '⭕', w: 320, h: 320, hint: '值列求和 / 目标值，展示完成率' },
+  { type: 'liquid', name: '水位图', icon: '💧', w: 320, h: 320, hint: '环形水位模拟（不依赖 echarts-liquidfill）' },
+  { type: 'statGroup', name: '多指标卡', icon: '🧮', w: 720, h: 160, hint: '一行 3 个 KPI，取前 3 行或前 3 个数值列' },
+  { type: 'timeline', name: '时间轴', icon: '🕒', w: 380, h: 380, hint: '前两列作为时间 + 文本，竖向时间线' },
+  { type: 'image', name: '图片', icon: '🖼', w: 420, h: 260, hint: '按图片地址铺满，cover 裁切' },
+  { type: 'divider', name: '分割线', icon: '📏', w: 640, h: 120, hint: '标题条 / 分割线，可设左中右对齐' },
 ];
 
 const SIZE: Record<string, { w: number; h: number }> = {
@@ -287,6 +301,16 @@ const SIZE: Record<string, { w: number; h: number }> = {
   gauge: { w: 420, h: 340 },
   radar: { w: 460, h: 380 },
   word: { w: 560, h: 340 },
+  funnel: { w: 480, h: 360 },
+  heatmap: { w: 640, h: 380 },
+  treemap: { w: 640, h: 380 },
+  sunburst: { w: 480, h: 400 },
+  ring: { w: 320, h: 320 },
+  liquid: { w: 320, h: 320 },
+  statGroup: { w: 720, h: 160 },
+  timeline: { w: 380, h: 380 },
+  image: { w: 420, h: 260 },
+  divider: { w: 640, h: 120 },
 };
 
 /** 组件库搜索过滤（依赖 TYPES，需放在 TYPES 之后声明） */
@@ -304,6 +328,14 @@ function defaultSql(type: string) {
   if (type === 'kpi' || type === 'gauge') return 'select count(*) as 总数 from biz_daily';
   if (type === 'table' || type === 'pivot') return 'select * from biz_daily order by id desc limit 500';
   if (type === 'word') return 'select project as 项目, count(*) as 条数 from biz_daily group by project order by 条数 desc limit 20';
+  // 热力图 / 旭日图需要两个维度 + 一个数值列
+  if (type === 'heatmap' || type === 'sunburst') {
+    return 'select project as 项目, work_type as 工作类型, sum(actual_hours) as 工时 from biz_daily group by project, work_type order by 工时 desc limit 100';
+  }
+  // 时间轴：第一列时间、第二列文本
+  if (type === 'timeline') {
+    return 'select work_date as 日期, project as 项目 from biz_daily order by work_date desc limit 20';
+  }
   return 'select project as 项目, count(*) as 条数 from biz_daily group by project order by 条数 desc limit 8';
 }
 
@@ -393,9 +425,14 @@ function addWidget(type: string) {
     w: size.w,
     h: size.h,
     conn_id: activeConn.value,
-    sql: type === 'text' ? '' : activeTable.value ? `select * from ${activeTable.value} limit 500` : defaultSql(type),
+    // 图片 / 分割线不取数
+    sql: ['text', 'image', 'divider'].includes(type)
+      ? ''
+      : activeTable.value
+        ? `select * from ${activeTable.value} limit 500`
+        : defaultSql(type),
     color: themePreset.value?.accent || '#3B82F6',
-    fontSize: type === 'kpi' ? 34 : 12,
+    fontSize: type === 'kpi' ? 34 : type === 'statGroup' ? 26 : 12,
     dimIndex: 0,
     valIndex: undefined,
     pageSize: 100,
@@ -404,10 +441,14 @@ function addWidget(type: string) {
     linkFilter: false,
     linkedField: '',
   };
+  // 新增类型自身的默认参数
+  if (type === 'ring' || type === 'liquid') w.target = 100;
+  if (type === 'divider') w.align = 'left';
+  if (type === 'image') w.src = '';
   widgets.value.push(w);
   selectedId.value = w.id;
   pushHistory();
-  if (type !== 'text' && type !== 'filter') void runWidget(w);
+  if (!['text', 'filter', 'image', 'divider'].includes(type)) void runWidget(w);
 }
 
 function changeType(w: W, type: string) {
@@ -418,6 +459,10 @@ function changeType(w: W, type: string) {
     if (w.w < 200) w.w = size.w;
     if (w.h < 120) w.h = size.h;
   }
+  // 换到新类型时补齐该类型自己的默认参数（不影响老组件的既有行为）
+  if ((type === 'ring' || type === 'liquid') && w.target === undefined) w.target = 100;
+  if (type === 'divider' && !w.align) w.align = 'left';
+  if (type === 'image' && w.src === undefined) w.src = '';
   pushHistory();
 }
 
@@ -960,6 +1005,7 @@ onBeforeUnmount(() => {
                 v-for="t in filteredTypes"
                 :key="t.type"
                 class="group flex flex-col items-center gap-1 rounded-lg border border-gray-200 bg-white px-1 py-2 text-[11px] transition hover:-translate-y-0.5 hover:border-primary hover:shadow-sm dark:border-gray-700 dark:bg-gray-900"
+                :title="t.hint || t.name"
                 @click="addWidget(t.type)"
               >
                 <span class="text-lg leading-5">{{ t.icon }}</span>
@@ -1247,8 +1293,41 @@ onBeforeUnmount(() => {
                     <el-input v-model="selected.unit" size="small" placeholder="h / 条" />
                   </el-form-item>
                 </div>
+
+                <!-- 新增：进度环 / 水位图的目标值（值列求和 / target） -->
+                <div v-if="['ring', 'liquid'].includes(selected.type)">
+                  <el-form-item label="目标值（求和 / 目标 = 进度）">
+                    <el-input-number v-model="selected.target" :min="1" size="small" controls-position="right" />
+                  </el-form-item>
+                  <div class="mb-2 text-[11px] text-gray-400">
+                    进度 = 数值列求和 / 目标值；超出 100% 时环只画满一圈，文字仍显示真实百分比。
+                  </div>
+                </div>
+
+                <!-- 新增：图片地址 -->
+                <div v-if="selected.type === 'image'">
+                  <el-form-item label="图片地址">
+                    <el-input v-model="selected.src" placeholder="https://… 或 /static/a.png" />
+                  </el-form-item>
+                  <div class="mb-2 text-[11px] text-gray-400">渲染为铺满容器（object-fit: cover）。</div>
+                </div>
+
+                <!-- 新增：分割线 / 标题条的文案与对齐 -->
+                <div v-if="selected.type === 'divider'" class="grid grid-cols-2 gap-1">
+                  <el-form-item label="标题文案">
+                    <el-input v-model="selected.title" size="small" placeholder="如：本月概览" />
+                  </el-form-item>
+                  <el-form-item label="对齐">
+                    <el-select v-model="selected.align" size="small">
+                      <el-option label="左对齐" value="left" />
+                      <el-option label="居中" value="center" />
+                      <el-option label="右对齐" value="right" />
+                    </el-select>
+                  </el-form-item>
+                </div>
+
                 <div
-                  v-if="['bar', 'barStack', 'barH', 'line', 'area', 'pie', 'scatter', 'gauge', 'radar', 'word', 'progress'].includes(selected.type)"
+                  v-if="['bar', 'barStack', 'barH', 'line', 'area', 'pie', 'scatter', 'gauge', 'radar', 'word', 'progress', 'funnel', 'heatmap', 'treemap', 'sunburst', 'ring', 'liquid', 'timeline', 'statGroup'].includes(selected.type)"
                   class="grid grid-cols-2 gap-1"
                 >
                   <el-form-item label="维度列">
@@ -1262,6 +1341,21 @@ onBeforeUnmount(() => {
                     </el-select>
                   </el-form-item>
                 </div>
+
+                <!-- 新增：热力图第二维度（默认自动取第一个非数值列；留空即单行退化） -->
+                <div v-if="selected.type === 'heatmap'">
+                  <el-form-item label="第二维度列（热力图 Y 轴）">
+                    <el-select v-model="selected.dim2Index" size="small" clearable placeholder="自动：第一个非数值列">
+                      <el-option
+                        v-for="(c, i) in dataMap[selected.id]?.columns || []"
+                        :key="'d2' + c"
+                        :label="c"
+                        :value="i"
+                      />
+                    </el-select>
+                  </el-form-item>
+                </div>
+
                 <div v-if="['table'].includes(selected.type)">
                   <el-form-item label="最多行数">
                     <el-input-number v-model="selected.pageSize" :min="5" :max="1000" size="small" controls-position="right" />

@@ -435,7 +435,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- KPI -->
-    <div class="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6">
+    <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
       <div
         v-for="k in kpi"
         :key="k.label"
@@ -464,7 +464,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 分布 -->
-    <div class="grid grid-cols-1 gap-2 md:grid-cols-3">
+    <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
       <div class="rounded-lg border bg-white p-2 dark:border-gray-700 dark:bg-gray-900">
         <div class="mb-1 text-xs font-medium text-gray-500">工作类型占比（条数）</div>
         <div :ref="(el) => setEl('type', el)" style="height: 230px"></div>

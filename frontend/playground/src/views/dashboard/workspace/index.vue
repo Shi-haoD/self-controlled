@@ -233,7 +233,7 @@ onMounted(async () => {
           </div>
           <div class="mt-0.5 text-xs text-gray-500">{{ dateText }}</div>
         </div>
-        <div class="ml-auto grid grid-cols-2 gap-3 md:grid-cols-4">
+        <div class="ml-auto grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-4">
           <div
             v-for="k in kpis"
             :key="k.label"
@@ -336,7 +336,7 @@ onMounted(async () => {
             <span class="ml-2 text-xs text-gray-400">{{ activeProjects.length }}</span>
             <el-button class="ml-auto" size="small" text @click="go('/project/board')">看板</el-button>
           </div>
-          <div class="grid grid-cols-1 gap-1.5 md:grid-cols-2">
+          <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
             <div
               v-for="p in activeProjects"
               :key="p.id"
