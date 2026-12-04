@@ -585,6 +585,7 @@ ENTITY_MODEL = {
 )
 def export_csv(
     entity: str,
+    only_work: bool = Query(True, description="日常记录是否排除纯休息行（与页面统计口径一致）"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -596,6 +597,9 @@ def export_csv(
     if not is_superuser(current_user, db) and hasattr(model, "user_id"):
         q = q.filter(model.user_id == current_user.id)
     rows = q.order_by(model.id).all()
+    # 日常记录默认排除纯休息行，避免「导出行数比页面统计多」
+    if entity == "daily" and only_work:
+        rows = [r for r in rows if not is_rest_only(r)]
     cols = [c.name for c in model.__table__.columns]
 
     buf = io.StringIO()
