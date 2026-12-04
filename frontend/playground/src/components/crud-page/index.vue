@@ -9,6 +9,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'v
 import { ElMessage, ElMessageBox } from 'element-plus';
 
 import { useAccess } from '@vben/access';
+import { useAccessStore } from '@vben/stores';
 
 import { bizApi } from '#/api/biz';
 import AttachmentField from '#/components/attachment-field/index.vue';
@@ -540,8 +541,10 @@ function scheduleVerify() {
 
 function scheduleSync() {
   if (muting) return;
+  dirtyPending = true;
+  markSave('dirty');
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(syncFromSheet, 500);
+  syncTimer = setTimeout(syncFromSheet, 150);
 }
 
 /** 当前选区所在列区间（0 基，含隐藏 ID 列）：用于判断「是不是用户真的清空了这一格」 */
@@ -584,8 +587,133 @@ function normalizeCellValue(raw: any, type?: string): any {
   return trimmed;
 }
 
-async function syncFromSheet() {
+/**
+ * 兜底落库：只把「表格里有值且和内存不一致」的单元格 PUT 上去。
+ * 不删行、不建档、不弹提示、不 reload —— 纯粹防止某些编辑（例如数据验证下拉、
+ * 输入法直接提交）没有触发 SheetValueChanged 而丢改动。
+ */
+/** 收集「表格里有值、内存里还没有」的改动（纯读，不改状态） */
+function collectDirtyChanges(): Array<{ id: number; body: Record<string, any> }> {
+  const out: Array<{ id: number; body: Record<string, any> }> = [];
+  if (!univerAPI) return out;
+  const fields = tableFields.value;
+  let values: any[][] = [];
+  try {
+    const wb = univerAPI.getActiveWorkbook?.();
+    const ws = wb?.getActiveSheet?.();
+    if (!ws) return out;
+    const maxRows2 = Number(ws.getMaxRows?.() || 100000);
+    const wantRows = Math.min(rows.value.length + 2, Math.max(maxRows2, 1));
+    const maxCols2 = Number(ws.getMaxColumns?.() || 1000);
+    const wantCols = Math.min(fields.length + 1, Math.max(maxCols2, 1));
+    values = ws.getRange(0, 0, wantRows, wantCols).getValues() || [];
+  } catch {
+    return out;
+  }
+  const byId = new Map<number, any>();
+  rows.value.forEach((r: any) => {
+    if (r?.id) byId.set(Number(r.id), r);
+  });
+  for (let i = 1; i < values.length; i += 1) {
+    const line = values[i] || [];
+    const idRaw = line[0];
+    const id = idRaw === '' || idRaw === null || idRaw === undefined ? null : Number(idRaw);
+    const record = id ? byId.get(id) : null;
+    if (!record) continue;
+    const body: Record<string, any> = {};
+    fields.forEach((f: any, c: number) => {
+      if (f.readonly) return;
+      const v = normalizeCellValue(line[c + 1], f.type);
+      if (v === INVALID_CELL) return;
+      const old = record[f.key] === null || record[f.key] === undefined ? '' : String(record[f.key]);
+      const nv = v === null ? '' : String(v);
+      if (nv === '' || old === nv) return;
+      body[f.key] = v;
+    });
+    if (Object.keys(body).length) out.push({ id: Number(record.id), body });
+  }
+  return out;
+}
+
+async function flushDirtyCells() {
   if (!univerAPI || muting) return;
+  const fields = tableFields.value;
+  let values: any[][] = [];
+  try {
+    const wb = univerAPI.getActiveWorkbook?.();
+    const ws = wb?.getActiveSheet?.();
+    if (!ws) return;
+    const maxRows2 = Number(ws.getMaxRows?.() || 100000);
+    const wantRows = Math.min(rows.value.length + 2, Math.max(maxRows2, 1));
+    const maxCols2 = Number(ws.getMaxColumns?.() || 1000);
+    const wantCols = Math.min(fields.length + 1, Math.max(maxCols2, 1));
+    values = ws.getRange(0, 0, wantRows, wantCols).getValues() || [];
+  } catch {
+    return;
+  }
+  const byId = new Map<number, any>();
+  rows.value.forEach((r: any) => {
+    if (r?.id) byId.set(Number(r.id), r);
+  });
+  for (let i = 1; i < values.length; i += 1) {
+    const line = values[i] || [];
+    const idRaw = line[0];
+    const id = idRaw === '' || idRaw === null || idRaw === undefined ? null : Number(idRaw);
+    const record = id ? byId.get(id) : null;
+    if (!record) continue;
+    const body: Record<string, any> = {};
+    const changed: Array<{ key: string; prev: any }> = [];
+    fields.forEach((f: any, c: number) => {
+      if (f.readonly) return;
+      const v = normalizeCellValue(line[c + 1], f.type);
+      if (v === INVALID_CELL) return;
+      const old = record[f.key] === null || record[f.key] === undefined ? '' : String(record[f.key]);
+      const nv = v === null ? '' : String(v);
+      // 只处理「表格填了值」的情况；表格为空一律当成渲染/清空残留，不动数据库
+      if (nv === '' || old === nv) return;
+      body[f.key] = v;
+      changed.push({ key: f.key, prev: record[f.key] });
+    });
+    if (Object.keys(body).length) {
+      pendingSaves += 1;
+      try {
+        markSave('saving');
+        await bizApi.update(props.prefix, props.entity, record.id, body);
+        console.info('[grid] flush PUT ok', record.id);
+        changed.forEach((c) => {
+          record[c.key] = body[c.key];
+        });
+        markSave('saved');
+        dirtyPending = false;
+      } catch (e) {
+        // 失败不回写内存，下一轮仍会重试；状态标红让调用方知道没成功
+        markSave('error');
+        console.warn('[grid] 兜底保存失败', e);
+      }
+    }
+  }
+}
+
+async function syncFromSheet() {
+  try {
+    await syncFromSheetInner();
+  } finally {
+    if (saveState.value === 'dirty' || saveState.value === 'saving') {
+      markSave(pendingSaves > 0 ? 'saving' : 'saved');
+    }
+    dirtyPending = false;
+  }
+}
+
+async function syncFromSheetInner() {
+  if (!univerAPI) return;
+  if (muting) {
+    // 正在重绘/回写单元格，稍后重试，避免这次编辑被丢掉
+    window.setTimeout(() => { syncFromSheet(); }, 300);
+    return;
+  }
+  dirtyPending = false;
+  console.info('[grid] syncFromSheet start');
   const fields = tableFields.value;
   let values: any[][] = [];
   let wsRef: any = null;
@@ -661,6 +789,7 @@ async function syncFromSheet() {
       seen.add(id);
       if (!canUpdate.value) continue;
       const body: Record<string, any> = {};
+      const changed: Array<{ key: string; prev: any }> = [];
       const skipped: string[] = [];
       fields.forEach((f, c) => {
         const raw = line[c + 1];
@@ -694,7 +823,7 @@ async function syncFromSheet() {
             return;
           }
           body[f.key] = v;
-          record[f.key] = v;
+          changed.push({ key: f.key, prev: record[f.key] });
         }
       });
       if (skipped.length) {
@@ -704,15 +833,27 @@ async function syncFromSheet() {
         const auto = REST_HOURS[String(body.rest_type || '').trim()];
         if (auto !== undefined && Number(record.rest_hours ?? 0) !== auto) {
           body.rest_hours = auto;
-          record.rest_hours = auto;
+          changed.push({ key: 'rest_hours', prev: record.rest_hours });
         }
       }
       if (Object.keys(body).length) {
+        pendingSaves += 1;
         try {
+          markSave('saving');
+          console.info('[grid] PUT', props.entity, record.id, body);
           await bizApi.update(props.prefix, props.entity, record.id, body);
+          console.info('[grid] PUT ok', record.id);
+          // 只有服务端确认成功才把新值写回内存（否则下次比较会误判为"已保存"）
+          changed.forEach((c) => {
+            record[c.key] = body[c.key];
+          });
+          markSave('saved');
           changedAny[String(record.id)] = body;
         } catch (e: any) {
+          markSave('error');
           ElMessage.error(e?.response?.data?.message || '保存失败');
+        } finally {
+          pendingSaves = Math.max(0, pendingSaves - 1);
         }
       }
     }
@@ -773,6 +914,11 @@ async function syncFromSheet() {
       }, delay);
     };
     trySort(1200);
+  }
+
+  // 收尾：无论这次有没有真正写库，状态都要收敛，别让界面一直停在「待保存…」
+  if (saveState.value === 'dirty' || saveState.value === 'saving') {
+    markSave(pendingSaves > 0 ? 'saving' : 'saved');
   }
 }
 
@@ -915,6 +1061,7 @@ function bindEvents() {
   try {
     univerAPI.addEvent(univerAPI.Event.SheetValueChanged, () => {
       editCols = currentEditCols();
+      editingOpen = false;
       // 用户又在编辑：取消还没执行的「保存后重排」，避免重渲染把这次编辑冲掉
       if (sortTimer) {
         clearTimeout(sortTimer);
@@ -922,6 +1069,25 @@ function bindEvents() {
       }
       scheduleSync();
     });
+    // 记录编辑态：还在编辑格子里就刷新页面，值根本没提交，必须拦一下
+    try {
+      univerAPI.addEvent(univerAPI.Event.SheetEditStarted, () => {
+        editingOpen = true;
+      });
+      univerAPI.addEvent(univerAPI.Event.SheetEditEnded, () => {
+        editingOpen = false;
+        // 退出编辑（失焦/回车）立刻落库，不等防抖，避免用户马上刷新导致丢改动
+        if (dirtyPending) {
+          window.setTimeout(() => {
+            syncFromSheet();
+          }, 0);
+          // 再排一次兜底：万一立即调用被 muting 挡回，150ms 后还会再试
+          scheduleSync();
+        }
+      });
+    } catch {
+      /* 老版本 Univer 没有这两个事件，忽略 */
+    }
     univerAPI.addEvent(univerAPI.Event.SelectionChanged, () => {
       scheduleVerify();
       // 列宽拖拽没有专门事件：选中/点击变化时顺便对比并节流保存
@@ -1811,12 +1977,77 @@ function tableFocused(): boolean {
 }
 
 let pollTimer: any = null;
+/** 单元格是否处于编辑态（用于离开页面前保护） */
+let editingOpen = false;
+/** 正在飞行中的保存请求数 */
+let pendingSaves = 0;
+let dirtyPending = false;
+/** 保存状态：idle 无改动 / dirty 待保存 / saving 保存中 / saved 已保存 / error 失败 */
+const saveState = ref<'idle' | 'dirty' | 'saving' | 'saved' | 'error'>('idle');
+const lastSaveAt = ref('');
+function markSave(state: 'idle' | 'dirty' | 'saving' | 'saved' | 'error') {
+  saveState.value = state;
+  if (state === 'saved') {
+    const d = new Date();
+    const p2 = (n: number) => (n < 10 ? '0' + n : String(n));
+    lastSaveAt.value = p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds());
+  }
+  // 便于排查：控制台会打印每一步
+  console.info('[grid] saveState =', state, new Date().toLocaleTimeString());
+}
+
+/** 切走窗口（切标签页/切应用）时立刻落库，避免用户回来就刷新导致丢改动 */
+function onWindowBlur() {
+  if (dirtyPending) {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    syncFromSheet();
+  }
+}
+
+function onBeforeUnload(e: BeforeUnloadEvent) {
+  // 页面正在卸载：用 keepalive 请求把「表格里有值但内存没同步」的改动最后发一次，
+  // 这条路径不依赖防抖/事件，刷新也不会丢（keepalive 保证请求在卸载后继续）
+  try {
+    const list = collectDirtyChanges();
+    if (list.length) {
+      const token = (useAccessStore() as any)?.accessToken || localStorage.getItem('accessToken') || '';
+      list.forEach((item) => {
+        try {
+          fetch(`/api/v1/${props.prefix}/${props.entity}/${item.id}`, {
+            method: 'PUT',
+            keepalive: true,
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify(item.body),
+          });
+          console.info('[grid] unload PUT', item.id, item.body);
+        } catch {
+          /* ignore */
+        }
+      });
+    }
+  } catch {
+    /* ignore */
+  }
+  if (editingOpen || pendingSaves > 0 || dirtyPending) {
+    e.preventDefault();
+    // 有未提交的编辑 / 未完成的保存：让浏览器弹「确定离开？」给用户一次机会
+    e.returnValue = '还有改动没有保存完成，确定离开吗？';
+    return e.returnValue;
+  }
+  return undefined;
+}
 
 onMounted(async () => {
   calcHeight();
   await initUniver();
   await load();
   window.addEventListener('resize', onResize);
+  window.addEventListener('beforeunload', onBeforeUnload);
+  window.addEventListener('blur', onWindowBlur);
   // 兜底：每 5 秒核对一次行数，防止右键删行没有事件可捕获。
   // 页面隐藏或表格无焦点时直接跳过，避免在别的页面/后台标签页里白跑 verifyRows。
   clearInterval(pollTimer);
@@ -1825,7 +2056,10 @@ onMounted(async () => {
     verifyRows();
     // 每 5 秒对比一次列宽（拖拽后没有专门的列宽事件），有变化才节流落盘
     persistColumnWidths();
-  }, 5000);
+    // 兜底：某些编辑（数据验证下拉、输入法直接提交）不会触发 SheetValueChanged，
+    // 这里把「表格有值但内存没同步」的单元格补一次 PUT，避免刷新后丢失
+    flushDirtyCells();
+  }, 1000);
 });
 
 onBeforeUnmount(() => {
@@ -1837,6 +2071,8 @@ onBeforeUnmount(() => {
   persistColumnWidths(true);
   clearTimeout(widthsTimer);
   window.removeEventListener('resize', onResize);
+  window.removeEventListener('beforeunload', onBeforeUnload);
+  window.removeEventListener('blur', onWindowBlur);
 });
 </script>
 
@@ -1910,6 +2146,33 @@ onBeforeUnmount(() => {
       </el-form-item>
 
       <el-form-item class="float-right">
+        <span
+          class="mr-2 inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs"
+          :class="{
+            'bg-gray-100 text-gray-500': saveState === 'idle',
+            'bg-amber-50 text-amber-700': saveState === 'dirty',
+            'bg-blue-50 text-blue-700': saveState === 'saving',
+            'bg-emerald-50 text-emerald-700': saveState === 'saved',
+            'bg-rose-50 text-rose-700': saveState === 'error',
+          }"
+          :title="saveState === 'saved' ? `最近保存：${lastSaveAt}` : '编辑后会自动保存到数据库'"
+        >
+          <span
+            class="inline-block h-1.5 w-1.5 rounded-full"
+            :class="{
+              'bg-gray-400': saveState === 'idle',
+              'bg-amber-500': saveState === 'dirty',
+              'bg-blue-500': saveState === 'saving',
+              'bg-emerald-500': saveState === 'saved',
+              'bg-rose-500': saveState === 'error',
+            }"
+          />
+          <template v-if="saveState === 'idle'">已同步</template>
+          <template v-else-if="saveState === 'dirty'">待保存…</template>
+          <template v-else-if="saveState === 'saving'">保存中…</template>
+          <template v-else-if="saveState === 'saved'">已保存 {{ lastSaveAt }}</template>
+          <template v-else>保存失败</template>
+        </span>
         <el-button v-if="canCreate" type="primary" @click="addRow">+ 新增一行</el-button>
         <el-button v-if="canDelete" type="danger" plain @click="deleteSelectedRows">删除选中行</el-button>
         <el-button @click="fitWidth">列宽自适应</el-button>
