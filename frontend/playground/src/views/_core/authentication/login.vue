@@ -134,7 +134,8 @@ async function handleCancelChangePassword() {
 </script>
 
 <template>
-  <AuthenticationLogin
+  <div class="w-full">
+    <AuthenticationLogin
     ref="loginRef"
     :form-schema="formSchema"
     :loading="authStore.loginLoading"
@@ -228,4 +229,5 @@ async function handleCancelChangePassword() {
       </el-button>
     </template>
   </el-dialog>
+  </div>
 </template>
