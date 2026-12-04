@@ -828,7 +828,10 @@ onBeforeUnmount(() => {
             <el-select v-model="activeConn" size="small" placeholder="选择连接" @change="loadTables">
               <el-option v-for="c in conns" :key="c.id" :label="c.name" :value="c.id" />
             </el-select>
-            <div class="min-h-0 flex-1 overflow-auto rounded border border-gray-200 dark:border-gray-700">
+            <div
+              class="min-h-0 flex-1 overflow-y-auto rounded border border-gray-200 dark:border-gray-700"
+              :style="{ maxHeight: 'calc(100vh - 300px)' }"
+            >
               <div
                 v-for="t in tables"
                 :key="t.schema + '.' + t.name"
@@ -842,7 +845,7 @@ onBeforeUnmount(() => {
               </div>
               <div v-if="!tables.length" class="p-2 text-center text-[11px] text-gray-400">没有表</div>
             </div>
-            <div v-if="activeTable" class="max-h-[200px] overflow-auto rounded border border-gray-200 p-1 dark:border-gray-700">
+            <div v-if="activeTable" class="max-h-[200px] overflow-y-auto rounded border border-gray-200 p-1 dark:border-gray-700">
               <div class="mb-1 px-1 text-[10px] text-gray-400">{{ activeTable }} · 字段（点一下加到 SQL）</div>
               <div
                 v-for="f in tableFields"
