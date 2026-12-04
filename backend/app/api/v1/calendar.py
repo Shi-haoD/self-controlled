@@ -291,6 +291,9 @@ async def update_event(
     row = db.query(BizCalendarEvent).filter(BizCalendarEvent.id == eid).first()
     if not row:
         return fail_response(message="日程不存在", code=4004)
+    # 归属校验：非超级管理员只能改自己的日程
+    if not is_superuser(current_user, db) and (row.username or "") != (current_user.username or ""):
+        return fail_response(message="无权修改他人的日程", code=4003)
     for k in ("title", "start_time", "end_time", "color", "category", "desc"):
         if k in body:
             setattr(row, k, body[k] or None)
@@ -322,6 +325,9 @@ async def delete_event(
     row = db.query(BizCalendarEvent).filter(BizCalendarEvent.id == eid).first()
     if not row:
         return fail_response(message="日程不存在", code=4004)
+    # 归属校验：非超级管理员只能删自己的日程
+    if not is_superuser(current_user, db) and (row.username or "") != (current_user.username or ""):
+        return fail_response(message="无权删除他人的日程", code=4003)
     db.delete(row)
     db.commit()
     return success_response(message="已删除")
@@ -333,17 +339,15 @@ async def due_reminders(
     current_user: User = Depends(get_current_user),
 ):
     now = datetime.now()
-    rows = (
-        db.query(BizCalendarEvent)
-        .filter(
-            BizCalendarEvent.remind_at.isnot(None),
-            BizCalendarEvent.remind_at <= now,
-            BizCalendarEvent.remind_done.is_(False),
-        )
-        .order_by(BizCalendarEvent.remind_at)
-        .limit(20)
-        .all()
+    q = db.query(BizCalendarEvent).filter(
+        BizCalendarEvent.remind_at.isnot(None),
+        BizCalendarEvent.remind_at <= now,
+        BizCalendarEvent.remind_done.is_(False),
     )
+    # 提醒按归属隔离：非超级管理员只看到自己日程的提醒
+    if not is_superuser(current_user, db):
+        q = q.filter(BizCalendarEvent.username == current_user.username)
+    rows = q.order_by(BizCalendarEvent.remind_at).limit(20).all()
     return success_response(
         data=[
             {
@@ -381,17 +385,14 @@ async def upcoming(
     current_user: User = Depends(get_current_user),
 ):
     today = date.today()
-    rows = (
-        db.query(BizCalendarEvent)
-        .filter(
-            BizCalendarEvent.remind_at.isnot(None),
-            BizCalendarEvent.remind_done.is_(False),
-            BizCalendarEvent.event_date >= today,
-        )
-        .order_by(BizCalendarEvent.remind_at)
-        .limit(50)
-        .all()
+    q = db.query(BizCalendarEvent).filter(
+        BizCalendarEvent.remind_at.isnot(None),
+        BizCalendarEvent.remind_done.is_(False),
+        BizCalendarEvent.event_date >= today,
     )
+    if not is_superuser(current_user, db):
+        q = q.filter(BizCalendarEvent.username == current_user.username)
+    rows = q.order_by(BizCalendarEvent.remind_at).limit(50).all()
     return success_response(
         data=[
             {
