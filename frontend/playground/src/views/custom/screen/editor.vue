@@ -178,6 +178,19 @@ const canRedo = computed(() => future.value.length > 0);
 /* ---------------- 图层 ---------------- */
 const layersOpen = ref(true);
 const layers = computed(() => [...widgets.value].reverse()); // 顶层在上
+/** 图层重命名：双击名称进入编辑，回车/失焦提交 */
+const renameId = ref('');
+function startRename(w: W) {
+  renameId.value = w.id;
+}
+function commitRename(w: W, ev: Event) {
+  const el = ev.target as HTMLInputElement | null;
+  const next = (el?.value || '').trim();
+  renameId.value = '';
+  if (!next || next === w.title) return;
+  w.title = next;
+  pushHistory();
+}
 function toggleLock(w: W) {
   w.locked = !w.locked;
   pushHistory();
@@ -1287,7 +1300,23 @@ onBeforeUnmount(() => {
               @click="select(w)"
             >
               <span class="opacity-60">{{ TYPES.find((t) => t.type === w.type)?.icon || '▫' }}</span>
-              <span class="truncate" :class="w.hidden ? 'line-through opacity-50' : ''">{{ w.title || w.type }}</span>
+              <input
+                v-if="renameId === w.id"
+                :value="w.title"
+                class="w-full min-w-0 rounded border px-1 text-[11px] dark:border-gray-600 dark:bg-gray-800"
+                @click.stop
+                @keyup.enter="(e) => commitRename(w, e)"
+                @blur="(e) => commitRename(w, e)"
+                @keyup.esc="renameId = ''"
+              />
+              <span
+                v-else
+                class="truncate"
+                :class="w.hidden ? 'line-through opacity-50' : ''"
+                :title="w.title || w.type"
+                @dblclick.stop="startRename(w)"
+                >{{ w.title || w.type }}</span
+              >
               <span class="ml-auto flex shrink-0 items-center gap-0.5 opacity-0 group-hover:opacity-100">
                 <button :title="w.locked ? '解锁' : '锁定'" @click.stop="toggleLock(w)">{{ w.locked ? '🔒' : '🔓' }}</button>
                 <button :title="w.hidden ? '显示' : '隐藏'" @click.stop="toggleHide(w)">{{ w.hidden ? '🚫' : '👁' }}</button>
