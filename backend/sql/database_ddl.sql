@@ -599,13 +599,14 @@ INSERT INTO sys_role (role_name, role_code, role_desc, permissions, data_scope) 
 INSERT INTO sys_user (username, password, real_name, email, dept_id, role_id, status) VALUES
 ('admin', 'CHANGE_ME_ON_FIRST_LOGIN', '系统管理员', 'admin@example.com', 1, 1, 1);
 
--- 插入其他测试用户（密码将在后续脚本中加密）
-INSERT INTO sys_user (username, password, real_name, email, dept_id, role_id, status) VALUES
-('zhangsan', 'zhangsan123', '张三', 'zhangsan@example.com', 1, 2, 1),
-('lisi', 'lisi123', '李四', 'lisi@example.com', 1, 3, 1),
-('wangwu', 'wangwu123', '王五', 'wangwu@example.com', 2, 4, 1),
-('zhaoliu', 'zhaoliu123', '赵六', 'zhaoliu@example.com', 3, 5, 1),
-('sunqi', 'sunqi123', '孙七', 'sunqi@example.com', 1, 6, 1);
+-- 其他测试用户：默认不创建，避免生产环境出现弱口令账号。
+-- 如需本地演示数据，再手动取消下面注释执行：
+-- INSERT INTO sys_user (username, password, real_name, email, dept_id, role_id, status) VALUES
+-- ('zhangsan', 'zhangsan123', '张三', 'zhangsan@example.com', 1, 2, 1),
+-- ('lisi', 'lisi123', '李四', 'lisi@example.com', 1, 3, 1),
+-- ('wangwu', 'wangwu123', '王五', 'wangwu@example.com', 2, 4, 1),
+-- ('zhaoliu', 'zhaoliu123', '赵六', 'zhaoliu@example.com', 3, 5, 1),
+-- ('sunqi', 'sunqi123', '孙七', 'sunqi@example.com', 1, 6, 1);
 
 -- 建议：在首次运行时，通过API或管理界面重置管理员密码
 

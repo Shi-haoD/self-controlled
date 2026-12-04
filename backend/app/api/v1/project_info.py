@@ -21,6 +21,7 @@ from app.models.biz import (
     BizProjectInfo,
 )
 from app.models.user import User
+from app.utils.record_scope import work_record_clause
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -117,8 +118,19 @@ def list_info(
     )
     infos = {i.project_id: i for i in db.query(BizProjectInfo).all()}
 
-    hours = dict(db.query(BizDaily.project, func.sum(BizDaily.actual_hours)).group_by(BizDaily.project).all())
-    records = dict(db.query(BizDaily.project, func.count(BizDaily.id)).group_by(BizDaily.project).all())
+    hours = dict(
+        db.query(BizDaily.project, func.sum(BizDaily.actual_hours))
+        .filter(work_record_clause(BizDaily))
+        .group_by(BizDaily.project)
+        .all()
+    )
+    # 「记录数」口径统一：排除纯休息行（rest_hours > 0 且 content 为空），见 utils/record_scope
+    records = dict(
+        db.query(BizDaily.project, func.count(BizDaily.id))
+        .filter(work_record_clause(BizDaily))
+        .group_by(BizDaily.project)
+        .all()
+    )
     bugs = dict(db.query(BizBug.project_name, func.count(BizBug.id)).group_by(BizBug.project_name).all())
     bugs_open = dict(
         db.query(BizBug.project_name, func.count(BizBug.id))
@@ -249,6 +261,8 @@ def project_detail(
     days = (
         db.query(BizDaily)
         .filter(BizDaily.project == p.name)
+        # 「记录数」口径统一：排除纯休息行，见 utils/record_scope
+        .filter(work_record_clause(BizDaily))
         .order_by(BizDaily.work_date.desc())
         .limit(20)
         .all()
@@ -362,7 +376,10 @@ def delete_info(
     removed_project = False
     if withProject and project:
         used = (
-            db.query(func.count(BizDaily.id)).filter(BizDaily.project == project.name).scalar() or 0
+            db.query(func.count(BizDaily.id))
+            .filter(BizDaily.project == project.name, work_record_clause(BizDaily))
+            .scalar()
+            or 0
         )
         if used:
             db.commit()

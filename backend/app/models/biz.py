@@ -344,6 +344,8 @@ class BizLedger(Base):
     category = Column(String(30), default="缺失功能", comment="类型：缺失功能/功能优化/技术债/已知问题/风险")
     priority = Column(String(20), default="中", comment="紧急度：高/中/低")
     status = Column(String(20), default="待处理", index=True, comment="状态：待处理/进行中/已完成/已搁置")
+    created_by = Column(Integer, comment="创建人ID")
+    created_by_name = Column(String(50), comment="创建人")
     source = Column(String(30), comment="来源：自测/客户反馈/复盘/评审")
     owner = Column(String(50), comment="负责人（旧，单人）")
     owners = Column(Text, comment="负责人ID列表 JSON（多选）")

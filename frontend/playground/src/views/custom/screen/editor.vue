@@ -42,9 +42,6 @@ const LEFTS = [
   { k: 'data', icon: '🗄', label: '数据' },
   { k: 'layer', icon: '🗂', label: '图层' },
 ];
-const filteredTypes = computed(() =>
-  TYPES.filter((t) => !compSearch.value || (t.name || '').includes(compSearch.value)),
-);
 
 type W = any;
 const widgets = ref<W[]>([]);
@@ -177,16 +174,76 @@ function distribute(axis: 'h' | 'v') {
   pushHistory();
 }
 
-/* ---------------- 主题预设 ---------------- */
+/* ---------------- 主题预设（完整一套：背景 / 卡片 / 文字 / 主色 / 调色板） ---------------- */
 const THEMES = [
-  { name: '深蓝科技', mode: 'dark', bg: 'linear-gradient(135deg, #0B1220 0%, #0F172A 55%, #111C33 100%)', accent: '#3B82F6', text: '#E2E8F0' },
-  { name: '暗夜紫', mode: 'dark', bg: 'linear-gradient(135deg, #14061F 0%, #1E1033 60%, #2A1B4A 100%)', accent: '#A855F7', text: '#EDE9FE' },
-  { name: '墨绿', mode: 'dark', bg: 'linear-gradient(135deg, #04160F 0%, #06231A 60%, #0A3126 100%)', accent: '#10B981', text: '#D1FAE5' },
-  { name: '浅色简约', mode: 'light', bg: '#F8FAFC', accent: '#2563EB', text: '#1E293B' },
+  {
+    name: '深蓝科技',
+    mode: 'dark',
+    bg: 'linear-gradient(135deg, #0B1220 0%, #0F172A 55%, #111C33 100%)',
+    panel: 'rgba(15, 23, 42, 0.72)',
+    text: '#E2E8F0',
+    sub: '#94A3B8',
+    accent: '#3B82F6',
+    palette: ['#3B82F6', '#22C55E', '#F59E0B', '#EF4444', '#8B5CF6'],
+  },
+  {
+    name: '暗夜紫',
+    mode: 'dark',
+    bg: 'linear-gradient(135deg, #14061F 0%, #1E1033 60%, #2A1B4A 100%)',
+    panel: 'rgba(30, 16, 51, 0.72)',
+    text: '#EDE9FE',
+    sub: '#A78BFA',
+    accent: '#A855F7',
+    palette: ['#A855F7', '#F472B6', '#60A5FA', '#34D399', '#FBBF24'],
+  },
+  {
+    name: '墨绿',
+    mode: 'dark',
+    bg: 'linear-gradient(135deg, #04160F 0%, #06231A 60%, #0A3126 100%)',
+    panel: 'rgba(6, 35, 26, 0.72)',
+    text: '#D1FAE5',
+    sub: '#6EE7B7',
+    accent: '#10B981',
+    palette: ['#10B981', '#34D399', '#38BDF8', '#A3E635', '#FBBF24'],
+  },
+  {
+    name: '浅色简约',
+    mode: 'light',
+    bg: 'linear-gradient(135deg, #F8FAFC 0%, #FFFFFF 60%, #F1F5F9 100%)',
+    panel: '#FFFFFF',
+    text: '#1E293B',
+    sub: '#64748B',
+    accent: '#2563EB',
+    palette: ['#2563EB', '#16A34A', '#F59E0B', '#DC2626', '#7C3AED'],
+  },
+  {
+    name: '暖阳橙',
+    mode: 'light',
+    bg: 'linear-gradient(135deg, #FFF7ED 0%, #FFFBEB 55%, #FEF3C7 100%)',
+    panel: '#FFFFFF',
+    text: '#7C2D12',
+    sub: '#B45309',
+    accent: '#EA580C',
+    palette: ['#EA580C', '#F59E0B', '#EAB308', '#84CC16', '#DC2626'],
+  },
 ];
+
+/** 老数据没有 themePreset 时使用的默认深色预设 */
+const DEFAULT_PRESET = THEMES[0]!;
+const themePreset = ref<any>({ ...DEFAULT_PRESET });
+
 function applyTheme(t: any) {
-  theme.value = t.mode;
+  theme.value = t.mode === 'light' ? 'light' : 'dark';
   background.value = t.bg;
+  themePreset.value = {
+    name: t.name,
+    bg: t.bg,
+    panel: t.panel,
+    text: t.text,
+    sub: t.sub,
+    accent: t.accent,
+    palette: [...(t.palette || [])],
+  };
   widgets.value.forEach((w) => {
     if (!w.colorLocked) w.color = t.accent;
     w.textColor = t.text;
@@ -204,6 +261,13 @@ const TYPES = [
   { type: 'progress', name: '进度榜', icon: '📶' },
   { type: 'filter', name: '筛选器', icon: '🔎' },
   { type: 'text', name: '文本', icon: '🔤' },
+  { type: 'barStack', name: '堆叠柱', icon: '🧱' },
+  { type: 'barH', name: '横向条', icon: '➖' },
+  { type: 'area', name: '面积图', icon: '🌄' },
+  { type: 'scatter', name: '散点图', icon: '🔵' },
+  { type: 'gauge', name: '仪表盘', icon: '🎛' },
+  { type: 'radar', name: '雷达图', icon: '🕸' },
+  { type: 'word', name: '词云', icon: '🔠' },
 ];
 
 const SIZE: Record<string, { w: number; h: number }> = {
@@ -216,7 +280,19 @@ const SIZE: Record<string, { w: number; h: number }> = {
   progress: { w: 460, h: 300 },
   filter: { w: 320, h: 110 },
   text: { w: 460, h: 110 },
+  barStack: { w: 560, h: 340 },
+  barH: { w: 560, h: 380 },
+  area: { w: 560, h: 340 },
+  scatter: { w: 560, h: 340 },
+  gauge: { w: 420, h: 340 },
+  radar: { w: 460, h: 380 },
+  word: { w: 560, h: 340 },
 };
+
+/** 组件库搜索过滤（依赖 TYPES，需放在 TYPES 之后声明） */
+const filteredTypes = computed(() =>
+  TYPES.filter((t) => !compSearch.value || (t.name || '').includes(compSearch.value)),
+);
 
 const guides = reactive<{ v: number[]; h: number[] }>({ v: [], h: [] });
 
@@ -225,8 +301,9 @@ function uid() {
 }
 
 function defaultSql(type: string) {
-  if (type === 'kpi') return 'select count(*) as 总数 from biz_daily';
+  if (type === 'kpi' || type === 'gauge') return 'select count(*) as 总数 from biz_daily';
   if (type === 'table' || type === 'pivot') return 'select * from biz_daily order by id desc limit 500';
+  if (type === 'word') return 'select project as 项目, count(*) as 条数 from biz_daily group by project order by 条数 desc limit 20';
   return 'select project as 项目, count(*) as 条数 from biz_daily group by project order by 条数 desc limit 8';
 }
 
@@ -317,13 +394,15 @@ function addWidget(type: string) {
     h: size.h,
     conn_id: activeConn.value,
     sql: type === 'text' ? '' : activeTable.value ? `select * from ${activeTable.value} limit 500` : defaultSql(type),
-    color: '#3B82F6',
+    color: themePreset.value?.accent || '#3B82F6',
     fontSize: type === 'kpi' ? 34 : 12,
     dimIndex: 0,
     valIndex: undefined,
     pageSize: 100,
     pivot: { rows: [], cols: [], values: [] },
     echartsOption: '',
+    linkFilter: false,
+    linkedField: '',
   };
   widgets.value.push(w);
   selectedId.value = w.id;
@@ -342,9 +421,47 @@ function changeType(w: W, type: string) {
   pushHistory();
 }
 
+/** ECharts 快捷覆盖模板（按组件类型，一键填入 echartsOption） */
+const ECHARTS_PRESETS: Record<string, string> = {
+  bar: '{"series":[{"barWidth":14,"itemStyle":{"borderRadius":[4,4,0,0]}}],"grid":{"left":48,"right":16,"bottom":32}}',
+  barStack: '{"series":[{"stack":"total","barWidth":18}],"grid":{"left":48,"right":16,"bottom":32}}',
+  barH: '{"series":[{"barWidth":14,"itemStyle":{"borderRadius":[0,4,4,0]}}],"grid":{"left":70,"right":20}}',
+  line: '{"series":[{"symbol":"circle","symbolSize":6,"smooth":true}]}',
+  area: '{"series":[{"stack":"total","smooth":true,"symbol":"none","areaStyle":{"opacity":0.35}}]}',
+  scatter: '{"series":[{"symbolSize":10}]}',
+  gauge: '{"series":[{"startAngle":210,"endAngle":-30,"progress":{"show":true},"axisLine":{"lineStyle":{"width":12}}}]}',
+  radar: '{"radar":{"splitNumber":4,"axisName":{"fontSize":10}}}',
+  pie: '{"series":[{"radius":["45%","70%"]}]}',
+};
+
+function applyEchartsPreset() {
+  const w = selected.value;
+  if (!w) return;
+  const t = ECHARTS_PRESETS[w.type];
+  if (t) w.echartsOption = t;
+}
+
 function select(w: W) {
   selectedId.value = w.id;
   if (w.conn_id) activeConn.value = w.conn_id;
+}
+
+/* ---------------- 图表联动（点图筛选其它图） ---------------- */
+const linkValue = ref('');
+
+/** 联动的默认字段：原维度列（dimField），否则第一列 */
+function defaultLinkedField(w: W) {
+  const cols: string[] = dataMap[w.id]?.columns || [];
+  return cols[Number(w.dimIndex ?? 0)] || cols[0] || '';
+}
+
+function onWidgetPick(w: W, name: string) {
+  if (!w?.linkFilter || !name) return;
+  linkValue.value = linkValue.value === name ? '' : name;
+}
+
+function clearLink() {
+  linkValue.value = '';
 }
 
 function removeWidget(w: W) {
@@ -457,6 +574,9 @@ async function runWidget(w: W) {
     const res: any = await screenApi.runSql({ conn_id: w.conn_id, sql: w.sql, limit: 2000 });
     dataMap[w.id] = res;
     w.sqlError = '';
+    // 联动字段默认值：原维度列（dimField），没有维度列时取第一列
+    const cols: string[] = res?.columns || [];
+    if (!w.linkedField && cols.length) w.linkedField = cols[Number(w.dimIndex ?? 0)] || cols[0];
   } catch (e: any) {
     w.sqlError = e?.response?.data?.message || e?.message || '查询失败';
     dataMap[w.id] = { columns: [], rows: [], error: w.sqlError };
@@ -477,7 +597,13 @@ async function save() {
       kind: kind.value,
       width: canvasW.value,
       height: canvasH.value,
-      spec: { widgets: widgets.value, theme: theme.value, background: background.value || undefined, showGrid: showGrid.value },
+      spec: {
+        widgets: widgets.value,
+        theme: theme.value,
+        themePreset: themePreset.value,
+        background: background.value || undefined,
+        showGrid: showGrid.value,
+      },
     };
     if (isNew.value) {
       const r: any = await screenApi.create(payload);
@@ -544,6 +670,8 @@ async function load() {
       const spec = r.spec || {};
       widgets.value = (spec.widgets || []).map((w: any) => ({ ...w }));
       theme.value = spec.theme || (kind.value === 'screen' ? 'dark' : 'light');
+      // 老数据没有 themePreset 时用默认深色预设（向后兼容）
+      themePreset.value = spec.themePreset ? { ...DEFAULT_PRESET, ...spec.themePreset } : { ...DEFAULT_PRESET };
       background.value = spec.background || '';
       showGrid.value = spec.showGrid !== false;
       mountedMenuId.value = r.menu_id || null;
@@ -558,6 +686,7 @@ async function load() {
       canvasW.value = kind.value === 'screen' ? 1920 : 1200;
       canvasH.value = kind.value === 'screen' ? 1080 : 900;
       theme.value = kind.value === 'screen' ? 'dark' : 'light';
+      themePreset.value = { ...(kind.value === 'screen' ? DEFAULT_PRESET : THEMES[3]!) };
     }
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.message || e?.message || '加载失败');
@@ -741,6 +870,9 @@ onBeforeUnmount(() => {
       <el-input v-model="title" size="small" style="width: 200px" placeholder="名称" />
       <el-tag size="small" :type="kind === 'screen' ? 'primary' : 'success'">{{ kind === 'screen' ? '大屏' : '报表' }}</el-tag>
       <span class="text-xs text-gray-400">{{ canvasW }}×{{ canvasH }}</span>
+      <el-tag v-if="linkValue" size="small" type="warning" closable @close="clearLink">
+        联动：{{ linkValue }}
+      </el-tag>
       <div class="ml-auto flex flex-wrap items-center gap-1.5">
         <el-tooltip content="撤销 (Ctrl+Z)" placement="bottom">
           <el-button size="small" :disabled="!canUndo" @click="undo">↶</el-button>
@@ -768,8 +900,24 @@ onBeforeUnmount(() => {
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item v-for="t in THEMES" :key="t.name" @click="applyTheme(t)">
-                <span class="mr-1 inline-block h-3 w-3 rounded-sm align-middle" :style="{ background: t.bg }"></span>
-                {{ t.name }}
+                <span class="mr-1.5 inline-flex items-center gap-0.5 align-middle">
+                  <span
+                    class="inline-block h-3 w-3 rounded-sm border border-black/10 dark:border-white/20"
+                    :style="{ background: t.bg }"
+                    title="背景"
+                  ></span>
+                  <span
+                    class="inline-block h-3 w-3 rounded-sm border border-black/10 dark:border-white/20"
+                    :style="{ background: t.panel }"
+                    title="卡片"
+                  ></span>
+                  <span
+                    class="inline-block h-3 w-3 rounded-sm border border-black/10 dark:border-white/20"
+                    :style="{ background: t.accent }"
+                    title="主色"
+                  ></span>
+                </span>
+                <span class="align-middle">{{ t.name }}</span>
               </el-dropdown-item>
             </el-dropdown-menu>
           </template>
@@ -946,7 +1094,7 @@ onBeforeUnmount(() => {
                 top: `${w.y}px`,
                 width: `${w.w}px`,
                 height: `${w.h}px`,
-                background: theme === 'dark' ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.9)',
+                background: themePreset.panel || (theme === 'dark' ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.9)'),
                 cursor: w.locked ? 'not-allowed' : 'default',
               }"
               @click.stop="select(w)"
@@ -996,7 +1144,14 @@ onBeforeUnmount(() => {
                 </span>
               </div>
               <div class="absolute inset-x-0 bottom-0 top-6 overflow-hidden">
-                <WidgetRenderer :widget="w" :data="dataMap[w.id]" :dark="theme === 'dark'" />
+                <WidgetRenderer
+                  :widget="w"
+                  :data="dataMap[w.id]"
+                  :dark="theme === 'dark'"
+                  :theme-preset="themePreset"
+                  :link-value="w.linkFilter ? '' : linkValue"
+                  @pick="(n) => onWidgetPick(w, n)"
+                />
               </div>
               <div
                 v-if="!w.locked"
@@ -1092,7 +1247,10 @@ onBeforeUnmount(() => {
                     <el-input v-model="selected.unit" size="small" placeholder="h / 条" />
                   </el-form-item>
                 </div>
-                <div v-if="['bar', 'line', 'pie', 'progress'].includes(selected.type)" class="grid grid-cols-2 gap-1">
+                <div
+                  v-if="['bar', 'barStack', 'barH', 'line', 'area', 'pie', 'scatter', 'gauge', 'radar', 'word', 'progress'].includes(selected.type)"
+                  class="grid grid-cols-2 gap-1"
+                >
                   <el-form-item label="维度列">
                     <el-select v-model="selected.dimIndex" size="small">
                       <el-option v-for="(c, i) in dataMap[selected.id]?.columns || []" :key="c" :label="c" :value="i" />
@@ -1150,12 +1308,36 @@ onBeforeUnmount(() => {
                 <el-form-item label="标题字号">
                   <el-input-number v-model="selected.titleSize" :min="10" :max="48" size="small" controls-position="right" />
                 </el-form-item>
+                <el-divider class="!my-2" />
+                <el-form-item label="作为联动筛选器">
+                  <div class="flex w-full items-center gap-2">
+                    <el-switch v-model="selected.linkFilter" size="small" />
+                    <span class="text-[11px] text-gray-400">点击该项即筛选其它组件</span>
+                  </div>
+                </el-form-item>
+                <el-form-item label="联动字段">
+                  <el-input
+                    v-model="selected.linkedField"
+                    size="small"
+                    :placeholder="defaultLinkedField(selected) || '默认取维度列 / 第一列'"
+                  />
+                </el-form-item>
+                <div class="mb-2 rounded bg-gray-50 p-2 text-[11px] leading-4 text-gray-500 dark:bg-gray-800">
+                  联动值：<span class="font-medium text-amber-600">{{ linkValue || '未选择' }}</span>
+                  <el-button v-if="linkValue" link size="small" type="primary" @click="clearLink">清除</el-button>
+                  <div class="mt-0.5">其它组件只保留「联动字段 = 联动值」的行；字段不存在时不做过滤。</div>
+                </div>
               </template>
 
               <!-- ECharts -->
               <template v-else>
                 <div class="mb-1 text-[11px] text-gray-500">
                   可覆盖任意 ECharts option（JSON），例如 series / xAxis / grid / legend / tooltip
+                </div>
+                <div class="mb-1">
+                  <el-button size="small" plain :disabled="!ECHARTS_PRESETS[selected.type]" @click="applyEchartsPreset">
+                    一键填入「{{ selected.type }}」推荐样式
+                  </el-button>
                 </div>
                 <el-input
                   v-model="selected.echartsOption"

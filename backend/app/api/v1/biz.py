@@ -116,14 +116,19 @@ def _ensure(db: Session, user: User, code: str):
 def _can_operate(db: Session, user: User, obj) -> bool:
     """非管理员操作单条记录时的归属校验。
 
-    优先按 user_id 判断；历史数据可能 user_id 为空，退回 user_name / username。
-    没有归属字段的共享实体（如工作台账）不做限制。
+    优先按 created_by 判断（工作台账等后有创建人的实体）：创建人可以操作，
+    created_by 为空的历史数据也放行；其余实体依次退回 user_id / user_name / username。
+    没有归属字段的共享实体不做限制。
     """
     if is_superuser(user, db):
         return True
     # 系统用户由 system.user.* 权限控制，不能按「只能操作本人账号」处理
     if isinstance(obj, User):
         return True
+    # created_by 优先：历史数据为空时保持可操作，避免升级后旧台账全部锁死
+    if hasattr(obj, "created_by"):
+        created_by = getattr(obj, "created_by", None)
+        return created_by is None or created_by == user.id
     uid = getattr(obj, "user_id", None)
     if uid is not None:
         return uid == user.id
@@ -522,6 +527,11 @@ def _register(prefix: str, entities: Dict[str, Tuple], tag: str):
             obj.diff_hours = round((obj.actual_hours or 0) - (obj.plan_hours or 0), 2)
         if model is BizStudy and not obj.user_id:
             obj.user_id = current_user.id
+        # 台账：记录创建人，供 _can_operate 做越权判断（服务端写入，忽略前端传值）
+        if hasattr(model, "created_by"):
+            obj.created_by = current_user.id
+        if hasattr(model, "created_by_name"):
+            obj.created_by_name = current_user.real_name or current_user.username
 
         try:
             db.add(obj)

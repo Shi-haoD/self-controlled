@@ -31,6 +31,7 @@ from app.core.deps import get_current_user, get_db
 from app.core.perms import require_perm
 from app.models.biz import BizDaily, BizPlan
 from app.models.user import User
+from app.utils.record_scope import work_record_clause
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -110,12 +111,14 @@ TASK_TTL = 3600
 TASK_MAX = 200
 
 
-def _new_task(mode: str, fmt: str) -> str:
+def _new_task(mode: str, fmt: str, user_id: int = None, username: str = None) -> str:
     tid = uuid.uuid4().hex[:12]
     AI_TASKS[tid] = {
         "id": tid,
         "mode": mode,
         "format": fmt or "md",
+        "user_id": user_id,
+        "username": username or "",
         "status": "running",
         "steps": [],
         "content": "",
@@ -171,7 +174,12 @@ def _wecom_build(db: Session, user: User) -> Dict[str, Any]:
     is_admin = (user.username or "") == "admin"
 
     def fetch(a: date, b: date):
-        q = db.query(BizDaily).filter(BizDaily.work_date >= a, BizDaily.work_date <= b)
+        q = db.query(BizDaily).filter(
+            BizDaily.work_date >= a,
+            BizDaily.work_date <= b,
+            # 「记录」口径统一：排除纯休息行（rest_hours > 0 且 content 为空）
+            work_record_clause(BizDaily),
+        )
         if not is_admin:
             q = q.filter(BizDaily.user_id == user.id)
         return [r for r in q.all() if (r.content or "").strip() and not _is_learning(r)]
@@ -180,7 +188,11 @@ def _wecom_build(db: Session, user: User) -> Dict[str, Any]:
     if len(rows) < 2:
         last_day = (
             db.query(func.max(BizDaily.work_date))
-            .filter(BizDaily.content.isnot(None), BizDaily.content != "")
+            .filter(
+                BizDaily.content.isnot(None),
+                BizDaily.content != "",
+                work_record_clause(BizDaily),
+            )
             .scalar()
         )
         if last_day:
@@ -983,7 +995,7 @@ async def task_start(
 ):
     mode = (body.get("mode") or "report").lower()
     fmt = (body.get("format") or "md").lower()
-    tid = _new_task(mode, fmt)
+    tid = _new_task(mode, fmt, current_user.id, current_user.username or "")
     if mode == 'wecom':
         runner = _run_wecom_task
     elif mode == 'ppt':
@@ -999,6 +1011,11 @@ async def task_get(tid: str, current_user: User = Depends(get_current_user)):
     t = AI_TASKS.get(tid)
     if not t:
         return success_response(data={"status": "missing", "steps": []}, message="任务不存在或已过期")
+    # 任务按用户隔离：管理员（username=admin，与 dataset.py 口径一致）可查看全部
+    is_admin = (current_user.username or "") == "admin"
+    owner_id = t.get("user_id")
+    if owner_id and not is_admin and owner_id != current_user.id:
+        return fail_response(message="无权查看该任务", code=4003)
     return success_response(
         data={
             "id": t["id"],
