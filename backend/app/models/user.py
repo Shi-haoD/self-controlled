@@ -17,6 +17,7 @@ class User(Base):
     position = Column(String(100), comment="职位")
     role_id = Column(Integer, ForeignKey("sys_role.id"), comment="角色ID")
     status = Column(SmallInteger, default=1, comment="账号状态：1-启用，0-禁用")
+    must_change_password = Column(Boolean, default=False, comment="首次登录需改密")
     last_login = Column(DateTime, comment="最后登录时间")
     create_time = Column(DateTime, default=datetime.utcnow, comment="创建时间")
     update_time = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, comment="更新时间")

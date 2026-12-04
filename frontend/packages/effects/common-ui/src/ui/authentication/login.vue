@@ -110,6 +110,9 @@ defineExpose({
 
     <Form />
 
+    <!-- 自定义扩展区：例如「忘记密码？」入口（默认无内容，不影响其他应用） -->
+    <slot name="form-extra"></slot>
+
     <div
       v-if="showRememberMe || showForgetPassword"
       class="mb-6 flex justify-between"

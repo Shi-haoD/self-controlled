@@ -49,12 +49,15 @@ class UserCRUD(BaseCRUD[User]):
 
         # 构建数据库对象
         # 注意：数据库表中没有role和is_active字段，使用role_id关联角色表
+        role_id = 1 if (obj_in.role or "").strip() == "admin" else 2
         db_obj = User(
             username=obj_in.username,
             password=hashed_pwd,
             real_name=obj_in.real_name or obj_in.username,
             # 只有显式传 admin 才是管理员；其余（None/空串/任意值）一律普通员工(2)
-            role_id=1 if (obj_in.role or "").strip() == "admin" else 2
+            role_id=role_id,
+            # 非管理员新建用户首次登录必须改密；admin 自身保持 False
+            must_change_password=(role_id != 1),
         )
 
         try:

@@ -5,10 +5,10 @@ from datetime import timedelta
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.core.deps import get_db, get_current_user
-from app.core.security import create_access_token
+from app.core.security import create_access_token, get_password_hash, verify_password
 from app.crud.user import user_crud
 from app.schemas.auth import (
-    LoginRequest, LoginResponse,
+    LoginRequest, LoginResponse, ChangePasswordRequest,
     UserRegisterRequest, UserRegisterResponse, RefreshTokenResponse
 )
 from app.utils.response import success_response, fail_response
@@ -37,7 +37,11 @@ def login(
     )
     logger.info(f"登录成功：用户 -> {req.username}")
     return success_response(
-        data=LoginResponse(accessToken=access_token).model_dump(),
+        data=LoginResponse(
+            accessToken=access_token,
+            # 首次登录 / 管理员重置密码后，前端强制弹改密框
+            mustChangePassword=bool(user.must_change_password),
+        ).model_dump(),
         message="登录成功"
     )
 
@@ -110,6 +114,46 @@ def logout(current_user: User = Depends(get_current_user)):
         logger.error(f"退出登录异常: {str(e)}")
         return fail_response(message="退出登录失败", code=5005)
 
+# 新增：修改当前登录用户密码（用户自助改密 / 首次登录强制改密共用）
+@router.post("/change-password", summary="修改当前用户密码")
+def change_password(
+    req: ChangePasswordRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    校验原密码 → 校验新密码 → 更新密码哈希，并清除 must_change_password 标记。
+    鉴权：登录态（Authorization: Bearer <token>）。
+    """
+    # bcrypt 对超长密码会直接抛异常（>72 字节），这里统一当作「原密码不正确」
+    try:
+        password_ok = verify_password(req.old_password, current_user.password)
+    except (TypeError, ValueError):
+        password_ok = False
+    if not password_ok:
+        logger.warning(f"修改密码失败：原密码不正确 -> {current_user.username}")
+        return fail_response(message="原密码不正确", code=4010)
+
+    new_password = req.new_password or ""
+    if len(new_password) < 8:
+        return fail_response(message="新密码长度不能少于 8 位", code=4001)
+    if new_password == req.old_password:
+        return fail_response(message="新密码不能与原密码相同", code=4001)
+    if len(new_password.encode("utf-8")) > 72:
+        # bcrypt 上限 72 字节，超长会直接抛异常
+        return fail_response(message="新密码过长（UTF-8 编码后不能超过 72 字节）", code=4001)
+
+    try:
+        current_user.password = get_password_hash(new_password)
+    except ValueError as e:
+        return fail_response(message=f"新密码格式非法：{e}", code=4001)
+
+    current_user.must_change_password = False
+    db.commit()
+
+    logger.info(f"用户修改密码成功：{current_user.username} (ID: {current_user.id})")
+    return success_response(message="密码修改成功，请使用新密码重新登录")
+
 # 新增：临时密码重置接口（开发环境使用）
 @router.post("/reset-admin-password", summary="重置管理员密码（开发用）")
 def reset_admin_password_dev(db: Session = Depends(get_db)):
@@ -141,7 +185,9 @@ def reset_admin_password_dev(db: Session = Depends(get_db)):
                 real_name="系统管理员",
                 email="admin@example.com",
                 role_id=1,
-                status=1
+                status=1,
+                # admin 自身不强制首次改密
+                must_change_password=False,
             )
             db.add(admin_user)
             action = "创建"
@@ -149,6 +195,7 @@ def reset_admin_password_dev(db: Session = Depends(get_db)):
             # 重置密码
             hashed_password = get_password_hash(new_password)
             admin_user.password = hashed_password
+            admin_user.must_change_password = False
             action = "重置"
 
         db.commit()

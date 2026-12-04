@@ -10,6 +10,14 @@ class LoginRequest(BaseModel):
 # 登录返回 Token（原有）
 class LoginResponse(BaseModel):
     accessToken: str
+    # 首次登录 / 管理员重置密码后为 True，前端据此强制弹出改密框
+    mustChangePassword: bool = False
+
+
+# 修改密码请求：老密码 + 新密码（长度 / 复杂度在接口内校验，便于返回中文提示）
+class ChangePasswordRequest(BaseModel):
+    old_password: str = Field(..., max_length=100, description="原密码")
+    new_password: str = Field(..., max_length=100, description="新密码，至少8位，且不能与原密码相同")
 
 # 注册请求参数 + 全量校验
 class UserRegisterRequest(BaseModel):
