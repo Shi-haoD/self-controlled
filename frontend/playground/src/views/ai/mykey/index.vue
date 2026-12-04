@@ -9,6 +9,8 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 
 import { requestClient } from '#/api/request';
 
+import ProviderPanel from './provider-panel.vue';
+
 const props = defineProps<{ scope?: 'private' | 'public' }>();
 const scope = computed(() => props.scope || 'private');
 
@@ -270,6 +272,7 @@ defineExpose({ reload: load });
 
 <template>
   <div class="flex h-full w-full min-w-0 flex-col gap-2 p-2">
+    <ProviderPanel />
     <div
       class="flex flex-wrap items-center gap-2 rounded-lg border bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900"
     >

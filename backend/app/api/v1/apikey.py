@@ -7,12 +7,12 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Body, Depends
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import require_perm
-from app.models.ai import AiApiKey, AiKeyAudit
+from app.models.ai import AiApiKey, AiConfig, AiKeyAudit, AiProvider
 from app.models.user import User
 from app.utils.response import fail_response, success_response
 
@@ -364,3 +364,204 @@ def key_audit(
             for r in rows
         ]
     )
+
+
+# ---------------------------------------------------------------------------
+# 公用 AI 服务商（ai_provider）—— AI 助手 / 自动化 / AI 报告 / 报表生成都用这三条
+# 放在 API Key 管理页里统一维护：可改模型、拉模型列表、设默认、启停、测试
+# ---------------------------------------------------------------------------
+def _prov_models(p: AiProvider) -> List[str]:
+    try:
+        data = json.loads(p.models_json or "[]")
+        return [str(x) for x in data] if isinstance(data, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _prov_row(p: AiProvider) -> Dict[str, Any]:
+    plain = p.api_key or ""
+    return {
+        "id": p.id,
+        "name": p.name,
+        "baseUrl": p.base_url,
+        "protocol": p.protocol or "openai",
+        "model": p.model,
+        "models": _prov_models(p),
+        "enabled": int(p.enabled or 0),
+        "isDefault": int(p.is_default or 0),
+        "keyMask": mask_key(plain),
+        "hasKey": bool(plain),
+        "remark": p.remark,
+    }
+
+
+def _chat_url_of(base_url: str, protocol: str = "openai") -> str:
+    base = (base_url or "").rstrip("/")
+    for suffix in ("/chat/completions", "/messages"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    if base.endswith("/v1") or base.endswith("/v3") or "/api/" in base:
+        return f"{base}/chat/completions"
+    return f"{base}/v1/chat/completions"
+
+
+async def _provider_models(p: AiProvider):
+    """按服务商实际形态试多个地址拉模型列表（火山 ark 与本地 ollama 都不一样）"""
+    import httpx
+
+    base = (p.base_url or "").rstrip("/")
+    for suffix in ("/chat/completions", "/messages"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    key = p.api_key or ""
+    host = base.lower()
+    urls = []
+    if "ark.cn-beijing" in host:
+        # 火山方舟：/api/v3/models
+        root = base.split("/api/")[0]
+        urls = [f"{root}/api/v3/models", f"{base}/models"]
+        headers = {"Authorization": f"Bearer {key}"}
+    elif "anthropic" in host:
+        urls = [f"{base}/v1/models", f"{base}/models"]
+        headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    else:
+        urls = [f"{base}/models", f"{base}/v1/models"]
+        headers = {"Authorization": f"Bearer {key}"}
+
+    last = ""
+    for url in urls:
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                r = await client.get(url, headers=headers)
+                if r.status_code >= 400:
+                    last = f"HTTP {r.status_code}：{r.text[:100]}"
+                    continue
+                data = r.json()
+                items = data.get("data") or data.get("models") or data.get("result") or []
+                names = []
+                for it in items:
+                    if isinstance(it, str):
+                        names.append(it)
+                    elif isinstance(it, dict):
+                        n = it.get("id") or it.get("name") or it.get("model")
+                        if n:
+                            names.append(str(n))
+                names = sorted({n for n in names if n})
+                if names:
+                    return True, names, f"拉到 {len(names)} 个模型"
+                last = f"{url} 返回空列表"
+        except Exception as e:  # noqa: BLE001
+            last = str(e)[:160]
+    return False, [], last or "拉取失败"
+
+
+@router.get("/providers", summary="公用 AI 服务商列表（含模型列表与默认标记）")
+def list_providers(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rows = db.query(AiProvider).order_by(AiProvider.is_default.desc(), AiProvider.id.asc()).all()
+    return success_response(data=[_prov_row(p) for p in rows])
+
+
+@router.put(
+    "/providers/{pid}",
+    summary="修改公用服务商（模型 / 默认 / 启停 / 备注）",
+    dependencies=[Depends(require_perm("ai.manage.update"))],
+)
+def update_provider(
+    pid: int,
+    body: Dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    p = db.query(AiProvider).filter(AiProvider.id == pid).first()
+    if not p:
+        return fail_response(message="服务商不存在", code=4004)
+
+    if "model" in body:
+        p.model = str(body.get("model") or "").strip() or p.model
+    if "remark" in body:
+        p.remark = str(body.get("remark") or "")[:250]
+    if "enabled" in body:
+        p.enabled = 1 if int(body.get("enabled") or 0) else 0
+    if "baseUrl" in body and str(body.get("baseUrl") or "").strip():
+        p.base_url = str(body["baseUrl"]).strip()
+    if "key" in body and str(body.get("key") or "").strip():
+        p.api_key = str(body["key"]).strip()
+
+    if body.get("isDefault"):
+        db.query(AiProvider).update({AiProvider.is_default: 0})
+        p.is_default = 1
+        cfg = db.query(AiConfig).first()
+        if not cfg:
+            cfg = AiConfig(id=1)
+            db.add(cfg)
+        cfg.model = p.model
+    elif "isDefault" in body and not body.get("isDefault"):
+        p.is_default = 0
+
+    db.commit()
+    db.refresh(p)
+    return success_response(data=_prov_row(p), message="已保存")
+
+
+@router.post(
+    "/providers/{pid}/models",
+    summary="拉取公用服务商的可用模型列表",
+    dependencies=[Depends(require_perm("ai.manage.update"))],
+)
+async def fetch_provider_models(
+    pid: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    p = db.query(AiProvider).filter(AiProvider.id == pid).first()
+    if not p:
+        return fail_response(message="服务商不存在", code=4004)
+    ok, models, msg = await _provider_models(p)
+    if ok:
+        p.models_json = json.dumps(models, ensure_ascii=False)
+        p.update_time = datetime.now()
+        db.commit()
+    return success_response(data={"ok": ok, "message": msg, "models": models})
+
+
+@router.post("/providers/{pid}/test", summary="测试公用服务商连通性")
+async def test_provider(
+    pid: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    import httpx
+
+    p = db.query(AiProvider).filter(AiProvider.id == pid).first()
+    if not p:
+        return fail_response(message="服务商不存在", code=4004)
+    url = _chat_url_of(p.base_url, p.protocol or "openai")
+    headers = {"Authorization": f"Bearer {p.api_key}", "Content-Type": "application/json"}
+    payload = {
+        "model": p.model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 8,
+    }
+    if "ark.cn-beijing" in (p.base_url or "") or (p.model or "").startswith(("doubao", "glm")):
+        payload["thinking"] = {"type": "disabled"}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(40.0, connect=8.0)) as client:
+            r = await client.post(url, headers=headers, json=payload)
+            if r.status_code >= 400:
+                return success_response(
+                    data={"ok": False, "message": f"HTTP {r.status_code}：{r.text[:160]}"}
+                )
+            data = r.json()
+            content = ""
+            try:
+                content = (data["choices"][0]["message"].get("content") or "")[:40]
+            except Exception:  # noqa: BLE001
+                pass
+            return success_response(
+                data={"ok": True, "message": f"连接成功：{content or '已返回'}", "url": url}
+            )
+    except Exception as e:  # noqa: BLE001
+        return success_response(data={"ok": False, "message": str(e)[:180], "url": url})
