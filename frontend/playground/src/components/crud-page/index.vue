@@ -70,6 +70,14 @@ const canDelete = computed(() => !props.permPage || hasAccessByCodes([`${props.p
 const canUpdate = computed(() => !props.permPage || hasAccessByCodes([`${props.permPage}.update`]));
 
 const host = ref<HTMLElement>();
+/**
+ * bindEvents 里注册的全局事件（document / window / Univer 容器）统一登记在这里，
+ * 由 onBeforeUnmount 逐条撤销。之前这些监听从来没解绑过：离开表格页后，
+ * 在别的页面点一下还可能触发这里的「删除选中行」「插入行」逻辑。
+ */
+const boundCleanups: Array<() => void> = [];
+/** bindEvents 只绑定一次：initUniver 在某些情况下会重入，重复绑定会叠加事件 */
+let eventsBound = false;
 const rows = ref<any[]>([]);
 const total = ref(0);
 const loading = ref(false);
@@ -923,6 +931,22 @@ async function syncFromSheetInner() {
 }
 
 let sortTimer: any = null;
+/** 容器内事件延迟绑定用的定时器（卸载时要清掉，否则 800ms 后仍会往已卸载的节点上绑事件） */
+let hostBindTimer: any = null;
+
+/* 容器（Univer host）上的监听：用具名函数，卸载时可精确移除 */
+function onHostDblClick(ev: Event) {
+  tryOpenDatePicker(ev as MouseEvent);
+}
+function onHostClick() {
+  scheduleVerify();
+}
+function onHostKeyup() {
+  scheduleVerify();
+}
+function onHostContextMenu() {
+  setTimeout(() => scheduleVerify(), 2500);
+}
 
 
 let restyleTimer: any = null;
@@ -1056,8 +1080,24 @@ async function createInsertedRow(rowIndex: number) {
   }
 }
 
+/** 撤销 bindEvents 里登记的全部监听（重复绑定前 / 组件卸载时都要调用） */
+function releaseBindings() {
+  while (boundCleanups.length) {
+    const fn = boundCleanups.pop();
+    try {
+      fn?.();
+    } catch {
+      /* 单个清理失败不影响其余清理 */
+    }
+  }
+}
+
 function bindEvents() {
   if (!univerAPI) return;
+  // 重复调用（Univer 重建或初始化重试）时先撤掉上一轮监听：
+  // 既不叠加事件（否则右键「删除行」会被触发两次），也不会绑到已废弃的节点上
+  if (eventsBound) releaseBindings();
+  eventsBound = true;
   try {
     univerAPI.addEvent(univerAPI.Event.SheetValueChanged, () => {
       editCols = currentEditCols();
@@ -1094,34 +1134,48 @@ function bindEvents() {
       persistColumnWidths();
     });
     // 日期浮层：点外部 / Esc / 滚轮 / 滚动 都关闭
+    // —— 命名后登记清理函数，卸载时逐条 removeEventListener（原来是匿名箭头，无法解绑）——
+    const onScrollClosePicker = () => {
+      if (datePicker.visible) closeDatePicker();
+    };
+    const onUniverMenuClick = (ev: Event) => {
+      const el = ev.target as HTMLElement | null;
+      const txt = (el?.innerText || '').trim();
+      if (/^删除(选中)?行/.test(txt)) {
+        const ids = selIds();
+        if (ids.length) deleteByIds(ids);
+      } else if (/^在上方插入|^在下方插入/.test(txt)) {
+        const r = selRange();
+        if (r) createInsertedRow(r.startRow);
+      }
+    };
     document.addEventListener('mousedown', closePickerOnOutside, true);
     document.addEventListener('keydown', closePickerOnEsc, true);
     document.addEventListener('wheel', closePickerOnOutside, true);
-    window.addEventListener('scroll', () => { if (datePicker.visible) closeDatePicker(); }, true);
+    window.addEventListener('scroll', onScrollClosePicker, true);
     // 捕获右键菜单里的「删除」点击（Univer 菜单是它自己的 DOM）
-    document.addEventListener(
-      'click',
-      (ev) => {
-        const el = ev.target as HTMLElement | null;
-        const txt = (el?.innerText || '').trim();
-        if (/^删除(选中)?行/.test(txt)) {
-          const ids = selIds();
-          if (ids.length) deleteByIds(ids);
-        } else if (/^在上方插入|^在下方插入/.test(txt)) {
-          const r = selRange();
-          if (r) createInsertedRow(r.startRow);
-        }
-      },
-      true,
-    );
-    // 双击日期列 → 弹出日期选择框
-    setTimeout(() => {
+    document.addEventListener('click', onUniverMenuClick, true);
+    boundCleanups.push(() => {
+      document.removeEventListener('mousedown', closePickerOnOutside, true);
+      document.removeEventListener('keydown', closePickerOnEsc, true);
+      document.removeEventListener('wheel', closePickerOnOutside, true);
+      window.removeEventListener('scroll', onScrollClosePicker, true);
+      document.removeEventListener('click', onUniverMenuClick, true);
+    });
+    // 双击日期列 → 弹出日期选择框（容器内的监听同样要能解绑）
+    hostBindTimer = setTimeout(() => {
       const h = host.value as HTMLElement | null;
       if (!h) return;
-      h.addEventListener('dblclick', (ev) => tryOpenDatePicker(ev as MouseEvent), true);
-      h.addEventListener('click', () => scheduleVerify(), true);
-      h.addEventListener('keyup', () => scheduleVerify(), true);
-      h.addEventListener('contextmenu', () => setTimeout(() => scheduleVerify(), 2500), true);
+      h.addEventListener('dblclick', onHostDblClick, true);
+      h.addEventListener('click', onHostClick, true);
+      h.addEventListener('keyup', onHostKeyup, true);
+      h.addEventListener('contextmenu', onHostContextMenu, true);
+      boundCleanups.push(() => {
+        h.removeEventListener('dblclick', onHostDblClick, true);
+        h.removeEventListener('click', onHostClick, true);
+        h.removeEventListener('keyup', onHostKeyup, true);
+        h.removeEventListener('contextmenu', onHostContextMenu, true);
+      });
     }, 800);
   } catch (e) {
     console.warn('Univer 事件绑定失败', e);
@@ -2070,9 +2124,16 @@ onBeforeUnmount(() => {
   clearTimeout(verifyTimer);
   persistColumnWidths(true);
   clearTimeout(widthsTimer);
+  // 之前遗漏的三个排期定时器：不清会在页面销毁后继续跑（sortTimer 还会递归排期并再次 load）
+  clearTimeout(syncTimer);
+  clearTimeout(sortTimer);
+  clearTimeout(restyleTimer);
+  clearTimeout(hostBindTimer);
   window.removeEventListener('resize', onResize);
   window.removeEventListener('beforeunload', onBeforeUnload);
   window.removeEventListener('blur', onWindowBlur);
+  // 撤销 bindEvents 里注册的全局/容器事件，避免离开表格页后还能被别处点击触发
+  releaseBindings();
 });
 </script>
 

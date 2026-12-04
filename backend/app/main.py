@@ -138,10 +138,12 @@ app.include_router(ai.router, prefix="/api/v1/ai", tags=["AI"])
 # 业务模块（日常记录 / 维护项目 / 项目 / 计划 / 问题 / 学习 / 配置）+ 系统管理
 app.include_router(biz.router, prefix="/api/v1", tags=["Biz"])
 # 汇报中心（看板数据 / 思维导图 / AI 报告 / CSV 导出）
-app.include_router(report.router, prefix="/api/v1/report", tags=["Report"])
-app.include_router(ai_task.router, prefix="/api/v1", tags=["ReportTask"])
+# 注意：export.router 必须先于 report.router 注册，否则 report.py 的
+# GET /export/{entity} 会抢先匹配 GET /export/templates（返回 4040 未知实体）。
 # 报告导出（Word / PDF / PPT）
 app.include_router(export.router, prefix="/api/v1/report", tags=["ReportExport"])
+app.include_router(report.router, prefix="/api/v1/report", tags=["Report"])
+app.include_router(ai_task.router, prefix="/api/v1", tags=["ReportTask"])
 # PPT 模板库
 app.include_router(ppt.router, prefix="/api/v1/ppt", tags=["PPT"])
 # 日历 / 全局提醒

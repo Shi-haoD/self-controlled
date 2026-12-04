@@ -49,7 +49,8 @@ def get_all_menus(
         item = by_id[r.id]
         item["children"] = []
         if r.pid and r.pid in by_id:
-            by_id[r.pid]["children"].append(item)
+            # 父节点可能排在子节点之后（sort_order 只按同级排），用 setdefault 兜底
+            by_id[r.pid].setdefault("children", []).append(item)
         else:
             tree.append(item)
 
