@@ -5,7 +5,7 @@
  * 中：标尺 + 网格 + 对齐参考线画布
  * 右：组件设置（数据 / 样式 / ECharts）+ 画布主题
  */
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 
 import { useRoute, useRouter } from 'vue-router';
 
@@ -43,6 +43,51 @@ const LEFTS = [
   { k: 'layer', icon: '🗂', label: '图层' },
 ];
 
+/* ---------------- 左右面板折叠（状态持久化，key: screen-editor:panels） ---------------- */
+const PANELS_KEY = 'screen-editor:panels';
+const panels = reactive({ left: true, right: true });
+
+/** 恢复上次的折叠状态；存储不可用 / 数据损坏时静默忽略，按默认展开处理 */
+function loadPanels() {
+  try {
+    const raw = window.localStorage.getItem(PANELS_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw) as { left?: boolean; right?: boolean };
+    if (typeof saved?.left === 'boolean') panels.left = saved.left;
+    if (typeof saved?.right === 'boolean') panels.right = saved.right;
+  } catch {
+    /* 隐私模式或配额异常：不影响编辑器可用性 */
+  }
+}
+
+function savePanels() {
+  try {
+    window.localStorage.setItem(
+      PANELS_KEY,
+      JSON.stringify({ left: panels.left, right: panels.right }),
+    );
+  } catch {
+    /* 写不进去只影响下次恢复，不阻塞交互 */
+  }
+}
+
+/**
+ * 折叠 / 展开左右栏。
+ * 画布列是 flex-1，宽度会自动变化；变化后必须重算 scale，
+ * 否则画布按旧宽度缩放，会出现留白或横向滚动条。
+ */
+function togglePanel(side: 'left' | 'right') {
+  panels[side] = !panels[side];
+  savePanels();
+  void nextTick(() => {
+    fitScale();
+    // 再等一帧，确保 flex 重新分配宽度后的 clientWidth 已经生效
+    requestAnimationFrame(() => fitScale());
+  });
+}
+
+loadPanels();
+
 type W = any;
 const widgets = ref<W[]>([]);
 const selectedId = ref<string>('');
@@ -63,9 +108,25 @@ const mountForm = reactive<any>({ pid: null, title: '', icon: 'lucide:layout-das
 
 const scaling = ref(1);
 const wrapEl = ref<HTMLElement | null>(null);
+/** 画布本体（canvasW × canvasH，仅 transform 缩放）：双击添加时用它反算可见区域中心 */
+const canvasEl = ref<HTMLElement | null>(null);
 const rootEl = ref<HTMLElement | null>(null);
 /** 整页高度（编辑器吃满视口，不再出现外层滚动条） */
 const rootHeight = ref('100%');
+/**
+ * 自适应相关的延迟任务（fitScale / fitRootHeight）。
+ * 之前这些 setTimeout 没有登记，组件快速切换时会在卸载后继续跑，
+ * 对已销毁的 DOM / ref 做计算。统一在这里登记，onBeforeUnmount 时清空。
+ */
+const fitTimers: Array<ReturnType<typeof setTimeout>> = [];
+function laterFit(fn: () => void, ms: number) {
+  const t = setTimeout(() => {
+    const i = fitTimers.indexOf(t);
+    if (i >= 0) fitTimers.splice(i, 1);
+    fn();
+  }, ms);
+  fitTimers.push(t);
+}
 function fitRootHeight() {
   const el = rootEl.value;
   if (!el) return;
@@ -453,7 +514,12 @@ function addFieldToSql(f: string) {
 }
 
 /* ---------------- 组件 ---------------- */
-function addWidget(type: string) {
+/**
+ * 添加组件。
+ * 不传 at：按第 n 个组件的网格位置顺排（保持原有单击行为）；
+ * 传 at：使用指定画布坐标（双击组件库 -> 可见区域中心）。
+ */
+function addWidget(type: string, at?: { x: number; y: number }) {
   const n = widgets.value.length;
   const col = n % 3;
   const row = Math.floor(n / 3);
@@ -462,8 +528,8 @@ function addWidget(type: string) {
     id: uid(),
     type,
     title: TYPES.find((t) => t.type === type)?.name || type,
-    x: 40 + col * 640,
-    y: 40 + row * 420,
+    x: at ? at.x : 40 + col * 640,
+    y: at ? at.y : 40 + row * 420,
     w: size.w,
     h: size.h,
     conn_id: activeConn.value,
@@ -491,6 +557,63 @@ function addWidget(type: string) {
   selectedId.value = w.id;
   pushHistory();
   if (!['text', 'filter', 'image', 'divider'].includes(type)) void runWidget(w);
+  return w;
+}
+
+/** 双击组件库：把组件放到画布「当前可见区域」的中心（按缩放反算画布坐标） */
+function addWidgetAtViewCenter(type: string) {
+  const wrap = wrapEl.value;
+  const cv = canvasEl.value;
+  const size = SIZE[type] || { w: 480, h: 320 };
+  if (!wrap || !cv) {
+    // 极端情况（画布还没渲染）：退回默认顺排，避免双击没反应
+    addWidget(type);
+    return;
+  }
+  const wr = wrap.getBoundingClientRect();
+  const cr = cv.getBoundingClientRect();
+  const scale = scaling.value || 1;
+  // 可视区中心（视口坐标）→ 画布内部坐标；rect 已包含滚动偏移与 transform 缩放
+  const cx = (wr.left + wr.clientWidth / 2 - cr.left) / scale;
+  const cy = (wr.top + wr.clientHeight / 2 - cr.top) / scale;
+  const x = Math.max(0, Math.min(canvasW.value - size.w, Math.round(cx - size.w / 2)));
+  const y = Math.max(0, Math.min(canvasH.value - size.h, Math.round(cy - size.h / 2)));
+  addWidget(type, { x, y });
+}
+
+/**
+ * 组件库单击 / 双击区分。
+ * 单击：仍是「加到网格顺排位置」，但延后 220ms 再执行，给 dblclick 留出取消窗口；
+ *       否则双击会先触发两次 click，一次双击变成加 3 个组件。
+ * 双击：只加 1 个，并放到可见区域中心。
+ */
+let libClickTimer: ReturnType<typeof setTimeout> | null = null;
+
+function onLibClick(type: string) {
+  if (libClickTimer) {
+    clearTimeout(libClickTimer);
+    libClickTimer = null;
+    return; // 第二次 click：由 dblclick 统一处理
+  }
+  libClickTimer = setTimeout(() => {
+    libClickTimer = null;
+    addWidget(type);
+  }, 220);
+}
+
+function onLibDblClick(type: string) {
+  if (libClickTimer) {
+    clearTimeout(libClickTimer);
+    libClickTimer = null;
+  }
+  addWidgetAtViewCenter(type);
+}
+
+function clearLibClickTimer() {
+  if (libClickTimer) {
+    clearTimeout(libClickTimer);
+    libClickTimer = null;
+  }
 }
 
 function changeType(w: W, type: string) {
@@ -531,6 +654,17 @@ function applyEchartsPreset() {
 function select(w: W) {
   selectedId.value = w.id;
   if (w.conn_id) activeConn.value = w.conn_id;
+  // 选中组件即切到「数据」页（取数/维度是最高频操作，省一次手动点击）
+  rightTab.value = 'data';
+}
+
+/**
+ * 画布选中的统一入口。
+ * 传 null 表示点击空白处取消选中，右侧自动回落到「画布设置」。
+ */
+function selectWidget(w: W | null) {
+  if (w) select(w);
+  else selectedId.value = '';
 }
 
 /* ---------------- 图表联动（点图筛选其它图） ---------------- */
@@ -781,7 +915,7 @@ async function load() {
     loading.value = false;
     history.value = [snap()];
     future.value = [];
-    setTimeout(fitScale, 60);
+    laterFit(fitScale, 60);
   }
 }
 
@@ -910,6 +1044,12 @@ function onKeydown(ev: KeyboardEvent) {
   const tag = (ev.target as HTMLElement)?.tagName?.toLowerCase();
   if (tag === 'input' || tag === 'textarea' || (ev.target as HTMLElement)?.isContentEditable) return;
   const meta = ev.ctrlKey || ev.metaKey;
+  // Ctrl/Cmd + [ / ]：折叠 / 展开左右栏（与常见 IDE 的侧栏快捷键一致）
+  if (meta && (ev.key === '[' || ev.key === ']')) {
+    ev.preventDefault();
+    togglePanel(ev.key === '[' ? 'left' : 'right');
+    return;
+  }
   if (meta && ev.key.toLowerCase() === 'z' && !ev.shiftKey) {
     ev.preventDefault();
     undo();
@@ -940,15 +1080,20 @@ onMounted(async () => {
   await Promise.all([loadConns(), loadParents()]);
   await load();
   await loadTables();
-  setTimeout(fitScale, 120);
-  setTimeout(fitRootHeight, 60);
-  setTimeout(fitRootHeight, 400);
+  laterFit(fitScale, 120);
+  laterFit(fitRootHeight, 60);
+  laterFit(fitRootHeight, 400);
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize);
   window.removeEventListener('keydown', onKeydown);
   window.removeEventListener('resize', fitRootHeight);
+  clearLibClickTimer();
+  // 清掉还没执行的自适应任务，避免卸载后继续操作已销毁的 DOM
+  while (fitTimers.length) {
+    clearTimeout(fitTimers.pop()!);
+  }
   endDrag();
 });
 </script>
@@ -1026,8 +1171,11 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="flex min-h-0 flex-1 gap-2">
-      <!-- 左：竖排页签 + 面板 -->
-      <div class="flex shrink-0 overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
+      <!-- 左：竖排页签 + 面板（可折叠，状态存 localStorage） -->
+      <div
+        v-show="panels.left"
+        class="flex shrink-0 overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
+      >
         <div class="flex w-14 shrink-0 flex-col items-center gap-1 border-r border-gray-200 bg-gray-50/70 py-2 dark:border-gray-700 dark:bg-gray-800/40">
           <button
             v-for="s in LEFTS"
@@ -1045,7 +1193,18 @@ onBeforeUnmount(() => {
           <div class="flex items-center gap-1 border-b border-gray-200 px-2 py-1.5 text-xs font-semibold dark:border-gray-700">
             {{ leftTab === 'comp' ? '组件库' : leftTab === 'data' ? '数据集' : '图层' }}
             <span class="text-[10px] font-normal text-gray-400">{{ leftTab === 'comp' ? TYPES.length : leftTab === 'layer' ? widgets.length : '' }}</span>
-            <el-button v-if="leftTab === 'data'" link size="small" class="ml-auto" @click="openDatasets">选数据集</el-button>
+            <div class="ml-auto flex items-center gap-1">
+              <el-button v-if="leftTab === 'data'" link size="small" @click="openDatasets">选数据集</el-button>
+              <button
+                class="flex h-5 w-5 shrink-0 items-center justify-center rounded text-gray-400 transition hover:bg-gray-100 hover:text-primary dark:hover:bg-gray-800"
+                title="收起左栏 (Ctrl+[)"
+                @click="togglePanel('left')"
+              >
+                <svg viewBox="0 0 24 24" fill="none" class="h-4 w-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M15 18l-6-6 6-6" />
+                </svg>
+              </button>
+            </div>
           </div>
 
           <!-- 组件库 -->
@@ -1057,7 +1216,8 @@ onBeforeUnmount(() => {
                 :key="t.type"
                 class="group flex flex-col items-center gap-1 rounded-lg border border-gray-200 bg-white px-1 py-2 text-[11px] transition hover:-translate-y-0.5 hover:border-primary hover:shadow-sm dark:border-gray-700 dark:bg-gray-900"
                 :title="t.hint || t.name"
-                @click="addWidget(t.type)"
+                @click="onLibClick(t.type)"
+                @dblclick="onLibDblClick(t.type)"
               >
                 <svg
                   viewBox="0 0 24 24"
@@ -1074,7 +1234,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <div class="mt-1 border-t border-gray-200 pt-1 text-[10px] leading-4 text-gray-400 dark:border-gray-700">
-              点组件加到画布 · 拖标题移动 · 右下角缩放
+              单击加到画布 · 双击加到可见区域中心 · 拖标题移动
             </div>
           </div>
 
@@ -1135,9 +1295,29 @@ onBeforeUnmount(() => {
             <div v-if="!widgets.length" class="p-2 text-center text-[11px] text-gray-400">还没有组件</div>
           </div>
         </div>
+      </div>
 
+      <!-- 左栏收起后的展开条（折叠后保留一个可点的窄条，避免「藏起来找不回」） -->
+      <button
+        v-if="!panels.left"
+        class="group flex w-6 shrink-0 flex-col items-center justify-center gap-2 rounded-lg border bg-white py-2 text-gray-400 transition hover:border-primary hover:text-primary dark:border-gray-700 dark:bg-gray-900"
+        title="展开左栏 (Ctrl+[)"
+        @click="togglePanel('left')"
+      >
+        <svg viewBox="0 0 24 24" fill="none" class="h-4 w-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9 18l6-6-6-6" />
+        </svg>
+        <span class="text-[10px] tracking-[2px]" style="writing-mode: vertical-rl">左栏</span>
+      </button>
+
+      <!-- 中：画布（缩放条挂在 wrapEl 内，不会被左栏折叠带走） -->
+      <div
+        ref="wrapEl"
+        class="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-auto rounded-lg border bg-gray-100 p-4 dark:border-gray-700 dark:bg-gray-800"
+        @click.self="selectWidget(null)"
+      >
         <!-- 底部浮动缩放条 -->
-        <div class="pointer-events-auto absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-gray-200 bg-white/95 px-2 py-1 text-[11px] shadow-md dark:border-gray-700 dark:bg-gray-900/95">
+        <div class="pointer-events-auto absolute bottom-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1 rounded-full border border-gray-200 bg-white/95 px-2 py-1 text-[11px] shadow-md dark:border-gray-700 dark:bg-gray-900/95">
           <button class="rounded px-1.5 hover:bg-gray-100 dark:hover:bg-gray-800" title="缩小" @click="setZoom(Math.max(0.25, Math.round((scaling - 0.1) * 100) / 100))">−</button>
           <span class="w-10 text-center tabular-nums">{{ Math.round(scaling * 100) }}%</span>
           <button class="rounded px-1.5 hover:bg-gray-100 dark:hover:bg-gray-800" title="放大" @click="setZoom(Math.min(2, Math.round((scaling + 0.1) * 100) / 100))">＋</button>
@@ -1145,10 +1325,7 @@ onBeforeUnmount(() => {
           <button class="rounded px-1.5" :class="zoomMode === 'auto' ? 'text-primary font-medium' : 'hover:bg-gray-100 dark:hover:bg-gray-800'" @click="setZoom('auto' as any)">自适应</button>
           <button class="rounded px-1.5" :class="zoomMode === 1 ? 'text-primary font-medium' : 'hover:bg-gray-100 dark:hover:bg-gray-800'" @click="setZoom(1 as any)">100%</button>
         </div>
-      </div>
 
-      <!-- 中：画布 -->
-      <div ref="wrapEl" class="relative flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-lg border bg-gray-100 p-4 dark:border-gray-700 dark:bg-gray-800">
         <div
           class="relative"
           :style="{ width: `${canvasW * scaling}px`, height: `${canvasH * scaling}px` }"
@@ -1175,7 +1352,13 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
-          <div class="absolute top-0 left-0 origin-top-left shadow-lg" :style="canvasStyle" @click="selectedId = ''">
+          <!-- 画布本体：点空白处（事件目标是画布自身）取消选中 -->
+          <div
+            ref="canvasEl"
+            class="absolute top-0 left-0 origin-top-left shadow-lg"
+            :style="canvasStyle"
+            @click="selectWidget(null)"
+          >
             <!-- 对齐参考线 -->
             <div
               v-for="v in guides.v"
@@ -1276,8 +1459,24 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 右：设置 -->
-      <div class="flex w-[300px] shrink-0 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
+      <!-- 右栏收起后的展开条 -->
+      <button
+        v-if="!panels.right"
+        class="group flex w-6 shrink-0 flex-col items-center justify-center gap-2 rounded-lg border bg-white py-2 text-gray-400 transition hover:border-primary hover:text-primary dark:border-gray-700 dark:bg-gray-900"
+        title="展开右栏 (Ctrl+])"
+        @click="togglePanel('right')"
+      >
+        <svg viewBox="0 0 24 24" fill="none" class="h-4 w-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M15 18l-6-6 6-6" />
+        </svg>
+        <span class="text-[10px] tracking-[2px]" style="writing-mode: vertical-rl">属性</span>
+      </button>
+
+      <!-- 右：设置（可折叠，状态存 localStorage） -->
+      <div
+        v-show="panels.right"
+        class="flex w-[300px] shrink-0 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
+      >
         <div class="flex shrink-0 border-b text-xs dark:border-gray-700">
           <button
             v-for="(t, k) in { data: '数据', style: '样式', echarts: 'ECharts' }"
@@ -1287,6 +1486,15 @@ onBeforeUnmount(() => {
             @click="rightTab = k as any"
           >
             {{ t }}
+          </button>
+          <button
+            class="flex w-7 shrink-0 items-center justify-center text-gray-400 transition hover:bg-gray-100 hover:text-primary dark:hover:bg-gray-800"
+            title="收起右栏 (Ctrl+])"
+            @click="togglePanel('right')"
+          >
+            <svg viewBox="0 0 24 24" fill="none" class="h-4 w-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 18l6-6-6-6" />
+            </svg>
           </button>
         </div>
 

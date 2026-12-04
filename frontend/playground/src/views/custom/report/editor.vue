@@ -3,7 +3,7 @@
  * 自定义报表 · 透视表编辑器
  * 左侧字段池（可拖拽）→ 行 / 列 / 值 三个投放区 → 实时透视预览
  */
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 
 import { useRoute, useRouter } from 'vue-router';
 
@@ -18,6 +18,51 @@ const route = useRoute();
 const router = useRouter();
 const id = computed(() => Number(route.params.id || 0));
 const isNew = computed(() => !id.value);
+
+/* ---------------- 左栏折叠 ---------------- */
+/** 折叠状态持久化 key（数据表 + 字段池左栏） */
+const PANELS_KEY = 'report-editor:panels';
+/** 面板可见状态；默认展开，首次进来与改造前表现一致 */
+const panels = reactive({ left: true });
+
+function loadPanels() {
+  try {
+    const raw = localStorage.getItem(PANELS_KEY);
+    if (!raw) return;
+    const s = JSON.parse(raw);
+    if (typeof s?.left === 'boolean') panels.left = s.left;
+  } catch {
+    /* 解析失败就用默认值 */
+  }
+}
+
+function savePanels() {
+  try {
+    localStorage.setItem(PANELS_KEY, JSON.stringify({ left: panels.left }));
+  } catch {
+    /* 隐私模式等存储异常忽略 */
+  }
+}
+
+/** 折叠/展开左栏；本页没有 fitScale，宽度交给 flex 自动重排 */
+function togglePanel(side: 'left') {
+  if (side === 'left') panels.left = !panels.left;
+  savePanels();
+}
+
+loadPanels();
+
+/** 快捷键：Ctrl/Cmd + [ 折叠或展开左栏（输入框里不劫持） */
+function onKeydown(e: KeyboardEvent) {
+  const el = e.target as HTMLElement | null;
+  if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
+  const meta = e.ctrlKey || e.metaKey;
+  if (!meta) return;
+  if (e.key === '[' || e.code === 'BracketLeft') {
+    e.preventDefault();
+    togglePanel('left');
+  }
+}
 
 const loading = ref(false);
 const saving = ref(false);
@@ -542,10 +587,15 @@ async function doMount() {
 }
 
 onMounted(async () => {
+  window.addEventListener('keydown', onKeydown);
   await loadConns();
   await loadTables();
   await load();
   if (!rows.value.length) await run();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown);
 });
 </script>
 
@@ -570,10 +620,21 @@ onMounted(async () => {
     </div>
 
     <div class="flex min-h-0 flex-1 gap-2">
-      <!-- 左：表 + 字段池 -->
-      <div class="flex w-[220px] shrink-0 flex-col gap-2 overflow-hidden">
+      <!-- 左：表 + 字段池（可折叠，状态存 localStorage） -->
+      <div v-show="panels.left" class="flex w-[220px] shrink-0 flex-col gap-2 overflow-hidden">
         <div class="max-h-[240px] overflow-auto rounded-lg border bg-white p-1.5 dark:border-gray-700 dark:bg-gray-900">
-          <div class="mb-1 text-xs font-medium">数据表</div>
+          <div class="mb-1 flex items-center text-xs font-medium">
+            数据表
+            <button
+              class="ml-auto flex h-4 w-4 shrink-0 items-center justify-center rounded text-gray-400 transition hover:bg-gray-100 hover:text-primary dark:hover:bg-gray-800"
+              title="收起左栏 (Ctrl+[)"
+              @click="togglePanel('left')"
+            >
+              <svg viewBox="0 0 24 24" fill="none" class="h-3.5 w-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M15 18l-6-6 6-6" />
+              </svg>
+            </button>
+          </div>
           <div
             v-for="t in tables"
             :key="t.schema + '.' + t.name"
@@ -606,8 +667,21 @@ onMounted(async () => {
         </div>
       </div>
 
+      <!-- 左栏收起后的展开条（折叠后保留一个可点的窄条，避免「藏起来找不回」） -->
+      <button
+        v-if="!panels.left"
+        class="group flex w-6 shrink-0 flex-col items-center justify-center gap-2 rounded-lg border bg-white py-2 text-gray-400 transition hover:border-primary hover:text-primary dark:border-gray-700 dark:bg-gray-900"
+        title="展开左栏 (Ctrl+[)"
+        @click="togglePanel('left')"
+      >
+        <svg viewBox="0 0 24 24" fill="none" class="h-4 w-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9 18l6-6-6-6" />
+        </svg>
+        <span class="text-[10px] tracking-[2px]" style="writing-mode: vertical-rl">字段</span>
+      </button>
+
       <!-- 中：SQL + 投放区 + 预览 -->
-      <div class="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
+      <div class="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-hidden">
         <div class="rounded-lg border bg-white p-2 dark:border-gray-700 dark:bg-gray-900">
           <el-input v-model="sql" type="textarea" :rows="2" size="small" placeholder="select ..." />
           <div class="mt-1 flex items-center gap-2 text-[11px] text-gray-400">

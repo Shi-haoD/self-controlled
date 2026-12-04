@@ -186,15 +186,16 @@ def _wecom_build(db: Session, user: User) -> Dict[str, Any]:
 
     rows = fetch(monday, sunday)
     if len(rows) < 2:
-        last_day = (
-            db.query(func.max(BizDaily.work_date))
-            .filter(
-                BizDaily.content.isnot(None),
-                BizDaily.content != "",
-                work_record_clause(BizDaily),
-            )
-            .scalar()
+        # 回退取「最后一次有记录的那天」也必须按用户过滤，否则普通用户会
+        # 拿到全局最新日期，再 fetch 自己的记录时可能为空。
+        last_q = db.query(func.max(BizDaily.work_date)).filter(
+            BizDaily.content.isnot(None),
+            BizDaily.content != "",
+            work_record_clause(BizDaily),
         )
+        if not is_admin:
+            last_q = last_q.filter(BizDaily.user_id == user.id)
+        last_day = last_q.scalar()
         if last_day:
             sunday = last_day
             monday = last_day - timedelta(days=6)

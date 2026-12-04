@@ -85,59 +85,62 @@ const fields = [
 </script>
 
 <template>
-  <CrudPage
-    perm-page="system.user"
-    title="用户管理"
-    prefix="admin"
-    entity="users"
-    :fields="fields"
-    :option-items="optionItems"
-    :page-size="15"
-  >
-    <!-- 每行操作区追加「重置密码」 -->
-    <template #row-extra="{ row }">
-      <el-button
-        v-if="canResetPassword"
-        link
-        size="small"
-        type="warning"
-        @click="handleResetPassword(row)"
-      >
-        重置密码
-      </el-button>
-    </template>
-  </CrudPage>
+  <!-- 单根节点：CrudPage 与重置密码弹窗必须包在同一层，多根会被外层 transition 压窄/白屏 -->
+  <div class="h-full">
+    <CrudPage
+      perm-page="system.user"
+      title="用户管理"
+      prefix="admin"
+      entity="users"
+      :fields="fields"
+      :option-items="optionItems"
+      :page-size="15"
+    >
+      <!-- 每行操作区追加「重置密码」 -->
+      <template #row-extra="{ row }">
+        <el-button
+          v-if="canResetPassword"
+          link
+          size="small"
+          type="warning"
+          @click="handleResetPassword(row)"
+        >
+          重置密码
+        </el-button>
+      </template>
+    </CrudPage>
 
-  <!-- 临时密码：只展示一次，提供一键复制 -->
-  <el-dialog
-    v-model="resetDialogVisible"
-    title="密码已重置"
-    width="440px"
-    append-to-body
-  >
-    <div class="text-sm">
-      <p class="mb-1">
-        用户「{{ resetTarget?.real_name || resetTarget?.username }}」的临时密码：
-      </p>
-      <div class="my-3 rounded-md border border-dashed py-4 text-center">
-        <span class="select-all font-mono text-2xl font-bold tracking-wider">
-          {{ tempPassword }}
-        </span>
+    <!-- 临时密码：只展示一次，提供一键复制 -->
+    <el-dialog
+      v-model="resetDialogVisible"
+      title="密码已重置"
+      width="440px"
+      append-to-body
+    >
+      <div class="text-sm">
+        <p class="mb-1">
+          用户「{{ resetTarget?.real_name || resetTarget?.username }}」的临时密码：
+        </p>
+        <div class="my-3 rounded-md border border-dashed py-4 text-center">
+          <span class="select-all font-mono text-2xl font-bold tracking-wider">
+            {{ tempPassword }}
+          </span>
+        </div>
+        <el-alert
+          :closable="false"
+          show-icon
+          title="该密码只显示这一次，请立即复制并通过安全渠道告知用户。用户首次登录时系统会强制要求修改密码。"
+          type="warning"
+        />
       </div>
-      <el-alert
-        :closable="false"
-        show-icon
-        title="该密码只显示这一次，请立即复制并通过安全渠道告知用户。用户首次登录时系统会强制要求修改密码。"
-        type="warning"
-      />
-    </div>
-    <template #footer>
-      <el-button type="primary" plain @click="copyTempPassword">
-        一键复制
-      </el-button>
-      <el-button type="primary" @click="resetDialogVisible = false">
-        我已保存
-      </el-button>
-    </template>
-  </el-dialog>
+      <template #footer>
+        <el-button type="primary" plain @click="copyTempPassword">
+          一键复制
+        </el-button>
+        <el-button type="primary" @click="resetDialogVisible = false">
+          我已保存
+        </el-button>
+      </template>
+    </el-dialog>
+  </div>
 </template>
