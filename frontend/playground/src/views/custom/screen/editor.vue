@@ -63,6 +63,16 @@ const mountForm = reactive<any>({ pid: null, title: '', icon: 'lucide:layout-das
 
 const scaling = ref(1);
 const wrapEl = ref<HTMLElement | null>(null);
+const rootEl = ref<HTMLElement | null>(null);
+/** 整页高度（编辑器吃满视口，不再出现外层滚动条） */
+const rootHeight = ref('100%');
+function fitRootHeight() {
+  const el = rootEl.value;
+  if (!el) return;
+  const top = el.getBoundingClientRect().top + window.scrollY;
+  const h = Math.max(420, window.innerHeight - top - 4);
+  rootHeight.value = h + 'px';
+}
 
 const selected = computed<W | null>(() => widgets.value.find((w) => w.id === selectedId.value) || null);
 
@@ -255,35 +265,67 @@ function applyTheme(t: any) {
 type WidgetTypeMeta = { type: string; name: string; icon: string; w?: number; h?: number; hint?: string };
 
 const TYPES: WidgetTypeMeta[] = [
-  { type: 'bar', name: '柱状图', icon: '📊' },
-  { type: 'line', name: '折线图', icon: '📈' },
-  { type: 'pie', name: '饼图', icon: '🥧' },
-  { type: 'kpi', name: '指标卡', icon: '🔢' },
-  { type: 'table', name: '明细表', icon: '🧾' },
-  { type: 'pivot', name: '透视表', icon: '🔲' },
-  { type: 'progress', name: '进度榜', icon: '📶' },
-  { type: 'filter', name: '筛选器', icon: '🔎' },
-  { type: 'text', name: '文本', icon: '🔤' },
-  { type: 'barStack', name: '堆叠柱', icon: '🧱' },
-  { type: 'barH', name: '横向条', icon: '➖' },
-  { type: 'area', name: '面积图', icon: '🌄' },
-  { type: 'scatter', name: '散点图', icon: '🔵' },
-  { type: 'gauge', name: '仪表盘', icon: '🎛' },
-  { type: 'radar', name: '雷达图', icon: '🕸' },
-  { type: 'word', name: '词云', icon: '🔠' },
+  { type: 'bar', name: '柱状图', icon: 'bar' },
+  { type: 'line', name: '折线图', icon: 'line' },
+  { type: 'pie', name: '饼图', icon: 'pie' },
+  { type: 'kpi', name: '指标卡', icon: 'kpi' },
+  { type: 'table', name: '明细表', icon: 'table' },
+  { type: 'pivot', name: '透视表', icon: 'pivot' },
+  { type: 'progress', name: '进度榜', icon: 'progress' },
+  { type: 'filter', name: '筛选器', icon: 'filter' },
+  { type: 'text', name: '文本', icon: 'text' },
+  { type: 'barStack', name: '堆叠柱', icon: 'barStack' },
+  { type: 'barH', name: '横向条', icon: 'barH' },
+  { type: 'area', name: '面积图', icon: 'area' },
+  { type: 'scatter', name: '散点图', icon: 'scatter' },
+  { type: 'gauge', name: '仪表盘', icon: 'gauge' },
+  { type: 'radar', name: '雷达图', icon: 'radar' },
+  { type: 'word', name: '词云', icon: 'word' },
   // ↓ 扩充类型：w/h 与下方 SIZE 保持一致（SIZE 是 addWidget / changeType 实际取用的表）
-  { type: 'funnel', name: '漏斗图', icon: '🔻', w: 480, h: 360, hint: '按维度逐级收缩，看转化 / 流失' },
-  { type: 'heatmap', name: '热力图', icon: '🔥', w: 640, h: 380, hint: '两个维度交叉，值列求和后按颜色深浅展示' },
-  { type: 'treemap', name: '矩形树图', icon: '📦', w: 640, h: 380, hint: '面积表示大小，适合看构成占比' },
-  { type: 'sunburst', name: '旭日图', icon: '🌞', w: 480, h: 400, hint: '用前两列构造两层层级，看占比拆分' },
-  { type: 'ring', name: '进度环', icon: '⭕', w: 320, h: 320, hint: '值列求和 / 目标值，展示完成率' },
-  { type: 'liquid', name: '水位图', icon: '💧', w: 320, h: 320, hint: '环形水位模拟（不依赖 echarts-liquidfill）' },
-  { type: 'statGroup', name: '多指标卡', icon: '🧮', w: 720, h: 160, hint: '一行 3 个 KPI，取前 3 行或前 3 个数值列' },
-  { type: 'timeline', name: '时间轴', icon: '🕒', w: 380, h: 380, hint: '前两列作为时间 + 文本，竖向时间线' },
-  { type: 'image', name: '图片', icon: '🖼', w: 420, h: 260, hint: '按图片地址铺满，cover 裁切' },
-  { type: 'divider', name: '分割线', icon: '📏', w: 640, h: 120, hint: '标题条 / 分割线，可设左中右对齐' },
+  { type: 'funnel', name: '漏斗图', icon: 'funnel', w: 480, h: 360, hint: '按维度逐级收缩，看转化 / 流失' },
+  { type: 'heatmap', name: '热力图', icon: 'heatmap', w: 640, h: 380, hint: '两个维度交叉，值列求和后按颜色深浅展示' },
+  { type: 'treemap', name: '矩形树图', icon: 'treemap', w: 640, h: 380, hint: '面积表示大小，适合看构成占比' },
+  { type: 'sunburst', name: '旭日图', icon: 'sunburst', w: 480, h: 400, hint: '用前两列构造两层层级，看占比拆分' },
+  { type: 'ring', name: '进度环', icon: 'ring', w: 320, h: 320, hint: '值列求和 / 目标值，展示完成率' },
+  { type: 'liquid', name: '水位图', icon: 'liquid', w: 320, h: 320, hint: '环形水位模拟（不依赖 echarts-liquidfill）' },
+  { type: 'statGroup', name: '多指标卡', icon: 'statGroup', w: 720, h: 160, hint: '一行 3 个 KPI，取前 3 行或前 3 个数值列' },
+  { type: 'timeline', name: '时间轴', icon: 'timeline', w: 380, h: 380, hint: '前两列作为时间 + 文本，竖向时间线' },
+  { type: 'image', name: '图片', icon: 'image', w: 420, h: 260, hint: '按图片地址铺满，cover 裁切' },
+  { type: 'divider', name: '分割线', icon: 'divider', w: 640, h: 120, hint: '标题条 / 分割线，可设左中右对齐' },
 ];
 
+// 组件库图标（内联 SVG path，24×24，stroke 描边，避免 emoji 在不同系统下样式不一）
+const ICONS: Record<string, string[]> = {
+  bar: ['M4 20V11', 'M10 20V5', 'M16 20v-6', 'M2 20h20'],
+  barStack: ['M4 20V13', 'M4 13V8', 'M10 20V10', 'M10 10V6', 'M16 20v-6', 'M16 14V9', 'M2 20h20'],
+  barH: ['M3 6h13', 'M3 12h18', 'M3 18h8'],
+  line: ['M3 16l5-6 4 3 6-8', 'M3 21h18'],
+  area: ['M3 16l5-6 4 3 6-8v11H3z'],
+  pie: ['M12 3a9 9 0 109 9h-9V3z'],
+  ring: ['M12 4a8 8 0 108 8', 'M12 9a3 3 0 103 3'],
+  scatter: ['M7 16a1.6 1.6 0 100-3.2A1.6 1.6 0 007 16z', 'M12 10a1.6 1.6 0 100-3.2A1.6 1.6 0 0012 10z', 'M17 14a1.6 1.6 0 100-3.2A1.6 1.6 0 0017 14z'],
+  gauge: ['M4 17a8 8 0 1116 0', 'M12 17l4-5'],
+  radar: ['M12 3l7 5-3 9H8L5 8z', 'M12 8l3.5 2.5-1.5 4.5h-4L8.5 10.5z'],
+  word: ['M3 9h4l2 7 3-9 3 9 2-7h4'],
+  funnel: ['M3 5h18l-7 8v6l-4-2v-4L3 5z'],
+  heatmap: ['M4 4h5v5H4z', 'M11 4h4v5h-4z', 'M17 4h3v5h-3z', 'M4 11h5v5H4z', 'M11 11h4v5h-4z', 'M17 11h3v5h-3z', 'M4 18h5v2H4z', 'M11 18h4v2h-4z'],
+  treemap: ['M4 4h9v9H4z', 'M15 4h5v5h-5z', 'M15 11h5v9h-5z', 'M4 15h9v5H4z'],
+  sunburst: ['M12 12V3', 'M12 12l6-6', 'M12 12h9', 'M12 12l6 6', 'M12 12v9', 'M12 12l-6 6', 'M12 12H3', 'M12 12L6 6'],
+  liquid: ['M12 3s6 6.5 6 10a6 6 0 11-12 0c0-3.5 6-10 6-10z'],
+  kpi: ['M4 6h16v12H4z', 'M8 15v-3', 'M12 15V9', 'M16 15v-5'],
+  statGroup: ['M3 6h8v12H3z', 'M13 6h8v5h-8z', 'M13 13h8v5h-8z'],
+  table: ['M3 5h18v14H3z', 'M3 10h18', 'M9 5v14', 'M15 5v14'],
+  pivot: ['M3 5h18v14H3z', 'M3 10h18', 'M10 5v14', 'M14 10v9'],
+  progress: ['M4 7h10', 'M4 12h16', 'M4 17h6'],
+  filter: ['M3 5h18l-7 8v6l-4-2v-4L3 5z'],
+  text: ['M5 6h14', 'M12 6v12', 'M9 18h6'],
+  timeline: ['M12 3a9 9 0 100 18 9 9 0 000-18z', 'M12 7v5l3 2'],
+  image: ['M3 5h18v14H3z', 'M7 10l3 3 3-4 4 5H7z'],
+  divider: ['M3 12h18', 'M6 7h12', 'M6 17h12'],
+};
+function iconPaths(key: string): string[] {
+  return ICONS[key] || ICONS.bar;
+}
 const SIZE: Record<string, { w: number; h: number }> = {
   bar: { w: 560, h: 340 },
   line: { w: 560, h: 340 },
@@ -894,21 +936,30 @@ function onKeydown(ev: KeyboardEvent) {
 onMounted(async () => {
   window.addEventListener('resize', onResize);
   window.addEventListener('keydown', onKeydown);
+  window.addEventListener('resize', fitRootHeight);
   await Promise.all([loadConns(), loadParents()]);
   await load();
   await loadTables();
   setTimeout(fitScale, 120);
+  setTimeout(fitRootHeight, 60);
+  setTimeout(fitRootHeight, 400);
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize);
   window.removeEventListener('keydown', onKeydown);
+  window.removeEventListener('resize', fitRootHeight);
   endDrag();
 });
 </script>
 
 <template>
-  <div v-loading="loading" class="flex h-full min-h-0 w-full flex-col gap-2 p-2">
+  <div
+    ref="rootEl"
+    v-loading="loading"
+    class="flex min-h-0 w-full flex-col gap-2 overflow-hidden p-2"
+    :style="{ height: rootHeight }"
+  >
     <!-- 顶栏 -->
     <div class="flex flex-wrap items-center gap-2 rounded-lg border bg-white px-3 py-1.5 dark:border-gray-700 dark:bg-gray-900">
       <el-button size="small" text @click="backToList">← 返回</el-button>
@@ -1008,7 +1059,17 @@ onBeforeUnmount(() => {
                 :title="t.hint || t.name"
                 @click="addWidget(t.type)"
               >
-                <span class="text-lg leading-5">{{ t.icon }}</span>
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  class="h-5 w-5 text-gray-500 group-hover:text-primary dark:text-gray-400"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path v-for="(d, i) in iconPaths(t.icon)" :key="i" :d="d" />
+                </svg>
                 <span class="truncate text-gray-600 group-hover:text-primary dark:text-gray-300">{{ t.name }}</span>
               </button>
             </div>
@@ -1087,7 +1148,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 中：画布 -->
-      <div ref="wrapEl" class="relative min-h-0 flex-1 overflow-auto rounded-lg border bg-gray-100 p-4 dark:border-gray-700 dark:bg-gray-800">
+      <div ref="wrapEl" class="relative flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-lg border bg-gray-100 p-4 dark:border-gray-700 dark:bg-gray-800">
         <div
           class="relative"
           :style="{ width: `${canvasW * scaling}px`, height: `${canvasH * scaling}px` }"
