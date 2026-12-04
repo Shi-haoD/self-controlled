@@ -705,10 +705,13 @@ function bringFront(w: W) {
 /* ---------------- 拖拽 / 缩放 / 对齐 ---------------- */
 const drag = reactive({ on: false, mode: '', startX: 0, startY: 0, orig: { x: 0, y: 0, w: 0, h: 0 } });
 const SNAP = 6;
+/** 拖拽吸附开关（关闭后不产生对齐参考线，也不吸附；网格背景独立控制） */
+const snapEnabled = ref(true);
 
 function snapLines(w: W, nx: number, ny: number) {
   const vlines: number[] = [];
   const hlines: number[] = [];
+  if (!snapEnabled.value) return { vlines, hlines };
   const candV: number[] = [Math.round(canvasW.value / 2)];
   const candH: number[] = [Math.round(canvasH.value / 2)];
   widgets.value.forEach((o) => {
@@ -1387,7 +1390,7 @@ onBeforeUnmount(() => {
                 background: themePreset.panel || (theme === 'dark' ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.9)'),
                 cursor: w.locked ? 'not-allowed' : 'default',
               }"
-              @click.stop="select(w)"
+              @click.stop="!w.locked && select(w)"
               @mouseenter="hoverId = w.id"
               @mouseleave="hoverId = ''"
             >
@@ -1734,6 +1737,10 @@ onBeforeUnmount(() => {
               </el-form-item>
               <el-form-item label="网格">
                 <el-switch v-model="showGrid" />
+              </el-form-item>
+              <el-form-item label="拖拽吸附">
+                <el-switch v-model="snapEnabled" />
+                <span class="ml-2 text-[11px] text-gray-400">关闭后拖动不吸附对齐线</span>
               </el-form-item>
               <el-form-item label="背景（CSS）">
                 <el-input v-model="background" placeholder="linear-gradient(...) 或 #0B1220" />
