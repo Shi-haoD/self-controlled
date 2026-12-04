@@ -14,16 +14,52 @@ const props = defineProps<{
   data?: { columns: string[]; rows: any[][]; error?: string } | null;
   dark?: boolean;
   editable?: boolean;
+  /** 主题预设：{ panel, text, sub, accent, palette } */
+  themePreset?: any;
+  /** 联动筛选值（为空表示未联动） */
+  linkValue?: string;
 }>();
+
+const emit = defineEmits<{ (e: 'pick', name: string): void }>();
 
 const chartEl = ref<HTMLElement | null>(null);
 let chart: any = null;
 
-const rows = computed<any[][]>(() => props.data?.rows || []);
+const rawRows = computed<any[][]>(() => props.data?.rows || []);
 const columns = computed<string[]>(() => props.data?.columns || []);
 const error = computed(() => props.data?.error || props.widget?.sqlError || '');
 
 const dimIndex = computed(() => Number(props.widget?.dimIndex ?? 0));
+
+/* ---------------- 联动筛选：在 SQL 结果上做客户端过滤 ---------------- */
+const linkValue = computed(() => String(props.linkValue ?? ''));
+const linkField = computed(() => String(props.widget?.linkedField ?? '').trim());
+/** 联动字段在结果列中的下标；未配置时回落到维度列 / 第一列 */
+const linkColIndex = computed(() => {
+  if (linkField.value) return columns.value.indexOf(linkField.value);
+  return Number(props.widget?.dimIndex ?? 0);
+});
+
+/** 过滤后的结果行（所有渲染都基于它） */
+const rows = computed<any[][]>(() => {
+  const v = linkValue.value;
+  if (!v) return rawRows.value;
+  const ci = linkColIndex.value;
+  // 字段不存在（或越界）时不做过滤，避免把组件全部筛空
+  if (ci < 0 || ci >= columns.value.length) return rawRows.value;
+  return rawRows.value.filter((r) => String(r[ci] ?? '') === v);
+});
+
+const filteredEmpty = computed(() => !!linkValue.value && columns.value.length > 0 && rows.value.length === 0);
+
+/** 表格 / 列表行点击：取联动字段的值抛给编辑器 */
+function pickRow(r: any[]) {
+  const i = linkColIndex.value;
+  if (i < 0 || i >= r.length) return;
+  const v = r[i];
+  if (v !== undefined && v !== null && String(v) !== '') emit('pick', String(v));
+}
+
 const valIndex = computed(() => {
   const v = props.widget?.valIndex;
   if (v === undefined || v === null || v === '') {
@@ -62,6 +98,35 @@ const kpiLabel = computed(() => props.widget?.title || columns.value[valIndex.va
 
 const maxVal = computed(() => Math.max(1, ...values.value));
 
+/* ---------------- 主题预设取色 ---------------- */
+const palette = computed<string[]>(() => {
+  const p = props.themePreset?.palette;
+  return Array.isArray(p) && p.length ? p : ['#3B82F6', '#22C55E', '#F59E0B', '#EF4444', '#8B5CF6'];
+});
+
+function num(v: any): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** 词云：取前 20 行，按数值映射字号（纯 HTML/CSS，不引入新依赖） */
+const wordItems = computed(() => {
+  const list = rows.value.slice(0, 20);
+  const vals = list.map((r) => num(r[valIndex.value]));
+  const max = Math.max(1, ...vals);
+  const min = list.length ? Math.min(...vals) : 0;
+  const span = Math.max(1, max - min);
+  return list.map((r, i) => {
+    const value = vals[i] ?? 0;
+    return {
+      text: String(r[dimIndex.value] ?? ''),
+      value,
+      size: Math.round(12 + ((value - min) / span) * 22),
+      color: palette.value[i % palette.value.length]!,
+    };
+  });
+});
+
 const tableRows = computed(() => rows.value.slice(0, Number(props.widget?.pageSize || 100) || 100));
 
 /** 透视表 */
@@ -99,15 +164,36 @@ function customOption(): any {
 }
 
 function buildOption() {
-  const color = props.widget?.color || '#3B82F6';
+  const tp = props.themePreset || {};
   const type = props.widget?.type;
-  const axisColor = props.dark ? '#94A3B8' : '#6B7280';
+  const accent = props.widget?.color || tp.accent || '#3B82F6';
+  const axisColor = tp.sub || (props.dark ? '#94A3B8' : '#6B7280');
   const splitColor = props.dark ? 'rgba(148,163,184,.2)' : '#F1F5F9';
   const override = customOption();
+  const wrap = (base: any) => (override ? mergeDeep(base, override) : base);
+
+  const categoryAxis = {
+    type: 'category',
+    data: categories.value,
+    axisLabel: {
+      color: axisColor,
+      fontSize: 10,
+      interval: 0,
+      rotate: categories.value.length > 6 ? 30 : 0,
+      hideOverlap: true,
+    },
+    axisLine: { lineStyle: { color: splitColor } },
+    axisTick: { show: false },
+  };
+  const valueAxis = {
+    type: 'value',
+    axisLabel: { color: axisColor, fontSize: 10 },
+    splitLine: { lineStyle: { color: splitColor } },
+  };
 
   if (type === 'pie') {
     const base = {
-      color: [color, '#22C55E', '#F59E0B', '#EF4444', '#8B5CF6', '#06B6D4', '#EC4899', '#84CC16'],
+      color: palette.value,
       tooltip: { trigger: 'item' },
       legend: { bottom: 0, textStyle: { color: axisColor, fontSize: 10 } },
       series: [
@@ -120,62 +206,179 @@ function buildOption() {
         },
       ],
     };
-    return override ? mergeDeep(base, override) : base;
+    return wrap(base);
   }
 
-  const isLine = type === 'line';
-  const base = {
-    color: [color],
-    tooltip: { trigger: 'axis' },
-    grid: { left: 48, right: 18, top: 26, bottom: 30, containLabel: true },
-    xAxis: {
-      type: 'category',
-      data: categories.value,
-      axisLabel: {
-        color: axisColor,
-        fontSize: 10,
-        interval: 0,
-        rotate: categories.value.length > 6 ? 30 : 0,
-        hideOverlap: true,
+  /* 仪表盘：取第一行第一列数值 */
+  if (type === 'gauge') {
+    const first = rows.value[0] || [];
+    const raw = first[0];
+    const firstIsNum = raw !== undefined && raw !== null && Number.isFinite(Number(raw));
+    const v = firstIsNum ? num(raw) : num(first[valIndex.value] ?? raw);
+    const max = Math.max(100, Math.ceil((v * 1.2) / 10) * 10);
+    const base = {
+      series: [
+        {
+          type: 'gauge',
+          min: 0,
+          max,
+          progress: { show: true, width: 12, itemStyle: { color: accent } },
+          axisLine: {
+            lineStyle: { width: 12, color: [[1, props.dark ? 'rgba(148,163,184,.2)' : '#E2E8F0']] },
+          },
+          axisTick: { show: false },
+          splitLine: { length: 8, lineStyle: { color: axisColor } },
+          axisLabel: { color: axisColor, fontSize: 9, distance: 14 },
+          pointer: { itemStyle: { color: accent } },
+          anchor: { show: true, itemStyle: { color: accent } },
+          detail: {
+            fontSize: 22,
+            color: accent,
+            offsetCenter: [0, '66%'],
+            formatter: (n: number) => fmtNum(n),
+          },
+          title: { show: false },
+          data: [{ value: v, name: props.widget?.title || '' }],
+        },
+      ],
+    };
+    return wrap(base);
+  }
+
+  /* 雷达：取前若干行，indicator 用维度列（默认第一列）名 */
+  if (type === 'radar') {
+    const list = rows.value.slice(0, 8);
+    const maxV = Math.max(1, ...list.map((r) => num(r[valIndex.value])));
+    const base = {
+      color: palette.value,
+      tooltip: { trigger: 'item' },
+      radar: {
+        indicator: list.map((r) => ({ name: String(r[dimIndex.value] ?? ''), max: maxV })),
+        radius: '62%',
+        center: ['50%', '52%'],
+        axisName: { color: axisColor, fontSize: 9 },
+        axisLine: { lineStyle: { color: splitColor } },
+        splitLine: { lineStyle: { color: splitColor } },
+        splitArea: {
+          areaStyle: {
+            color: props.dark ? ['rgba(255,255,255,.02)', 'rgba(255,255,255,.05)'] : ['#FFFFFF', '#F8FAFC'],
+          },
+        },
       },
-      axisLine: { lineStyle: { color: splitColor } },
-      axisTick: { show: false },
-    },
-    yAxis: {
-      type: 'value',
-      axisLabel: { color: axisColor, fontSize: 10 },
-      splitLine: { lineStyle: { color: splitColor } },
-    },
+      series: [
+        {
+          type: 'radar',
+          symbolSize: 4,
+          lineStyle: { color: accent, width: 2 },
+          itemStyle: { color: accent },
+          areaStyle: { opacity: 0.25 },
+          data: [
+            {
+              value: list.map((r) => num(r[valIndex.value])),
+              name: props.widget?.title || '指标',
+            },
+          ],
+        },
+      ],
+    };
+    return wrap(base);
+  }
+
+  /* 堆叠柱：数值列各成一条 series，全部 stack: 'total' */
+  if (type === 'barStack') {
+    const stackCols = columns.value
+      .map((c, i) => ({ c, i }))
+      .filter(({ i }) => i !== dimIndex.value && rows.value.some((r) => typeof r[i] === 'number'))
+      .slice(0, 5);
+    const seriesCols = stackCols.length
+      ? stackCols
+      : [{ c: columns.value[valIndex.value] || '数值', i: valIndex.value }];
+    const base = {
+      color: palette.value,
+      tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+      ...(seriesCols.length > 1
+        ? { legend: { top: 0, textStyle: { color: axisColor, fontSize: 10 } } }
+        : {}),
+      grid: {
+        left: 48,
+        right: 18,
+        top: seriesCols.length > 1 ? 36 : 26,
+        bottom: 30,
+        containLabel: true,
+      },
+      xAxis: categoryAxis,
+      yAxis: valueAxis,
+      series: seriesCols.map((sc) => ({
+        name: sc.c || '数值',
+        type: 'bar',
+        stack: 'total',
+        barMaxWidth: 28,
+        data: rows.value.map((r) => num(r[sc.i])),
+      })),
+    };
+    return wrap(base);
+  }
+
+  const isLine = type === 'line' || type === 'area';
+  const isH = type === 'barH';
+  const isScatter = type === 'scatter';
+  const base = {
+    color: [accent],
+    tooltip: { trigger: 'axis' },
+    grid: { left: isH ? 78 : 48, right: 18, top: 26, bottom: 30, containLabel: true },
+    xAxis: isH ? { ...valueAxis } : categoryAxis,
+    yAxis: isH ? { ...categoryAxis, axisLabel: { ...categoryAxis.axisLabel, rotate: 0 } } : valueAxis,
     series: [
       {
-        type: isLine ? 'line' : 'bar',
+        type: isLine ? 'line' : isScatter ? 'scatter' : 'bar',
         data: values.value,
-        smooth: isLine,
-        areaStyle: isLine ? { opacity: 0.12 } : undefined,
-        barMaxWidth: 28,
-        itemStyle: { borderRadius: isLine ? 0 : [4, 4, 0, 0] },
+        ...(isLine ? { smooth: true, lineStyle: { width: 2 } } : {}),
+        ...(isScatter ? { symbolSize: 9 } : {}),
+        ...(type === 'area' ? { areaStyle: { opacity: 0.28 } } : {}),
+        ...(isLine || isScatter
+          ? {}
+          : {
+              barMaxWidth: 28,
+              itemStyle: { borderRadius: isH ? [0, 4, 4, 0] : [4, 4, 0, 0] },
+            }),
       },
     ],
   };
-  return override ? mergeDeep(base, override) : base;
+  return wrap(base);
 }
 
 function renderChart() {
   if (!chartEl.value) return;
-  if (!chart) chart = echarts.init(chartEl.value);
+  if (!chart) {
+    chart = echarts.init(chartEl.value);
+    // 点图联动：把点击项 name 抛给编辑器（仅类目型图表有意义）
+    chart.on('click', (p: any) => {
+      const clickable = ['bar', 'line', 'pie', 'barStack', 'barH', 'area', 'scatter'];
+      if (!clickable.includes(String(props.widget?.type))) return;
+      const n = p?.name ?? p?.data?.name ?? '';
+      if (n !== undefined && n !== null && String(n) !== '') emit('pick', String(n));
+    });
+  }
   chart.setOption(buildOption(), true);
   chart.resize();
 }
 
-const needChart = computed(() => ['bar', 'line', 'pie'].includes(String(props.widget?.type)));
+const needChart = computed(() =>
+  ['bar', 'line', 'pie', 'barStack', 'barH', 'area', 'scatter', 'gauge', 'radar'].includes(
+    String(props.widget?.type),
+  ),
+);
 
 watch(
   () => [
     props.data,
+    props.linkValue,
+    props.themePreset,
     props.widget?.type,
     props.widget?.color,
     props.widget?.dimIndex,
     props.widget?.valIndex,
+    props.widget?.linkedField,
     props.widget?.echartsOption,
     props.dark,
   ],
@@ -194,10 +397,15 @@ nextTick(() => {
 
 let ro: any = null;
 watch(chartEl, (el) => {
+  ro?.disconnect?.();
+  ro = null;
   if (el) {
-    ro?.disconnect?.();
     ro = new ResizeObserver(() => chart?.resize?.());
     ro.observe(el);
+  } else {
+    // 组件类型切到非图表时销毁实例，避免复用已脱离 DOM 的旧实例
+    chart?.dispose?.();
+    chart = null;
   }
 });
 
@@ -218,6 +426,12 @@ onBeforeUnmount(() => {
       <span class="truncate text-xs font-medium" :style="{ fontSize: `${widget.fontSize || 12}px` }">
         {{ widget.title || '未命名组件' }}
       </span>
+      <span
+        v-if="linkValue && columns.length && linkColIndex >= 0"
+        class="shrink-0 rounded bg-amber-100 px-1 text-[9px] text-amber-700 dark:bg-amber-500/20 dark:text-amber-300"
+      >
+        联动 {{ linkValue }}
+      </span>
       <span v-if="data?.rowCount !== undefined" class="ml-auto shrink-0 text-[10px] opacity-50">
         {{ data?.rowCount }} 行
       </span>
@@ -225,6 +439,10 @@ onBeforeUnmount(() => {
 
     <div v-if="error" class="m-2 rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] text-rose-600">
       {{ error }}
+    </div>
+
+    <div v-if="filteredEmpty" class="mx-2 mt-1 rounded bg-amber-50 px-2 py-1 text-[10px] text-amber-600">
+      联动「{{ linkValue }}」无匹配数据
     </div>
 
     <!-- KPI -->
@@ -240,8 +458,9 @@ onBeforeUnmount(() => {
       <div
         v-for="(c, i) in categories.slice(0, 6)"
         :key="c + i"
-        class="flex items-center gap-2 text-[11px]"
+        class="flex cursor-pointer items-center gap-2 text-[11px] hover:opacity-70"
         :class="dark ? 'text-slate-300' : 'text-gray-600'"
+        @click.stop="emit('pick', c)"
       >
         <span class="w-[38%] truncate" :title="c">{{ c }}</span>
         <div class="h-2 flex-1 overflow-hidden rounded" :class="dark ? 'bg-white/10' : 'bg-gray-100'">
@@ -275,6 +494,24 @@ onBeforeUnmount(() => {
 
     <!-- 图表 -->
     <div v-else-if="needChart" ref="chartEl" class="min-h-0 flex-1"></div>
+
+    <!-- 词云：HTML/CSS 渲染，按数值调字号，不引入新依赖 -->
+    <div
+      v-else-if="widget.type === 'word'"
+      class="flex min-h-0 flex-1 flex-wrap content-center items-center justify-center gap-x-2 gap-y-1 overflow-hidden px-2"
+    >
+      <span
+        v-for="(it, i) in wordItems"
+        :key="it.text + i"
+        class="cursor-pointer leading-none transition hover:opacity-70"
+        :style="{ color: it.color, fontSize: `${it.size}px` }"
+        :title="`${it.text}：${it.value}`"
+        @click.stop="emit('pick', it.text)"
+      >
+        {{ it.text }}
+      </span>
+      <div v-if="!wordItems.length" class="py-6 text-center text-[11px] opacity-50">没有数据</div>
+    </div>
 
     <!-- 透视表 -->
     <div v-else-if="widget.type === 'pivot'" class="min-h-0 flex-1 overflow-auto px-1 pb-1">
@@ -358,7 +595,7 @@ onBeforeUnmount(() => {
           </tr>
         </thead>
         <tbody :class="dark ? 'text-slate-300' : 'text-gray-600'">
-          <tr v-for="(r, ri) in tableRows" :key="ri">
+          <tr v-for="(r, ri) in tableRows" :key="ri" class="cursor-pointer hover:bg-black/5" @click.stop="pickRow(r)">
             <td
               v-for="(c, ci) in r"
               :key="ci"

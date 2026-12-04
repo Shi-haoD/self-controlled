@@ -43,7 +43,7 @@ Nginx（frontend 容器，监听 8080）
   └─ /uploads/...  → FastAPI 的 StaticFiles（无鉴权、未挂载持久卷）
         │
         ▼
-FastAPI（uvicorn，compose 里 2 个 worker）
+FastAPI（uvicorn，compose 里 1 个 worker：AI 任务状态在进程内存，必须单 worker）
   ├─ 启动时：create_all 建表 + 跑 init_database.py + 起一个进程内定时调度器
   ├─ /api/v1/auth /user /menu /timezone /system /worklog   ← Vben 脚手架 / 遗留
   ├─ /api/v1/biz /admin                                    ← 通用 CRUD（业务主力）
@@ -76,7 +76,7 @@ PostgreSQL 16
 | # | 文件 | 先读它的理由 |
 | --- | --- | --- |
 | 1 | `README.md` | 项目定位、技术栈、目录、部署入口，10 分钟建立边界 |
-| 2 | `docker-compose.yml` | 真实运行拓扑：3 个服务、2 workers、启动命令、卷和环境变量 |
+| 2 | `docker-compose.yml` | 真实运行拓扑：3 个服务、1 worker、启动命令、卷和环境变量 |
 | 3 | `backend/app/main.py` | 所有后端路由的总装配线；看它就知道“有哪些模块、各自挂在哪” |
 | 4 | `backend/app/core/deps.py` + `core/perms.py` | 认证与权限的全部真相：JWT 解析、当前用户、权限码、超级管理员 |
 | 5 | `backend/app/api/v1/biz.py` | 一套通用 CRUD 覆盖十几个实体，是全站业务页面的底座 |
@@ -189,7 +189,8 @@ postgres:16-alpine  (self_postgres, 512MB, volume postgres_data)
    │  健康检查通过后
    ▼
 backend (python:3.12-slim, 1GB)
-   command: cd /app/sql && python init_database.py && uvicorn ... --workers 2
+   command: cd /app/sql && python init_database.py && uvicorn ... --workers 1
+   # AI 任务状态在进程内存（AI_TASKS），必须单 worker；多 worker 会导致轮询 missing
    │
    ▼
 frontend (node:22 构建 → nginx:stable-alpine, 512MB, 8080)
@@ -358,7 +359,7 @@ ai_conversation / ai_message / ai_usage / ai_api_key / ai_key_audit
 
 - `ai.py` 的 provider Key 是明文存 `ai_provider.api_key`（管理页只返回掩码）；`apikey.py` 另有一套加密 Key 管理，两者不是同一套。
 - `ai_task` 的三类任务是 `report` / `wecom` / `ppt`，通过 `_step(tid, ...)` 记录执行步骤，前端 2 秒轮询。
-- **任务状态在 `AI_TASKS` 进程内字典里**（`ai_task.py:108`，注释写“单 worker 足够”），而 compose 是 `--workers 2`：任务可能在 A worker 创建、轮询打到 B worker，直接返回 `missing`。同理，`automation.py` 的 `scheduler_loop` 每个 worker 都会跑一份。
+- **任务状态在 `AI_TASKS` 进程内字典里**（`ai_task.py:108`，注释写“单 worker 足够”），所以 uvicorn 必须 `--workers 1`：多 worker 时任务可能在 A worker 创建、轮询打到 B worker，直接返回 `missing`。同理，`automation.py` 的 `scheduler_loop` 每个 worker 都会跑一份，多 worker 会重复执行定时任务。
 - AI 失败时会走 `_fallback_markdown` 规则版，前端显示 `aiUsed=false`；这是有意的降级，不是 bug。
 
 ### 2.8 自定义大屏 / 报表链路
@@ -540,7 +541,7 @@ ai_conversation / ai_message / ai_usage / ai_api_key / ai_key_audit
 
 **要观察的点**：
 
-- `AI_TASKS` 是进程内字典（TTL 1 小时），重启丢失；2 workers 下轮询可能落到另一个 worker。
+- `AI_TASKS` 是进程内字典（TTL 1 小时），重启丢失；必须单 worker，多 worker 下轮询可能落到另一个 worker。
 - `_data_digest` 的 `is_admin` 判断是 `username == "admin"`，不是角色。
 - `_ai_write` 的 provider 选择、协议差异、thinking 参数、失败降级。
 - 导出接口只校验 `report.ai.view`，不校验数据归属（导出内容来自当前用户还是全部，取决于生成时的 digest）。
@@ -716,7 +717,7 @@ pnpm dev:play        # 或 pnpm dev，然后选 playground
 
 **练**：写一个最小脚本，用 `ai_client.call` 直接调一个 provider；再写一个 pytest，mock httpx 返回，断言 `parse_response` 对两种协议都能解析。
 
-**过关标准**：能解释为什么 AI 任务在 2 workers 下会“missing”；能说出三种导出各自用的库和入口函数。
+**过关标准**：能解释为什么 AI 任务在多 worker 下会“missing”；能说出三种导出各自用的库和入口函数。
 
 ### 6.6 阶段 5：自定义页面（2 天）
 
@@ -769,7 +770,7 @@ pnpm dev:play        # 或 pnpm dev，然后选 playground
 2. 新增一个页面要改哪几个文件？新增一个业务接口要改哪几个文件？
 3. 权限码怎么组成？前端和后端各在哪校验？
 4. 为什么普通用户列表只看自己，但可能改到别人的记录？怎么修？
-5. 服务重启后 AI 任务为什么丢？2 workers 下还有什么问题？
+5. 服务重启后 AI 任务为什么丢？多 worker 下除了 missing 还有什么问题？
 6. 为什么给模型加字段后接口会 500？
 7. 为什么 `sys_*` 用户重启会消失？怎么改？
 8. 生产 nginx 需要哪条 rewrite？仓库里为什么没有？
@@ -883,7 +884,7 @@ pnpm dev:play        # 或 pnpm dev，然后选 playground
 | P0-5 | P0 ⚠️ | `report/mindmap` 引用 `mind-elixir`，但 `package.json`/lockfile 没有 | `views/report/mindmap/index.vue:8-10`；`playground/package.json` | `pnpm build:play` 可能直接失败。先跑 build 验证，补依赖或移除引用 |
 | P0-6 | P0 ✅ | `deps.py` 打印 Authorization/token/payload；`user.py` 打印用户对象（含密码哈希） | `core/deps.py:38-64`；`api/v1/user.py:13` | JWT/密码哈希进日志。删除 print，改结构化日志且脱敏 |
 | P1-7 | P1 ✅ | 数据范围只作用于列表读：`PUT/DELETE` 按 ID 直接操作，不校验归属；CSV 导出不按用户过滤 | `biz.py:406-477`；`report.py:583-587` | 越权改/删他人记录、导出全部数据。写操作前查 `user_id`，导出加范围 |
-| P1-8 | P1 ✅ | AI 任务状态在进程内 `AI_TASKS`，注释写“单 worker”，compose 是 2 workers；scheduler 每个 worker 都跑 | `ai_task.py:106-108`；`automation.py:718`；`docker-compose.yml:63` | 轮询 `missing`、任务丢失、定时任务重复。改 DB/Redis 或强制 workers=1 |
+| P1-8 | P1 ✅ | AI 任务状态在进程内 `AI_TASKS`，注释写“单 worker”，必须单 worker 运行；scheduler 每个 worker 都跑 | `ai_task.py:106-108`；`automation.py:718`；`docker-compose.yml:70`（`--workers 1`） | 多 worker 时轮询 `missing`、任务丢失、定时任务重复。保持 `--workers 1` 或改 DB/Redis |
 | P1-9 | P1 ✅ | `/uploads` 无鉴权静态挂载；compose 没有 uploads 卷 | `main.py:66-67`；`docker-compose.yml` 只有 postgres_data | 附件可被猜路径下载；容器重建后文件丢失。加鉴权/签名 URL/持久卷 |
 | P1-10 | P1 ✅ | 数据库无版本化迁移；`create_all` 不改已有列；DDL 与模型双源 | `main.py:40`；`database.py:51-53` | 加字段 500、升级靠手工。引入 Alembic 或版本化 SQL 升级脚本 |
 | P1-11 | P1 ✅ | `worklog.py` 路由双 prefix（`/api/v1/worklog/worklog`）、无鉴权、返回裸 list | `worklog.py:8-17`；`main.py:121` | 遗留接口，若被调用可读全部工时。删除或修复 |
@@ -1054,7 +1055,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | python tools\mcp-self-co
 | 业务页全部 404，登录正常 | 前端 `/api/biz/...` 没有 rewrite 到 `/api/v1/...`；本地 dev 也一样 | 补 nginx rewrite 或 vite proxy rewrite。注意 auth 路径本身已带 `/v1`，不要直接改全局 baseURL 造成 `/v1/v1` |
 | 重启 backend 后账号没了 | `init_database.py` 的 DDL DROP `sys_*` | 停用启动初始化，恢复数据 |
 | 加字段后接口 500 | 模型有列、库没有；`create_all` 不 ALTER | `ALTER TABLE` 或迁移 |
-| AI 任务轮询 `missing` | 2 workers + 进程内 `AI_TASKS` | `--workers 1` 或改共享存储 |
+| AI 任务轮询 `missing` | 多 worker + 进程内 `AI_TASKS` | `--workers 1` 或改共享存储 |
 | 流式对话像“一次性吐完” | nginx `proxy_buffering` 未关 | 加 SSE location，`proxy_buffering off` |
 | 上传后刷新 404 | uploads 在容器可写层，重建丢失；或路径没挂载 | 加 volume，检查 `UPLOAD_DIR` |
 | 菜单改了不显示 | 菜单由静态路由驱动 | 改 `router/routes/modules/*.ts` |
@@ -1110,7 +1111,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | python tools\mcp-self-co
 | Protocol | `openai` / `anthropic` 两种上游协议 |
 | Thinking | 部分模型的“深度思考”输出；默认关闭以免等待过久 |
 | TTL | 过期时间；`AI_TASKS` 1 小时 |
-| Worker | uvicorn 进程；compose 起 2 个 |
+| Worker | uvicorn 进程；compose 起 1 个（AI 任务状态在进程内存，必须单 worker） |
 
 ---
 

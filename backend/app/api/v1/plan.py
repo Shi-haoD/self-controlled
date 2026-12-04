@@ -14,6 +14,7 @@ from app.core.deps import get_current_user, get_db
 from app.core.perms import require_perm
 from app.models.biz import BizDaily, BizPlan
 from app.models.user import User
+from app.utils.record_scope import work_record_clause
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -159,6 +160,8 @@ def _heuristic_suggestions(db: Session, year: int) -> List[Dict[str, Any]]:
     top = (
         db.query(BizDaily.project, func.count(BizDaily.id).label("c"))
         .filter(BizDaily.work_date >= date(year, 1, 1))
+        # 「记录数」口径统一：排除纯休息行，见 utils/record_scope
+        .filter(work_record_clause(BizDaily))
         .group_by(BizDaily.project)
         .order_by(func.count(BizDaily.id).desc())
         .limit(2)
@@ -201,6 +204,7 @@ async def plan_ai(
         top_projects = (
             db.query(BizDaily.project, func.count(BizDaily.id))
             .filter(BizDaily.work_date >= date(year, 1, 1))
+            .filter(work_record_clause(BizDaily))
             .group_by(BizDaily.project)
             .order_by(func.count(BizDaily.id).desc())
             .limit(8)
@@ -212,6 +216,7 @@ async def plan_ai(
         types = (
             db.query(BizDaily.work_type, func.count(BizDaily.id))
             .filter(BizDaily.work_date >= date(year, 1, 1))
+            .filter(work_record_clause(BizDaily))
             .group_by(BizDaily.work_type)
             .limit(8)
             .all()
@@ -311,6 +316,8 @@ async def plan_ai_generate(
     rows = (
         db.query(BizDaily)
         .filter(BizDaily.work_date >= start, BizDaily.work_date <= end)
+        # 「记录数」口径统一：排除纯休息行，见 utils/record_scope
+        .filter(work_record_clause(BizDaily))
         .all()
     )
 

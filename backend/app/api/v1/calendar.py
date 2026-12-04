@@ -180,13 +180,13 @@ async def month_view(
         sum(float(r.rest_hours or 0) for r in rows if r.rest_type and "请假" in r.rest_type), 1
     )
 
-    # 日程
-    events = (
-        db.query(BizCalendarEvent)
-        .filter(BizCalendarEvent.event_date >= first, BizCalendarEvent.event_date <= last)
-        .order_by(BizCalendarEvent.event_date, BizCalendarEvent.start_time)
-        .all()
+    # 日程：按创建人隔离（biz_calendar_event 只有 username 字段，按登录名过滤）
+    ev_q = db.query(BizCalendarEvent).filter(
+        BizCalendarEvent.event_date >= first, BizCalendarEvent.event_date <= last
     )
+    if not is_superuser(current_user, db):
+        ev_q = ev_q.filter(BizCalendarEvent.username == current_user.username)
+    events = ev_q.order_by(BizCalendarEvent.event_date, BizCalendarEvent.start_time).all()
     ev_by_day: Dict[str, List[Dict[str, Any]]] = {}
     for e in events:
         key = e.event_date.isoformat()
