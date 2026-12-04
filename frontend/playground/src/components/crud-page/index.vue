@@ -1996,7 +1996,12 @@ async function exportExcel() {
     const XLSX = await ensureXlsx();
     const fields = tableFields.value;
     const aoa: any[][] = [fields.map((f) => f.label)];
-    for (const r of rows.value) {
+    // 与 CSV 导出保持同口径：日常记录默认不含纯休息行（有休息时长且无工作内容）
+    const isRestOnly = (r: any) =>
+      Number(r.rest_hours || 0) > 0 && !String(r.content || '').trim();
+    const exportRows =
+      props.entity === 'daily' ? rows.value.filter((r: any) => !isRestOnly(r)) : rows.value;
+    for (const r of exportRows) {
       aoa.push(
         fields.map((f) => {
           const v = r[f.key];
@@ -2009,7 +2014,11 @@ async function exportExcel() {
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, '数据');
     XLSX.writeFile(wb, `${props.title}-${new Date().toISOString().slice(0, 10)}.xlsx`);
-    ElMessage.success('已导出 Excel');
+    ElMessage.success(
+      props.entity === 'daily'
+        ? `已导出 Excel（${exportRows.length} 行，不含休息行）`
+        : '已导出 Excel',
+    );
   } catch (e: any) {
     ElMessage.error(e?.message || '导出失败');
   }
