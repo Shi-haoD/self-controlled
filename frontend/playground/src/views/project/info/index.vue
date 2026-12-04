@@ -391,7 +391,7 @@ onMounted(() => {
               <th class="border-b px-1 py-2 text-center font-normal">node</th>
               <th class="border-b px-2 py-2 text-left font-normal">紧急度</th>
               <th class="border-b px-2 py-2 text-left font-normal">状态</th>
-            <th class="border-b px-2 py-2 text-right font-normal">操作</th>
+            <th class="sticky right-0 z-20 border-b bg-gray-50 px-2 py-2 text-right font-normal dark:bg-gray-800">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -469,7 +469,7 @@ onMounted(() => {
                   <el-option v-for="s in STATUS" :key="s" :label="s" :value="s" />
                 </el-select>
               </td>
-              <td class="whitespace-nowrap border-b px-2 py-1 text-right align-middle dark:border-gray-800">
+              <td class="sticky right-0 z-10 whitespace-nowrap border-b bg-white px-2 py-1 text-right align-middle dark:border-gray-800 dark:bg-gray-900">
                 <div class="action-bar flex items-center justify-end gap-2">
                   <el-button
                     link

@@ -138,7 +138,7 @@ onMounted(load);
             <th class="border-b px-3 py-2 text-left font-normal">测试地址</th>
             <th class="border-b px-3 py-2 text-left font-normal">svn 地址</th>
             <th class="border-b px-3 py-2 text-left font-normal">备注</th>
-            <th class="w-28 border-b px-3 py-2 text-right font-normal">操作</th>
+            <th class="sticky right-0 z-20 w-28 border-b bg-gray-50 px-3 py-2 text-right font-normal dark:bg-gray-800">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -159,7 +159,7 @@ onMounted(load);
             <td class="border-b px-3 py-2 text-xs text-gray-500 dark:border-gray-800">
               <div class="truncate" :title="r.remark">{{ r.remark || '-' }}</div>
             </td>
-            <td class="border-b px-3 py-2 text-right dark:border-gray-800">
+            <td class="sticky right-0 z-10 border-b bg-white px-3 py-2 text-right dark:border-gray-800 dark:bg-gray-900">
               <el-button link size="small" @click="openEdit(r)">编辑</el-button>
               <el-button link size="small" type="danger" @click="removeRow(r)">删除</el-button>
             </td>
