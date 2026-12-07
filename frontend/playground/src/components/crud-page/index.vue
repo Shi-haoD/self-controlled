@@ -1413,29 +1413,49 @@ function bindEvents() {
         // Univer 1.5：参数形如 { payload: {...}, effectedRanges: [...] }，
         // 真实的新值在 payload 里（不同版本字段名不同，这里逐个兜底）。
         const outer: any = params?.params ?? params ?? {};
-        const p: any = outer?.payload ?? outer;
-        const pp2: any = outer;
-        dbg('valueChanged keys=' + Object.keys(pp2).join(',') + ' payloadKeys=' + Object.keys(p || {}).join(',') + ' json=' + JSON.stringify(p).slice(0, 120));
-        let rr = Number(p.row ?? p.rowIndex ?? p.startRow ?? p.range?.startRow);
-        let cc = Number(p.column ?? p.col ?? p.columnIndex ?? p.startColumn ?? p.range?.startColumn);
-        let vv = p.value ?? p.newValue ?? p.v ?? p.values?.[0]?.[0];
-        // 兜底：从 effectedRanges 取第一个受影响单元格
-        const er: any = (outer?.effectedRanges || params?.effectedRanges || [])[0];
-        if (!Number.isFinite(rr) && er) rr = Number(er.startRow);
-        if (!Number.isFinite(cc) && er) cc = Number(er.startColumn);
-        if (vv === undefined && Number.isFinite(rr) && Number.isFinite(cc)) {
-          try {
-            vv = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.()?.getRange?.(rr, cc, 1, 1)?.getValue?.();
-          } catch {
-            /* ignore */
+        // Univer 1.5 的 SheetValueChanged 结构：
+        //   { payload: { id: 'sheet.mutation.set-range-values', type, params: { unitId, subUnitId, cellValue } },
+        //     effectedRanges: [...] }
+        // 真正的新值在 payload.params.cellValue 里。
+        const pl: any = outer?.payload ?? outer ?? {};
+        const mp: any = pl?.params ?? pl;
+        const cv: any = mp?.cellValue ?? mp?.cellValues ?? null;
+        let got = 0;
+        const put = (r: any, c: any, v: any) => {
+          const rr0 = Number(r);
+          const cc0 = Number(c);
+          if (!Number.isFinite(rr0) || !Number.isFinite(cc0)) return;
+          if (!typedCells.has(rr0)) typedCells.set(rr0, new Map());
+          typedCells.get(rr0)!.set(cc0, v);
+          got += 1;
+          dbg('typed r=' + rr0 + ' c=' + cc0 + ' v=' + String(v ?? '').slice(0, 20));
+        };
+        if (cv && typeof cv === 'object') {
+          // 形式 A：{ row: { col: {v} | 'text' } }
+          for (const rk of Object.keys(cv)) {
+            const colsObj: any = (cv as any)[rk];
+            if (!colsObj || typeof colsObj !== 'object') continue;
+            for (const ck of Object.keys(colsObj)) {
+              const cell: any = colsObj[ck];
+              const v = cell && typeof cell === 'object' ? (cell.v ?? cell.value) : cell;
+              put(rk, ck, v);
+            }
           }
         }
-        if (Number.isFinite(rr) && Number.isFinite(cc)) {
-          if (!typedCells.has(rr)) typedCells.set(rr, new Map());
-          typedCells.get(rr)!.set(cc, vv);
-          dbg('typed r=' + rr + ' c=' + cc + ' v=' + String(vv ?? '').slice(0, 20));
-        } else {
-          dbg('typed skipped r=' + rr + ' c=' + cc);
+        if (!got) {
+          const er: any = (outer?.effectedRanges || params?.effectedRanges || [])[0];
+          let rr = Number(pl?.row ?? pl?.rowIndex ?? er?.startRow);
+          let cc = Number(pl?.column ?? pl?.col ?? er?.startColumn);
+          let vv = pl?.value ?? pl?.newValue;
+          if (!Number.isFinite(vv as any) && Number.isFinite(rr) && Number.isFinite(cc)) {
+            try {
+              vv = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.()?.getRange?.(rr, cc, 1, 1)?.getValue?.();
+            } catch {
+              /* ignore */
+            }
+          }
+          if (Number.isFinite(rr) && Number.isFinite(cc)) put(rr, cc, vv);
+          else dbg('typed skipped r=' + rr + ' c=' + cc);
         }
       } catch {
         /* 事件结构不匹配时忽略，退回读单元格 */
