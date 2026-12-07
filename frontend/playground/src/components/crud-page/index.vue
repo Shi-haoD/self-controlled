@@ -626,6 +626,7 @@ function collectDirtyChanges(): Array<{ id: number; body: Record<string, any> }>
   } catch {
     return out;
   }
+  const ed = openEditorValue();
   const byId = new Map<number, any>();
   rows.value.forEach((r: any) => {
     if (r?.id) byId.set(Number(r.id), r);
@@ -636,10 +637,17 @@ function collectDirtyChanges(): Array<{ id: number; body: Record<string, any> }>
     const id = idRaw === '' || idRaw === null || idRaw === undefined ? null : Number(idRaw);
     const record = id ? byId.get(id) : null;
     if (!record) continue;
+    // 刚被 saveRowNow 写过的行：跳过，避免旧模型值把库改回去
+    {
+      const ts2 = justSaved.get(Number(record.id));
+      if (ts2 && Date.now() - ts2 < 2500) continue;
+    }
     const body: Record<string, any> = {};
     fields.forEach((f: any, c: number) => {
       if (f.readonly) return;
-      const v = normalizeCellValue(line[c + 1], f.type);
+      let rawCell = line[c + 1];
+      if (ed && ed.row === i && ed.col === c + 1) rawCell = ed.value;
+      const v = normalizeCellValue(rawCell, f.type);
       if (v === INVALID_CELL) return;
       const old = record[f.key] === null || record[f.key] === undefined ? '' : String(record[f.key]);
       const nv = v === null ? '' : String(v);
@@ -668,6 +676,7 @@ async function flushDirtyCells() {
   } catch {
     return;
   }
+  const ed = openEditorValue();
   const byId = new Map<number, any>();
   rows.value.forEach((r: any) => {
     if (r?.id) byId.set(Number(r.id), r);
@@ -678,11 +687,21 @@ async function flushDirtyCells() {
     const id = idRaw === '' || idRaw === null || idRaw === undefined ? null : Number(idRaw);
     const record = id ? byId.get(id) : null;
     if (!record) continue;
+    // 刚被 saveRowNow 写过的行：跳过，避免旧模型值把库改回去
+    {
+      const ts2 = justSaved.get(Number(record.id));
+      if (ts2 && Date.now() - ts2 < 2500) continue;
+    }
+    // 这一行刚被 saveRowNow 写过：模型可能还没刷新，别把旧值当改动写回库
+    const ts = justSaved.get(Number(record.id));
+    if (ts && Date.now() - ts < 2500) continue;
     const body: Record<string, any> = {};
     const changed: Array<{ key: string; prev: any }> = [];
     fields.forEach((f: any, c: number) => {
       if (f.readonly) return;
-      const v = normalizeCellValue(line[c + 1], f.type);
+      let rawCell = line[c + 1];
+      if (ed && ed.row === i && ed.col === c + 1) rawCell = ed.value;
+      const v = normalizeCellValue(rawCell, f.type);
       if (v === INVALID_CELL) return;
       const base = lastSent.get(Number(record.id)) || record;
       const old = base[f.key] === null || base[f.key] === undefined ? '' : String(base[f.key]);
@@ -698,6 +717,7 @@ async function flushDirtyCells() {
         markSave('saving');
         await bizApi.update(props.prefix, props.entity, record.id, body);
         console.info('[grid] flush PUT ok', record.id);
+        dbg('flush ok id=' + record.id + ' keys=' + Object.keys(body).join(','));
         changed.forEach((c) => {
           record[c.key] = body[c.key];
         });
@@ -718,7 +738,32 @@ async function flushDirtyCells() {
  * - 非空值一律 PUT（不再和内存比，避免"内存已含新值→判定无变化→不落库"）
  * - 空值只在「用户正在编辑这一列」时才写空，避免表格渲染空档误清库
  */
-async function saveRowNow(rowIdx: number, editRange: [number, number] | null) {
+
+/**
+ * 若编辑器还开着（回车没被 Univer 消费掉的情形），把编辑器里的文字读出来。
+ * 返回 { row, col, value }：row/col 是当前活动单元格（绝对行列）。
+ */
+function openEditorValue(): { row: number; col: number; value: string } | null {
+  try {
+    const root = document.querySelector('.univer-container') || document.body;
+    const el = root.querySelector(
+      'input[class*="editor"], textarea[class*="editor"], [class*="editor-container"] input, [class*="editor-container"] textarea',
+    ) as HTMLInputElement | HTMLTextAreaElement | null;
+    if (!el || typeof el.value !== 'string') return null;
+    const ar: any = univerAPI
+      ?.getActiveWorkbook?.()
+      ?.getActiveSheet?.()
+      ?.getSelection?.()
+      ?.getActiveRange?.();
+    const row = Number(ar?.getRow?.());
+    const col = Number(ar?.getColumn?.());
+    if (!Number.isFinite(row) || !Number.isFinite(col)) return null;
+    return { row, col, value: el.value };
+  } catch {
+    return null;
+  }
+}
+async function saveRowNow(rowIdx: number, editRange: [number, number] | null, attempt = 0) {
   if (!univerAPI) return;
   let ws: any = null;
   try {
@@ -727,14 +772,53 @@ async function saveRowNow(rowIdx: number, editRange: [number, number] | null) {
     return;
   }
   if (!ws) return;
-  let line: any[] = [];
-  try {
-    line = ws.getRange(rowIdx, 0, 1, tableFields.value.length + 1).getValues()?.[0] || [];
-  } catch {
-    return;
+  const readLine = () => {
+    try {
+      return (
+        ws.getRange(rowIdx, 0, 1, tableFields.value.length + 1).getValues()?.[0] ||
+        []
+      );
+    } catch {
+      return [];
+    }
+  };
+  let line: any[] = readLine();
+  if (!line.length) return;
+  // 编辑器还开着 → 用编辑器里的文字覆盖（回车被吞时模型里还是旧值）
+  const ed = openEditorValue();
+  if (ed && ed.row === rowIdx && ed.col >= 0 && ed.col < line.length) {
+    line[ed.col] = ed.value;
+  }
+  // 用事件里记下的新值覆盖（比 getValues 更权威，解决"回车后读到的还是旧值"）
+  const typed = typedCells.get(rowIdx);
+  if (typed) {
+    typed.forEach((v, c) => {
+      if (c >= 0 && c < line.length) line[c] = v;
+    });
+  }
+  // 编辑态刚结束时，Univer 可能还没把编辑器里的文字写回单元格，
+  // 此时直接读会读到空串 → 整行缺字段 → 库里那列永远不改。
+  // 策略：若「正在编辑的那一列」读出来是空、而内存里这一列有值，先等一会儿重读（最多两次）。
+  if (editRange && attempt < 2) {
+    const cIdx = Math.max(
+      0,
+      Math.min(tableFields.value.length - 1, editRange[0] - 1),
+    );
+    const watched: any = tableFields.value[cIdx];
+    const cellVal = line[cIdx + 1];
+    const isEmpty =
+      cellVal === '' || cellVal === null || cellVal === undefined;
+    const rec: any = rows.value.find(
+      (r: any) => Number(r.id) === Number(line[0]),
+    );
+    if (isEmpty && watched && rec && rec[watched.key] != null && rec[watched.key] !== '') {
+      await new Promise((r) => setTimeout(r, 250));
+      return saveRowNow(rowIdx, editRange, attempt + 1);
+    }
   }
   const idRaw = line[0];
   const id = idRaw === '' || idRaw === null || idRaw === undefined ? null : Number(idRaw);
+  dbg('saveRowNow row=' + rowIdx + ' id=' + (id ?? 'null'));
   if (!id) {
     console.warn('[grid] saveRowNow: 该行没有 ID，跳过', rowIdx);
     return;
@@ -745,17 +829,32 @@ async function saveRowNow(rowIdx: number, editRange: [number, number] | null) {
     return;
   }
   const body: Record<string, any> = {};
+  const missing: string[] = [];
   tableFields.value.forEach((f: any, c: number) => {
     if (f.readonly) return;
     const v = normalizeCellValue(line[c + 1], f.type);
     if (v === INVALID_CELL) return;
     const inEdit = !!editRange && c + 1 >= editRange[0] && c + 1 <= editRange[1];
     if (v === null || v === '') {
-      if (inEdit) body[f.key] = f.type === 'number' ? null : '';
+      if (inEdit) {
+        body[f.key] = f.type === 'number' ? null : '';
+        return;
+      }
+      // 表格这一格读不到值，但内存里本来就有：把原值带上，
+      // 保证每次 PUT 都是「整行」，不会因为少一个字段让这列永远不更新。
+      const old: any = (record as any)?.[f.key];
+      if (old != null && old !== '') {
+        body[f.key] = f.type === 'number' ? Number(old) : String(old);
+      } else {
+        missing.push(f.key);
+      }
       return;
     }
     body[f.key] = v;
   });
+  if (missing.length) {
+    console.warn('[grid] saveRowNow: 这些列读不到值（按空处理）', id, missing);
+  }
   if (!Object.keys(body).length) {
     console.info('[grid] saveRowNow: 没有可写字段', id);
     return;
@@ -768,10 +867,30 @@ async function saveRowNow(rowIdx: number, editRange: [number, number] | null) {
     markLastSent(id, body);
     markSave('saved');
     dirtyPending = false;
+    typedCells.delete(rowIdx);
+    justSaved.set(id, Date.now());
+    // 把「已保存的值」写回单元格模型：Univer 有时没把编辑器内容提交进模型，
+    // 模型里仍是旧值，紧接着 syncFromSheet 会把旧值当成"改动"再 PUT 一次，把库改回去。
+    try {
+      tableFields.value.forEach((f: any, c: number) => {
+        if (f.readonly) return;
+        if (!(f.key in body)) return;
+        const want = body[f.key];
+        if (want === null || want === undefined) return;
+        const cur = ws.getRange(rowIdx, c + 1, 1, 1)?.getValue?.();
+        if (String(cur ?? '') !== String(want)) {
+          ws.getRange(rowIdx, c + 1, 1, 1).setValue({ v: want });
+        }
+      });
+    } catch {
+      /* 写回失败不影响已完成的保存 */
+    }
     console.info('[grid] saveRowNow ok', id, body);
+    dbg('ok id=' + id + ' keys=' + Object.keys(body).join(','));
   } catch (e: any) {
     markSave('error');
     console.error('[grid] saveRowNow failed', id, body, e);
+    dbg('FAIL id=' + id);
     ElMessage.error(e?.response?.data?.message || `保存失败（行 ${id}）`);
   } finally {
     pendingSaves = Math.max(0, pendingSaves - 1);
@@ -1176,9 +1295,23 @@ function bindEvents() {
   if (eventsBound) releaseBindings();
   eventsBound = true;
   try {
-    univerAPI.addEvent(univerAPI.Event.SheetValueChanged, () => {
+    univerAPI.addEvent(univerAPI.Event.SheetValueChanged, (params: any) => {
       editCols = currentEditCols();
       editingOpen = false;
+      // 记下「刚被改的单元格新值」：Univer 的事件早于把值写回模型，
+      // 稍后读 getValues() 可能还是旧值 → 直接保存会把改动写回旧值。
+      try {
+        const p: any = params?.params ?? params ?? {};
+        const rr = Number(p.row ?? p.rowIndex);
+        const cc = Number(p.column ?? p.col ?? p.columnIndex);
+        const vv = p.value ?? p.newValue ?? p.v;
+        if (Number.isFinite(rr) && Number.isFinite(cc)) {
+          if (!typedCells.has(rr)) typedCells.set(rr, new Map());
+          typedCells.get(rr)!.set(cc, vv);
+        }
+      } catch {
+        /* 事件结构不匹配时忽略，退回读单元格 */
+      }
       // 用户又在编辑：取消还没执行的「保存后重排」，避免重渲染把这次编辑冲掉
       if (sortTimer) {
         clearTimeout(sortTimer);
@@ -2141,6 +2274,20 @@ let editingOpen = false;
 let pendingSaves = 0;
 /** 正在编辑的行号（SheetEditStarted 时记录；EditEnded 时选区可能已回到表头） */
 let editingRow = -1;
+/** 事件里记录的最新单元格值：rowIdx → (colIdx → value)，保存时优先使用 */
+const typedCells = new Map<number, Map<number, any>>();
+/** 刚保存成功的行：id → 时间戳；此时不允许「表格→库」的方向再写回去 */
+const justSaved = new Map<number, number>();
+
+/** 调试面板：URL 带 ?griddebug=1 或 #...griddebug 时，右上角显示最近 10 条保存日志 */
+const DBG_ON =
+  (typeof location !== 'undefined' && /griddebug/.test(location.href)) || false;
+const dbgLines = ref<string[]>([]);
+function dbg(msg: string) {
+  if (!DBG_ON) return;
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  dbgLines.value = [...dbgLines.value.slice(-9), `${t} ${msg}`];
+}
 let dirtyPending = false;
 /**
  * 「已经成功写进数据库的快照」：按 id 记录服务端确认过的字段值。
@@ -2439,6 +2586,13 @@ onBeforeUnmount(() => {
         <el-button type="primary" :loading="attachDialog.saving" @click="saveAttach">保存</el-button>
       </template>
     </el-dialog>
+      <div
+      v-if="DBG_ON"
+      class="pointer-events-none fixed right-2 bottom-2 z-[3000] max-h-[240px] w-[420px] overflow-hidden rounded-md border border-red-300 bg-white/95 p-2 font-mono text-[11px] leading-4 text-gray-700 shadow-lg dark:border-red-700 dark:bg-gray-900/95 dark:text-gray-200"
+    >
+      <div class="mb-1 font-sans text-xs font-semibold text-red-600">grid debug</div>
+      <div v-for="(l, i) in dbgLines" :key="i">{{ l }}</div>
+    </div>
   </div>
 </template>
 
