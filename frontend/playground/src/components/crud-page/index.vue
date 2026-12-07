@@ -4,7 +4,7 @@
  * 真正的电子表格引擎：公式栏、单元格编辑、区域选择、复制粘贴、
  * 列宽拖拽、冻结、右键菜单、撤销重做
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useAttrs } from 'vue';
 
 import { ElMessage, ElMessageBox } from 'element-plus';
 
@@ -710,6 +710,7 @@ function collectDirtyChanges(): Array<{ id: number; body: Record<string, any> }>
 }
 
 async function flushDirtyCells() {
+  if (editingOpen) return;
   // 不再被 muting 挡住：重绘期间用户可能刚改完并已失焦，挡住就会出现「显示已保存但没落库」
   if (!univerAPI) return;
   const fields = tableFields.value;
@@ -1243,6 +1244,11 @@ let restyling = false;
 function scheduleRestyle() {
   clearTimeout(restyleTimer);
   restyleTimer = setTimeout(() => {
+    if (editingOpen) {
+      // 编辑结束后会再触发一次，这里直接放弃本次
+      scheduleRestyle();
+      return;
+    }
     if (restyling || muting) return;
     restyling = true;
     muting = true;
@@ -1404,13 +1410,32 @@ function bindEvents() {
       // 记下「刚被改的单元格新值」：Univer 的事件早于把值写回模型，
       // 稍后读 getValues() 可能还是旧值 → 直接保存会把改动写回旧值。
       try {
-        const p: any = params?.params ?? params ?? {};
-        const rr = Number(p.row ?? p.rowIndex);
-        const cc = Number(p.column ?? p.col ?? p.columnIndex);
-        const vv = p.value ?? p.newValue ?? p.v;
+        // Univer 1.5：参数形如 { payload: {...}, effectedRanges: [...] }，
+        // 真实的新值在 payload 里（不同版本字段名不同，这里逐个兜底）。
+        const outer: any = params?.params ?? params ?? {};
+        const p: any = outer?.payload ?? outer;
+        const pp2: any = outer;
+        dbg('valueChanged keys=' + Object.keys(pp2).join(',') + ' payloadKeys=' + Object.keys(p || {}).join(',') + ' json=' + JSON.stringify(p).slice(0, 120));
+        let rr = Number(p.row ?? p.rowIndex ?? p.startRow ?? p.range?.startRow);
+        let cc = Number(p.column ?? p.col ?? p.columnIndex ?? p.startColumn ?? p.range?.startColumn);
+        let vv = p.value ?? p.newValue ?? p.v ?? p.values?.[0]?.[0];
+        // 兜底：从 effectedRanges 取第一个受影响单元格
+        const er: any = (outer?.effectedRanges || params?.effectedRanges || [])[0];
+        if (!Number.isFinite(rr) && er) rr = Number(er.startRow);
+        if (!Number.isFinite(cc) && er) cc = Number(er.startColumn);
+        if (vv === undefined && Number.isFinite(rr) && Number.isFinite(cc)) {
+          try {
+            vv = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.()?.getRange?.(rr, cc, 1, 1)?.getValue?.();
+          } catch {
+            /* ignore */
+          }
+        }
         if (Number.isFinite(rr) && Number.isFinite(cc)) {
           if (!typedCells.has(rr)) typedCells.set(rr, new Map());
           typedCells.get(rr)!.set(cc, vv);
+          dbg('typed r=' + rr + ' c=' + cc + ' v=' + String(vv ?? '').slice(0, 20));
+        } else {
+          dbg('typed skipped r=' + rr + ' c=' + cc);
         }
       } catch {
         /* 事件结构不匹配时忽略，退回读单元格 */
@@ -1951,6 +1976,12 @@ async function renderSheet() {
 
 /** 给单元格上色：用 setValue({v, s}) 这条官方文档里的路径 */
 function applyCellColors() {
+  // 正在编辑时绝不回写任何单元格：Univer 会把编辑器里的内容丢弃、退回模型旧值，
+  // 表现就是「输完回车没保存 / 界面闪回旧值」。
+  if (editingOpen) {
+    dbg('applyCellColors skipped (editing)');
+    return;
+  }
   try {
     const wb = univerAPI?.getActiveWorkbook?.();
     const sh = wb?.getActiveSheet?.();
