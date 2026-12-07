@@ -675,7 +675,8 @@ async function flushDirtyCells() {
       if (f.readonly) return;
       const v = normalizeCellValue(line[c + 1], f.type);
       if (v === INVALID_CELL) return;
-      const old = record[f.key] === null || record[f.key] === undefined ? '' : String(record[f.key]);
+      const base = lastSent.get(Number(record.id)) || record;
+      const old = base[f.key] === null || base[f.key] === undefined ? '' : String(base[f.key]);
       const nv = v === null ? '' : String(v);
       // 只处理「表格填了值」的情况；表格为空一律当成渲染/清空残留，不动数据库
       if (nv === '' || old === nv) return;
@@ -699,6 +700,72 @@ async function flushDirtyCells() {
         console.warn('[grid] 兜底保存失败', e);
       }
     }
+  }
+}
+
+/**
+ * 立即保存一行（不比对内容，只要表格里有值就写）。
+ * 触发时机：单元格编辑结束（回车 / 失焦 / 点别处）。
+ * - 非空值一律 PUT（不再和内存比，避免"内存已含新值→判定无变化→不落库"）
+ * - 空值只在「用户正在编辑这一列」时才写空，避免表格渲染空档误清库
+ */
+async function saveRowNow(rowIdx: number, editRange: [number, number] | null) {
+  if (!univerAPI) return;
+  let ws: any = null;
+  try {
+    ws = univerAPI.getActiveWorkbook?.()?.getActiveSheet?.();
+  } catch {
+    return;
+  }
+  if (!ws) return;
+  let line: any[] = [];
+  try {
+    line = ws.getRange(rowIdx, 0, 1, tableFields.value.length + 1).getValues()?.[0] || [];
+  } catch {
+    return;
+  }
+  const idRaw = line[0];
+  const id = idRaw === '' || idRaw === null || idRaw === undefined ? null : Number(idRaw);
+  if (!id) {
+    console.warn('[grid] saveRowNow: 该行没有 ID，跳过', rowIdx);
+    return;
+  }
+  const record = rows.value.find((r: any) => Number(r.id) === id);
+  if (!record) {
+    console.warn('[grid] saveRowNow: rows 里找不到 id=', id);
+    return;
+  }
+  const body: Record<string, any> = {};
+  tableFields.value.forEach((f: any, c: number) => {
+    if (f.readonly) return;
+    const v = normalizeCellValue(line[c + 1], f.type);
+    if (v === INVALID_CELL) return;
+    const inEdit = !!editRange && c + 1 >= editRange[0] && c + 1 <= editRange[1];
+    if (v === null || v === '') {
+      if (inEdit) body[f.key] = f.type === 'number' ? null : '';
+      return;
+    }
+    body[f.key] = v;
+  });
+  if (!Object.keys(body).length) {
+    console.info('[grid] saveRowNow: 没有可写字段', id);
+    return;
+  }
+  pendingSaves += 1;
+  markSave('saving');
+  try {
+    await bizApi.update(props.prefix, props.entity, id, body);
+    Object.assign(record, body);
+    markLastSent(id, body);
+    markSave('saved');
+    dirtyPending = false;
+    console.info('[grid] saveRowNow ok', id, body);
+  } catch (e: any) {
+    markSave('error');
+    console.error('[grid] saveRowNow failed', id, body, e);
+    ElMessage.error(e?.response?.data?.message || `保存失败（行 ${id}）`);
+  } finally {
+    pendingSaves = Math.max(0, pendingSaves - 1);
   }
 }
 
@@ -855,6 +922,7 @@ async function syncFromSheetInner() {
           changed.forEach((c) => {
             record[c.key] = body[c.key];
           });
+          markLastSent(Number(record.id), body);
           markSave('saved');
           changedAny[String(record.id)] = body;
         } catch (e: any) {
@@ -1113,17 +1181,34 @@ function bindEvents() {
     try {
       univerAPI.addEvent(univerAPI.Event.SheetEditStarted, () => {
         editingOpen = true;
+        // 记录「正在编辑哪一行」：EditEnded 触发时选区可能已经移走/回到表头，不能现取
+        try {
+          const ar: any = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.()?.getSelection?.()?.getActiveRange?.();
+          editingRow = typeof ar?.getRow?.() === 'number' ? ar.getRow() : -1;
+        } catch {
+          editingRow = -1;
+        }
       });
       univerAPI.addEvent(univerAPI.Event.SheetEditEnded, () => {
         editingOpen = false;
-        // 退出编辑（失焦/回车）立刻落库，不等防抖，避免用户马上刷新导致丢改动
-        if (dirtyPending) {
-          window.setTimeout(() => {
-            syncFromSheet();
-          }, 0);
-          // 再排一次兜底：万一立即调用被 muting 挡回，150ms 后还会再试
-          scheduleSync();
-        }
+        // 退出编辑（回车 / 失焦）立即把这一行写库，**不做内容比对**
+        // 用 setTimeout(0) 让 Univer 先把值提交到模型里，再读单元格
+        const r: any = (() => {
+          try {
+            const ar: any = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.()?.getSelection?.()?.getActiveRange?.();
+            return ar?.getRow?.() ?? null;
+          } catch {
+            return null;
+          }
+        })();
+        const cols = currentEditCols();
+        // 优先用「编辑开始时记下的行」，其次用当下的选区行（>0 才是数据行）
+        const rowIdx = editingRow > 0 ? editingRow : typeof r === 'number' && r > 0 ? r : null;
+        window.setTimeout(() => {
+          if (rowIdx !== null) void saveRowNow(rowIdx, cols);
+          // 兜底：万一这一行被前面的判断跳过，交给 5 秒轮询再对一次快照
+          dirtyPending = false;
+        }, 0);
       });
     } catch {
       /* 老版本 Univer 没有这两个事件，忽略 */
@@ -1790,6 +1875,7 @@ async function load() {
       });
     }
     rows.value = items;
+    rebuildLastSent();
     total.value = res.total || 0;
     denied.value = false;
     await renderSheet();
@@ -2044,7 +2130,24 @@ let pollTimer: any = null;
 let editingOpen = false;
 /** 正在飞行中的保存请求数 */
 let pendingSaves = 0;
+/** 正在编辑的行号（SheetEditStarted 时记录；EditEnded 时选区可能已回到表头） */
+let editingRow = -1;
 let dirtyPending = false;
+/**
+ * 「已经成功写进数据库的快照」：按 id 记录服务端确认过的字段值。
+ * 不再拿 rows.value 当比对基准（它会被 load()/乐观写入改掉，导致误判"没变化"）。
+ */
+const lastSent = new Map<number, Record<string, any>>();
+function rebuildLastSent() {
+  lastSent.clear();
+  rows.value.forEach((r: any) => {
+    if (r?.id) lastSent.set(Number(r.id), { ...r });
+  });
+}
+function markLastSent(id: number, body: Record<string, any>) {
+  const cur = lastSent.get(Number(id)) || {};
+  lastSent.set(Number(id), { ...cur, ...body });
+}
 /** 保存状态：idle 无改动 / dirty 待保存 / saving 保存中 / saved 已保存 / error 失败 */
 const saveState = ref<'idle' | 'dirty' | 'saving' | 'saved' | 'error'>('idle');
 const lastSaveAt = ref('');
