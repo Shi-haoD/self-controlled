@@ -42,6 +42,8 @@ const props = withDefaults(
     dateField?: string;
     /** 附件列（字段名），双击该列弹出附件上传框 */
     attachmentField?: string;
+  /** 这些列改用「双击弹窗」编辑（Univer 原地追加编辑时模型不提交，改弹窗保证可靠保存） */
+  longTextFields?: string[];
     permPage?: string;
     optionItems?: Record<string, Array<{ label: string; value: any }>>;
     /** 排序字段（第一个为主键，倒序；例如 ['category','found_date']） */
@@ -204,6 +206,7 @@ function resolvePickerPos(ev: MouseEvent): { x: number; y: number } {
 }
 
 /* ---------------- 附件（图片 / PDF） ---------------- */
+const ltDialog = reactive({ visible: false, id: 0 as any, title: '', key: '', value: '', saving: false });
 const attachDialog = reactive({
   visible: false,
   row: 0,
@@ -269,6 +272,50 @@ function attachCountText(list: any[]) {
   return `📎${list.length} ${parts.join('·')}`;
 }
 
+
+function openLongText(pos: any) {
+  const field = tableFields.value.find((f: any) => f.key === pos.key);
+  if (!field) return false;
+  const row = rows.value[pos.row];
+  if (!row) return false;
+  ltDialog.visible = true;
+  ltDialog.id = row.id;
+  ltDialog.key = field.key;
+  ltDialog.title = field.label || field.key;
+  ltDialog.value = String(row[field.key] ?? '');
+  return true;
+}
+
+async function saveLongText() {
+  if (!ltDialog.id) return;
+  ltDialog.saving = true;
+  try {
+    await bizApi.update(props.entity.module, props.entity.name, ltDialog.id, {
+      [ltDialog.key]: ltDialog.value,
+    } as any);
+    const record = rows.value.find((r: any) => String(r.id) === String(ltDialog.id));
+    if (record) (record as any)[ltDialog.key] = ltDialog.value;
+    lastSent.set(ltDialog.id, { ...(lastSent.get(ltDialog.id) || {}), [ltDialog.key]: ltDialog.value } as any);
+    justSaved.set(Number(ltDialog.id), Date.now());
+    dbg('longText saved id=' + ltDialog.id + ' ' + ltDialog.key + '=' + ltDialog.value.slice(-12));
+    ElMessage.success('已保存');
+    ltDialog.visible = false;
+  } catch (e: any) {
+    ElMessage.error('保存失败：' + (e?.message || e));
+  } finally {
+    ltDialog.saving = false;
+  }
+}
+
+
+const __attrs = useAttrs();
+function longTextKeys(): string[] {
+  const raw2: any = (props as any).longTextFields ?? (__attrs as any).longTextFields;
+  if (Array.isArray(raw2)) return raw2.map((x) => String(x));
+  if (typeof raw2 === 'string') return raw2.replace(/[\[\]'"\s]/g, '').split(',').filter(Boolean);
+  return [];
+}
+
 function tryOpenDatePicker(ev: MouseEvent) {
   if (Date.now() < datePicker.guardUntil) return;
   const pos = activeCellPos();
@@ -277,6 +324,9 @@ function tryOpenDatePicker(ev: MouseEvent) {
   const fieldIdx = pos.col - 1;
   if (fieldIdx < 0) return;
   const field = tableFields.value[fieldIdx];
+  if (longTextKeys().includes(String(field?.key || ''))) {
+    return openLongText(pos);
+  }
   if (props.attachmentField && field?.key === props.attachmentField) {
     openAttach(pos.row);
     return;
@@ -763,6 +813,47 @@ function openEditorValue(): { row: number; col: number; value: string } | null {
     return null;
   }
 }
+
+/**
+ * 直接监听编辑器的 DOM 输入事件，把「正在输入的文字」记进 typedCells。
+ * 不依赖 Univer 的 SheetValueChanged 参数结构（不同版本参数形状不一致，容易取不到值）。
+ */
+function onEditorBlurCapture() {
+  try {
+    const root = document.querySelector('.univer-container') || document.body;
+    const el = root.querySelector(
+      'input[class*="editor"], textarea[class*="editor"], [class*="editor-container"] input, [class*="editor-container"] textarea',
+    ) as any;
+    const pos = activeCellPos();
+    dbg('blur r=' + (pos?.row ?? '?') + ' c=' + (pos?.col ?? '?') + ' v=' + String(el?.value ?? '-').slice(0, 20));
+  } catch {
+    /* ignore */
+  }
+}
+
+function onEditorInputCapture() {
+  try {
+    const root = document.querySelector('.univer-container') || document.body;
+    const el = root.querySelector(
+      'input[class*="editor"], textarea[class*="editor"], [class*="editor-container"] input, [class*="editor-container"] textarea',
+    ) as HTMLInputElement | HTMLTextAreaElement | null;
+    if (!el || typeof el.value !== 'string') return;
+    const ar: any = univerAPI
+      ?.getActiveWorkbook?.()
+      ?.getActiveSheet?.()
+      ?.getSelection?.()
+      ?.getActiveRange?.();
+    const rr = Number(ar?.getRow?.());
+    const cc = Number(ar?.getColumn?.());
+    if (!Number.isFinite(rr) || !Number.isFinite(cc)) return;
+    if (!typedCells.has(rr)) typedCells.set(rr, new Map());
+    typedCells.get(rr)!.set(cc, el.value);
+    dbg('input r=' + rr + ' c=' + cc + ' v=' + el.value.slice(0, 20) + ' tag=' + el.tagName);
+  } catch {
+    /* 忽略 */
+  }
+}
+
 async function saveRowNow(rowIdx: number, editRange: [number, number] | null, attempt = 0) {
   if (!univerAPI) return;
   let ws: any = null;
@@ -886,7 +977,7 @@ async function saveRowNow(rowIdx: number, editRange: [number, number] | null, at
       /* 写回失败不影响已完成的保存 */
     }
     console.info('[grid] saveRowNow ok', id, body);
-    dbg('ok id=' + id + ' keys=' + Object.keys(body).join(','));
+    dbg('ok id=' + id + ' title=' + String((body as any).title ?? '').slice(-12) + ' keys=' + Object.keys(body).join(','));
   } catch (e: any) {
     markSave('error');
     console.error('[grid] saveRowNow failed', id, body, e);
@@ -1278,6 +1369,12 @@ async function createInsertedRow(rowIndex: number) {
 
 /** 撤销 bindEvents 里登记的全部监听（重复绑定前 / 组件卸载时都要调用） */
 function releaseBindings() {
+  try {
+    document.removeEventListener('input', onEditorInputCapture, true);
+    document.removeEventListener('keyup', onEditorInputCapture, true);
+  } catch {
+    /* ignore */
+  }
   while (boundCleanups.length) {
     const fn = boundCleanups.pop();
     try {
@@ -1296,6 +1393,12 @@ function bindEvents() {
   eventsBound = true;
   try {
     univerAPI.addEvent(univerAPI.Event.SheetValueChanged, (params: any) => {
+      try {
+        const pp: any = params?.params ?? params ?? {};
+        dbg('valueChanged keys=' + Object.keys(pp).join(',') + ' r=' + (pp.row ?? pp.rowIndex ?? '?') + ' c=' + (pp.column ?? pp.col ?? '?') + ' v=' + String(pp.value ?? pp.newValue ?? '').slice(0, 20));
+      } catch (e: any) {
+        dbg('valueChanged err ' + String(e?.message || e).slice(0, 40));
+      }
       editCols = currentEditCols();
       editingOpen = false;
       // 记下「刚被改的单元格新值」：Univer 的事件早于把值写回模型，
@@ -1323,6 +1426,15 @@ function bindEvents() {
     try {
       univerAPI.addEvent(univerAPI.Event.SheetEditStarted, () => {
         editingOpen = true;
+        try {
+          const sh: any = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+          const ar: any = sh?.getSelection?.()?.getActiveRange?.();
+          const rr = Number(ar?.getRow?.());
+          const cc = Number(ar?.getColumn?.());
+          dbg('editStarted row=' + rr + ' col=' + cc + ' val=' + String(sh?.getRange?.(rr, cc, 1, 1)?.getValue?.() ?? '').slice(0, 20));
+        } catch (e: any) {
+          dbg('editStarted err ' + String(e?.message || e).slice(0, 40));
+        }
         // 记录「正在编辑哪一行」：EditEnded 触发时选区可能已经移走/回到表头，不能现取
         try {
           const ar: any = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.()?.getSelection?.()?.getActiveRange?.();
@@ -1333,6 +1445,17 @@ function bindEvents() {
       });
       univerAPI.addEvent(univerAPI.Event.SheetEditEnded, () => {
         editingOpen = false;
+        try {
+          const sh2: any = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+          const ar2: any = sh2?.getSelection?.()?.getActiveRange?.();
+          const r2 = Number(ar2?.getRow?.());
+          const c2 = Number(ar2?.getColumn?.());
+          const tv = typedCells.get(r2)?.get(c2);
+          const ev = openEditorValue();
+          dbg('editEnded row=' + r2 + ' col=' + c2 + ' model=' + String(sh2?.getRange?.(r2, c2, 1, 1)?.getValue?.() ?? '').slice(0, 20) + ' typed=' + String(tv ?? '-').slice(0, 20) + ' editor=' + String(ev ?? '-').slice(0, 20));
+        } catch (e: any) {
+          dbg('editEnded err ' + String(e?.message || e).slice(0, 40));
+        }
         // 退出编辑（回车 / 失焦）立即把这一行写库，**不做内容比对**
         // 用 setTimeout(0) 让 Univer 先把值提交到模型里，再读单元格
         const r: any = (() => {
@@ -1355,6 +1478,9 @@ function bindEvents() {
     } catch {
       /* 老版本 Univer 没有这两个事件，忽略 */
     }
+    document.addEventListener('input', onEditorInputCapture, true);
+    document.addEventListener('focusout', onEditorBlurCapture, true);
+    document.addEventListener('keyup', onEditorInputCapture, true);
     univerAPI.addEvent(univerAPI.Event.SelectionChanged, () => {
       scheduleVerify();
       // 列宽拖拽没有专门事件：选中/点击变化时顺便对比并节流保存
@@ -2284,9 +2410,16 @@ const DBG_ON =
   (typeof location !== 'undefined' && /griddebug/.test(location.href)) || false;
 const dbgLines = ref<string[]>([]);
 function dbg(msg: string) {
+  // 始终打到控制台（F12 Console 筛 [grid] 即可看到全过程）
+  try {
+    // eslint-disable-next-line no-console
+    console.log('[grid] ' + msg);
+  } catch {
+    /* ignore */
+  }
   if (!DBG_ON) return;
   const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-  dbgLines.value = [...dbgLines.value.slice(-9), `${t} ${msg}`];
+  dbgLines.value = [...dbgLines.value.slice(-29), `${t} ${msg}`];
 }
 let dirtyPending = false;
 /**
@@ -2584,6 +2717,14 @@ onBeforeUnmount(() => {
       <template #footer>
         <el-button @click="attachDialog.visible = false">取消</el-button>
         <el-button type="primary" :loading="attachDialog.saving" @click="saveAttach">保存</el-button>
+      </template>
+    </el-dialog>
+    <!-- 长文本编辑弹窗（缺失功能/详细说明等）：双击打开，避免 Univer 原地编辑不回写模型 -->
+    <el-dialog v-model="ltDialog.visible" :title="'编辑 · ' + ltDialog.title" width="620px" append-to-body>
+      <el-input v-model="ltDialog.value" type="textarea" :rows="8" resize="vertical" placeholder="请输入内容" />
+      <template #footer>
+        <el-button @click="ltDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="ltDialog.saving" @click="saveLongText">保存</el-button>
       </template>
     </el-dialog>
       <div

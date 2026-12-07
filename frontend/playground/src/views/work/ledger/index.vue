@@ -54,7 +54,7 @@ const filters = [
 </script>
 
 <template>
-  <CrudPage
+  <CrudPage long-text-fields="['title', 'detail']"
     perm-page="work.ledger"
     title="工作台账"
     prefix="biz"
