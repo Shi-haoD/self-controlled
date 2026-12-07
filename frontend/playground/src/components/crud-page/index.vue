@@ -547,8 +547,16 @@ function scheduleVerify() {
   verifyTimer = setTimeout(() => verifyRows(), 600);
 }
 
+/** Ctrl+S 立即把表格里的改动全量落库（兜底：某些场景 EditEnded 不触发） */
+function onCtrlS(ev: KeyboardEvent) {
+  if ((ev.ctrlKey || ev.metaKey) && (ev.key === 's' || ev.key === 'S')) {
+    ev.preventDefault();
+    void flushDirtyCells();
+  }
+}
+
 function scheduleSync() {
-  if (muting) return;
+  // 不再因 muting 丢弃本次变更（重绘期间也要把 dirty 标记和定时器排上）
   dirtyPending = true;
   markSave('dirty');
   clearTimeout(syncTimer);
@@ -644,7 +652,8 @@ function collectDirtyChanges(): Array<{ id: number; body: Record<string, any> }>
 }
 
 async function flushDirtyCells() {
-  if (!univerAPI || muting) return;
+  // 不再被 muting 挡住：重绘期间用户可能刚改完并已失焦，挡住就会出现「显示已保存但没落库」
+  if (!univerAPI) return;
   const fields = tableFields.value;
   let values: any[][] = [];
   try {
@@ -2211,6 +2220,7 @@ onMounted(async () => {
   calcHeight();
   await initUniver();
   await load();
+  window.addEventListener('keydown', onCtrlS, true);
   window.addEventListener('resize', onResize);
   window.addEventListener('beforeunload', onBeforeUnload);
   window.addEventListener('blur', onWindowBlur);
@@ -2225,7 +2235,7 @@ onMounted(async () => {
     // 兜底：某些编辑（数据验证下拉、输入法直接提交）不会触发 SheetValueChanged，
     // 这里把「表格有值但内存没同步」的单元格补一次 PUT，避免刷新后丢失
     flushDirtyCells();
-  }, 1000);
+  }, 2000);
 });
 
 onBeforeUnmount(() => {
@@ -2241,6 +2251,7 @@ onBeforeUnmount(() => {
   clearTimeout(sortTimer);
   clearTimeout(restyleTimer);
   clearTimeout(hostBindTimer);
+  window.removeEventListener('keydown', onCtrlS, true);
   window.removeEventListener('resize', onResize);
   window.removeEventListener('beforeunload', onBeforeUnload);
   window.removeEventListener('blur', onWindowBlur);
