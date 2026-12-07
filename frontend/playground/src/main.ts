@@ -87,3 +87,23 @@ if ('serviceWorker' in navigator) {
     });
   }).catch(() => {});
 }
+
+// 屏蔽「新版本可用」阻塞式弹窗（历史遗留，会挡住页面点击）；改为右下角提示。
+(function antiBlockUpdateDialog() {
+  const kill = () => {
+    document
+      .querySelectorAll('.el-message-box, .el-overlay, .el-dialog')
+      .forEach((el: any) => {
+        const t = el?.innerText || '';
+        if (t.includes('新版本可用') || t.includes('获取最新版本')) {
+          el.style.display = 'none';
+          el.remove?.();
+        }
+      });
+  };
+  const mo = new MutationObserver(() => kill());
+  window.addEventListener('DOMContentLoaded', () => {
+    mo.observe(document.body, { childList: true, subtree: true });
+    kill();
+  });
+})();

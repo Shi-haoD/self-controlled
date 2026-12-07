@@ -310,10 +310,12 @@ async function saveLongText() {
 
 const __attrs = useAttrs();
 function longTextKeys(): string[] {
+  // 内置：标题/详细说明这类长文本列，双击一律走弹窗（只 PUT 这一个字段，最可靠）
+  const builtin = ['title', 'detail', 'content', 'description'];
   const raw2: any = (props as any).longTextFields ?? (__attrs as any).longTextFields;
-  if (Array.isArray(raw2)) return raw2.map((x) => String(x));
-  if (typeof raw2 === 'string') return raw2.replace(/[\[\]'"\s]/g, '').split(',').filter(Boolean);
-  return [];
+  if (Array.isArray(raw2)) return [...builtin, ...raw2.map((x) => String(x))];
+  if (typeof raw2 === 'string') return [...builtin, ...raw2.replace(/[\[\]'"\s]/g, '').split(',').filter(Boolean)];
+  return builtin;
 }
 
 function tryOpenDatePicker(ev: MouseEvent) {
@@ -1437,7 +1439,7 @@ function bindEvents() {
             if (!colsObj || typeof colsObj !== 'object') continue;
             for (const ck of Object.keys(colsObj)) {
               const cell: any = colsObj[ck];
-              const v = cell && typeof cell === 'object' ? (cell.v ?? cell.value) : cell;
+              const v = cell && typeof cell === 'object' ? cellTextOf(cell) : cell;
               put(rk, ck, v);
             }
           }
@@ -1490,6 +1492,32 @@ function bindEvents() {
       });
       univerAPI.addEvent(univerAPI.Event.SheetEditEnded, () => {
         editingOpen = false;
+        // ===== 精简保存模式（?simpleedit=1）：只把「刚编辑的那一列」PUT 回去 =====
+        if (SIMPLE_EDIT) {
+          const rowIdxS = editingRow;
+          const colIdxS = editCols && editCols.length ? editCols[0] : -1;
+          setTimeout(async () => {
+            try {
+              const sh: any = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
+              const row: any[] = sh.getRange(rowIdxS, 0, 1, tableFields.value.length + 1).getValues()?.[0] || [];
+              const idS = Number(row[0]);
+              const fS: any = tableFields.value[colIdxS - 1];
+              if (!Number.isFinite(idS) || idS <= 0 || !fS) {
+                dbg('simple skip id=' + idS + ' field=' + (fS?.key || '-'));
+                return;
+              }
+              const val = row[colIdxS];
+              dbg('simple PUT id=' + idS + ' ' + fS.key + '=' + String(val ?? '').slice(0, 20));
+              const res: any = await bizApi.update(props.entity.module, props.entity.name, idS, {
+                [fS.key]: typeof val === 'number' ? val : String(val ?? ''),
+              } as any);
+              dbg('simple RES ' + JSON.stringify(res).slice(0, 160));
+            } catch (e: any) {
+              dbg('simple FAIL ' + String(e?.message || e).slice(0, 160));
+            }
+          }, 400);
+          return;
+        }
         try {
           const sh2: any = univerAPI?.getActiveWorkbook?.()?.getActiveSheet?.();
           const ar2: any = sh2?.getSelection?.()?.getActiveRange?.();
@@ -2457,9 +2485,39 @@ const typedCells = new Map<number, Map<number, any>>();
 const justSaved = new Map<number, number>();
 
 /** 调试面板：URL 带 ?griddebug=1 或 #...griddebug 时，右上角显示最近 10 条保存日志 */
+const SIMPLE_EDIT = /simpleedit/.test(location.href);
 const DBG_ON =
   (typeof location !== 'undefined' && /griddebug/.test(location.href)) || false;
 const dbgLines = ref<string[]>([]);
+/** 日志用的安全序列化：循环引用/异常都不会抛，避免日志把事件处理打断 */
+/** Univer 1.5：编辑后的单元格是富文本，正文在 body.dataStream，v 为空 */
+function cellTextOf(cell: any): string {
+  if (!cell) return '';
+  const cand =
+    cell?.p?.body?.dataStream ??
+    cell?.s?.body?.dataStream ??
+    cell?.v ??
+    cell?.body?.dataStream ??
+    '';
+  return String(cand).replace(/[\r\n]+$/g, '').replace(/\r/g, '');
+}
+
+function safeJson(v: any, max = 200): string {
+  try {
+    const seen = new WeakSet();
+    const s = JSON.stringify(v, (k, val) => {
+      if (typeof val === 'object' && val !== null) {
+        if (seen.has(val)) return '[circular]';
+        seen.add(val);
+      }
+      return val;
+    });
+    return (s || '').slice(0, max);
+  } catch (e: any) {
+    return '[unstringifiable]';
+  }
+}
+
 function dbg(msg: string) {
   // 始终打到控制台（F12 Console 筛 [grid] 即可看到全过程）
   try {
