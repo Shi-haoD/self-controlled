@@ -436,31 +436,47 @@ def _leave_summary(db, user, year: int) -> list:
     uid = None if isinstance(user, str) else getattr(user, "id", None)
     disp = None if isinstance(user, str) else getattr(user, "real_name", None)
     row = _quota_row(db, username, year)
+    from sqlalchemy import or_
+    owners = []
+    if uid is not None:
+        owners.append(BizDaily.user_id == uid)
+    for name in {username, disp}:
+        if name:
+            owners.append(BizDaily.user_name == name)
+    year_cond = func.extract("year", BizDaily.work_date) == year
+
+    def _sum(extra=None, col=None):
+        try:
+            conds = [year_cond]
+            if extra is not None:
+                conds.append(extra)
+            if owners:
+                conds.append(or_(*owners))
+            c = col if col is not None else BizDaily.rest_hours
+            return float(db.query(func.coalesce(func.sum(c), 0)).filter(*conds).scalar() or 0)
+        except Exception:  # noqa: BLE001
+            return 0.0
+
     out = []
     for k in LEAVE_KINDS:
         raw = getattr(row, k["field"], None) if row is not None else None
-        total = float(raw if raw is not None else LEAVE_DEFAULTS[k["field"]])
-        used = 0.0
-        try:
-            from sqlalchemy import or_
-            conds = [BizDaily.rest_type.in_(k["types"]), func.extract("year", BizDaily.work_date) == year]
-            owners = []
-            if uid is not None:
-                owners.append(BizDaily.user_id == uid)
-            for name in {username, disp}:
-                if name:
-                    owners.append(BizDaily.user_name == name)
-            if owners:
-                conds.append(or_(*owners))
-            used = float(db.query(func.coalesce(func.sum(BizDaily.rest_hours), 0)).filter(*conds).scalar() or 0)
-        except Exception:  # noqa: BLE001
-            used = 0.0
+        manual = float(raw if raw is not None else LEAVE_DEFAULTS[k["field"]])
+        overtime = 0.0
+        if k["kind"] == "comp":
+            overtime = _sum(BizDaily.rest_type.like("%加班%"),
+                            func.coalesce(BizDaily.actual_hours, BizDaily.rest_hours, 0))
+            total = round(overtime + manual, 1)
+        else:
+            total = manual
+        used = _sum(BizDaily.rest_type.in_(k["types"]))
         left = round(total - used, 1)
         out.append({
             "kind": k["kind"], "name": k["name"],
             "total": round(total, 1), "used": round(used, 1), "left": left,
             "total_days": round(total / 8, 2), "used_days": round(used / 8, 2), "left_days": round(left / 8, 2),
             "unit": "day", "step_days": 0.5, "refresh": k["refresh"],
+            "overtime_days": round(overtime / 8, 2),
+            "manual_days": round(manual / 8, 2),
         })
     return out
 

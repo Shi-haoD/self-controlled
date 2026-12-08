@@ -24,6 +24,16 @@ const leaveDialog = ref(false);
 const leaveSaving = ref(false);
 const leaveForm = reactive({ annual_days: 5, welfare_days: 3, comp_days: 0 });
 
+const compInfo = computed(() => {
+  const c: any = (summary.value?.leaves || []).find((x: any) => x.kind === 'comp') || {};
+  return {
+    overtime_days: c.overtime_days ?? 0,
+    used_days: c.used_days ?? 0,
+    manual_days: c.manual_days ?? 0,
+    left_days: c.left_days ?? 0,
+  };
+});
+
 function fmtDays(v: any) {
   const n = Number(v ?? 0);
   if (!Number.isFinite(n)) return '0';
@@ -35,7 +45,8 @@ function openLeave() {
   const getDays = (k: string, d: number) => Number(list.find((i: any) => i.kind === k)?.total_days ?? d);
   leaveForm.annual_days = getDays('annual', 5);
   leaveForm.welfare_days = getDays('welfare', 3);
-  leaveForm.comp_days = getDays('comp', 0);
+  const comp: any = list.find((i: any) => i.kind === 'comp') || {};
+  leaveForm.comp_days = Number(comp.manual_days ?? 0);
   leaveDialog.value = true;
 }
 
@@ -44,9 +55,9 @@ async function saveLeave() {
   try {
     await calendarApi.saveLeaves({
       year: year.value,
-      annual_hours: Number(leaveForm.annual_hours) || 0,
-      welfare_hours: Number(leaveForm.welfare_hours) || 0,
-      comp_hours: Number(leaveForm.comp_hours) || 0,
+      annual_days: Number(leaveForm.annual_days) || 0,
+      welfare_days: Number(leaveForm.welfare_days) || 0,
+      comp_days: Number(leaveForm.comp_days) || 0,
     });
     ElMessage.success('假期额度已保存');
     leaveDialog.value = false;
@@ -888,10 +899,15 @@ onMounted(async () => {
             <span class="ml-2 text-xs text-gray-400">天 · 每年 1 月 1 日重置</span>
           </el-form-item>
           <el-form-item label="调休">
-            <el-input-number v-model="leaveForm.comp_days" :min="0" :max="60" :step="0.5" :precision="1" />
-            <span class="ml-2 text-xs text-gray-400">天 · 不清零，可累计</span>
+            <el-input-number v-model="leaveForm.comp_days" :min="-60" :max="60" :step="0.5" :precision="1" />
+            <span class="ml-2 text-xs text-gray-400">天 · 手动调整（可为负）</span>
           </el-form-item>
         </el-form>
+        <div class="rounded bg-violet-50 p-2 text-xs text-violet-700">
+          调休 = 加班累计 {{ fmtDays(compInfo.overtime_days) }} 天 + 手动调整 {{ fmtDays(compInfo.manual_days) }} 天
+          − 已用 {{ fmtDays(compInfo.used_days) }} 天 = 剩余 {{ fmtDays(compInfo.left_days) }} 天
+          <span class="text-violet-500">（加班按「休息类型=加班」的记录工时自动累计）</span>
+        </div>
         <div class="rounded bg-gray-50 p-2 text-xs text-gray-600">
           已用天数按「日常记录」里休息类型为 年假 / 公司福利假 / 调休 的记录自动折算（8 小时 = 1 天）。
         </div>
