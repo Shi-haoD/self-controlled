@@ -22,14 +22,20 @@ const days = ref<CalDay[]>([]);
 const summary = ref<any>({});
 const leaveDialog = ref(false);
 const leaveSaving = ref(false);
-const leaveForm = reactive({ annual_hours: 40, welfare_hours: 24, comp_hours: 0 });
+const leaveForm = reactive({ annual_days: 5, welfare_days: 3, comp_days: 0 });
+
+function fmtDays(v: any) {
+  const n = Number(v ?? 0);
+  if (!Number.isFinite(n)) return '0';
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+}
 
 function openLeave() {
   const list = summary.value?.leaves || [];
-  const get = (k: string, d: number) => Number(list.find((i: any) => i.kind === k)?.total ?? d);
-  leaveForm.annual_hours = get('annual', 40);
-  leaveForm.welfare_hours = get('welfare', 24);
-  leaveForm.comp_hours = get('comp', 0);
+  const getDays = (k: string, d: number) => Number(list.find((i: any) => i.kind === k)?.total_days ?? d);
+  leaveForm.annual_days = getDays('annual', 5);
+  leaveForm.welfare_days = getDays('welfare', 3);
+  leaveForm.comp_days = getDays('comp', 0);
   leaveDialog.value = true;
 }
 
@@ -464,8 +470,8 @@ onMounted(async () => {
           :key="lv.kind"
           class="rounded px-1.5 py-0.5"
           :class="lv.kind === 'annual' ? 'bg-emerald-50 text-emerald-700' : lv.kind === 'welfare' ? 'bg-sky-50 text-sky-700' : 'bg-violet-50 text-violet-700'"
-          :title="`${lv.name}：剩余 ${lv.left}h / 共 ${lv.total}h（已用 ${lv.used}h）`"
-        >{{ lv.name }} {{ lv.left }}/{{ lv.total }}h</span>
+          :title="`${lv.name}：剩余 ${fmtDays(lv.left_days)} 天 / 共 ${fmtDays(lv.total_days)} 天（已用 ${fmtDays(lv.used_days)} 天）`"
+        >{{ lv.name }} {{ fmtDays(lv.left_days) }}/{{ fmtDays(lv.total_days) }}天</span>
         <span class="ml-2 text-gray-500">工时 {{ summary.hours ?? 0 }}h</span>
         <span class="text-orange-500">休息 {{ summary.restHours ?? 0 }}h</span>
         <span class="text-orange-600">休息 {{ summary.restDays ?? 0 }} 天</span>
@@ -870,24 +876,24 @@ onMounted(async () => {
     <el-dialog v-model="leaveDialog" title="假期额度设置" width="520px" append-to-body>
       <div class="space-y-3 text-sm">
         <div class="text-xs text-gray-500">
-          单位：小时（8 小时 = 1 天）。法定年假与公司福利假每年 1 月 1 日按下面的额度重置，调休不清零。
+          单位：天（最小 0.5 天 = 4 小时）。法定年假与公司福利假每年 1 月 1 日按下面的额度重置，调休不清零。
         </div>
         <el-form label-width="110px">
           <el-form-item label="法定年假">
-            <el-input-number v-model="leaveForm.annual_hours" :min="0" :max="400" :step="4" />
-            <span class="ml-2 text-xs text-gray-400">每年 1 月 1 日重置</span>
+            <el-input-number v-model="leaveForm.annual_days" :min="0" :max="60" :step="0.5" :precision="1" />
+            <span class="ml-2 text-xs text-gray-400">天 · 每年 1 月 1 日重置</span>
           </el-form-item>
           <el-form-item label="公司福利假">
-            <el-input-number v-model="leaveForm.welfare_hours" :min="0" :max="400" :step="4" />
-            <span class="ml-2 text-xs text-gray-400">每年 1 月 1 日重置</span>
+            <el-input-number v-model="leaveForm.welfare_days" :min="0" :max="60" :step="0.5" :precision="1" />
+            <span class="ml-2 text-xs text-gray-400">天 · 每年 1 月 1 日重置</span>
           </el-form-item>
           <el-form-item label="调休">
-            <el-input-number v-model="leaveForm.comp_hours" :min="0" :max="400" :step="1" />
-            <span class="ml-2 text-xs text-gray-400">不清零，可累计</span>
+            <el-input-number v-model="leaveForm.comp_days" :min="0" :max="60" :step="0.5" :precision="1" />
+            <span class="ml-2 text-xs text-gray-400">天 · 不清零，可累计</span>
           </el-form-item>
         </el-form>
         <div class="rounded bg-gray-50 p-2 text-xs text-gray-600">
-          已用时长按「日常记录」里休息类型为 年假 / 公司福利假 / 调休 的记录自动统计。
+          已用天数按「日常记录」里休息类型为 年假 / 公司福利假 / 调休 的记录自动折算（8 小时 = 1 天）。
         </div>
       </div>
       <template #footer>

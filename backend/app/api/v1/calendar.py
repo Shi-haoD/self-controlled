@@ -455,10 +455,12 @@ def _leave_summary(db, user, year: int) -> list:
             used = float(db.query(func.coalesce(func.sum(BizDaily.rest_hours), 0)).filter(*conds).scalar() or 0)
         except Exception:  # noqa: BLE001
             used = 0.0
+        left = round(total - used, 1)
         out.append({
             "kind": k["kind"], "name": k["name"],
-            "total": round(total, 1), "used": round(used, 1),
-            "left": round(total - used, 1), "refresh": k["refresh"],
+            "total": round(total, 1), "used": round(used, 1), "left": left,
+            "total_days": round(total / 8, 2), "used_days": round(used / 8, 2), "left_days": round(left / 8, 2),
+            "unit": "day", "step_days": 0.5, "refresh": k["refresh"],
         })
     return out
 
@@ -473,7 +475,7 @@ def _leave_reminder(db, username: str, year: int):
         hot = [x for x in items if x["kind"] in ("annual", "welfare") and x["left"] > 0]
         if not hot:
             return None
-        parts = "、".join(f"{x['name']} {x['left']:g}h" for x in hot)
+        parts = "、".join(f"{x['name']} {x['left_days']:g} 天" for x in hot)
         return {"level": "warn", "text": f"{parts} 将于 1 月 1 日清零，记得安排用掉"}
     except Exception:  # noqa: BLE001
         return None
@@ -491,9 +493,14 @@ async def save_leaves(
         row = BizLeaveQuota(username=current_user.username, year=year)
         db.add(row)
     try:
-        row.annual_hours = float(body.get("annual_hours", LEAVE_DEFAULTS["annual_hours"]))
-        row.welfare_hours = float(body.get("welfare_hours", LEAVE_DEFAULTS["welfare_hours"]))
-        row.comp_hours = float(body.get("comp_hours", LEAVE_DEFAULTS["comp_hours"]))
+        def _hours(hkey: str, dkey: str) -> float:
+            if dkey in body and body.get(dkey) is not None:
+                return round(float(body[dkey]) * 8, 2)
+            return float(body.get(hkey, LEAVE_DEFAULTS[hkey]))
+
+        row.annual_hours = _hours("annual_hours", "annual_days")
+        row.welfare_hours = _hours("welfare_hours", "welfare_days")
+        row.comp_hours = _hours("comp_hours", "comp_days")
         row.remark = body.get("remark")
         db.commit()
     except Exception as exc:  # noqa: BLE001
