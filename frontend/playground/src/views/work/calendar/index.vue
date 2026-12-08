@@ -46,7 +46,7 @@ function openLeave() {
   leaveForm.annual_days = getDays('annual', 5);
   leaveForm.welfare_days = getDays('welfare', 3);
   const comp: any = list.find((i: any) => i.kind === 'comp') || {};
-  leaveForm.comp_days = Number(comp.manual_days ?? 0);
+  leaveForm.comp_days = Number(comp.left_days ?? 0);
   leaveDialog.value = true;
 }
 
@@ -57,7 +57,8 @@ async function saveLeave() {
       year: year.value,
       annual_days: Number(leaveForm.annual_days) || 0,
       welfare_days: Number(leaveForm.welfare_days) || 0,
-      comp_days: Number(leaveForm.comp_days) || 0,
+      comp_days:
+        Number(leaveForm.comp_days) - Number(compInfo.value.overtime_days) + Number(compInfo.value.used_days),
     });
     ElMessage.success('假期额度已保存');
     leaveDialog.value = false;
@@ -900,13 +901,13 @@ onMounted(async () => {
           </el-form-item>
           <el-form-item label="调休">
             <el-input-number v-model="leaveForm.comp_days" :min="-60" :max="60" :step="0.5" :precision="1" />
-            <span class="ml-2 text-xs text-gray-400">天 · 手动调整（可为负）</span>
+            <span class="ml-2 text-xs text-gray-400">天 · 按加班算出后可自己改</span>
           </el-form-item>
         </el-form>
         <div class="rounded bg-violet-50 p-2 text-xs text-violet-700">
-          调休 = 加班累计 {{ fmtDays(compInfo.overtime_days) }} 天 + 手动调整 {{ fmtDays(compInfo.manual_days) }} 天
-          − 已用 {{ fmtDays(compInfo.used_days) }} 天 = 剩余 {{ fmtDays(compInfo.left_days) }} 天
-          <span class="text-violet-500">（加班按「休息类型=加班」的记录工时自动累计）</span>
+          加班累计 {{ fmtDays(compInfo.overtime_days) }} 天 · 已用 {{ fmtDays(compInfo.used_days) }} 天 ·
+          输入框里就是「调休剩余」，系统按加班算好预填，你可以直接改成任意值
+          <span class="text-violet-500">（保存后按你填的剩余为准）</span>
         </div>
         <div class="rounded bg-gray-50 p-2 text-xs text-gray-600">
           已用天数按「日常记录」里休息类型为 年假 / 公司福利假 / 调休 的记录自动折算（8 小时 = 1 天）。
