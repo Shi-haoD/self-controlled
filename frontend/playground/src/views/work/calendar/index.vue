@@ -20,6 +20,37 @@ const year = ref(today.getFullYear());
 const month = ref(today.getMonth() + 1);
 const days = ref<CalDay[]>([]);
 const summary = ref<any>({});
+const leaveDialog = ref(false);
+const leaveSaving = ref(false);
+const leaveForm = reactive({ annual_hours: 40, welfare_hours: 24, comp_hours: 0 });
+
+function openLeave() {
+  const list = summary.value?.leaves || [];
+  const get = (k: string, d: number) => Number(list.find((i: any) => i.kind === k)?.total ?? d);
+  leaveForm.annual_hours = get('annual', 40);
+  leaveForm.welfare_hours = get('welfare', 24);
+  leaveForm.comp_hours = get('comp', 0);
+  leaveDialog.value = true;
+}
+
+async function saveLeave() {
+  leaveSaving.value = true;
+  try {
+    await calendarApi.saveLeaves({
+      year: year.value,
+      annual_hours: Number(leaveForm.annual_hours) || 0,
+      welfare_hours: Number(leaveForm.welfare_hours) || 0,
+      comp_hours: Number(leaveForm.comp_hours) || 0,
+    });
+    ElMessage.success('假期额度已保存');
+    leaveDialog.value = false;
+    await load();
+  } catch (e: any) {
+    ElMessage.error('保存失败：' + (e?.message || e));
+  } finally {
+    leaveSaving.value = false;
+  }
+}
 const loading = ref(false);
 
 const options = ref<Record<string, string[]>>({});
@@ -428,6 +459,13 @@ onMounted(async () => {
         <span class="rounded px-1.5 py-0.5" :class="kindMeta.weekend.chip">周末 {{ summary.weekendDays ?? 0 }}</span>
         <span class="rounded px-1.5 py-0.5" :class="kindMeta.holiday.chip">节假日 {{ summary.holidayDays ?? 0 }}</span>
         <span class="rounded px-1.5 py-0.5" :class="kindMeta.makeup.chip">补班 {{ summary.makeupDays ?? 0 }}</span>
+        <span
+          v-for="lv in summary.leaves || []"
+          :key="lv.kind"
+          class="rounded px-1.5 py-0.5"
+          :class="lv.kind === 'annual' ? 'bg-emerald-50 text-emerald-700' : lv.kind === 'welfare' ? 'bg-sky-50 text-sky-700' : 'bg-violet-50 text-violet-700'"
+          :title="`${lv.name}：剩余 ${lv.left}h / 共 ${lv.total}h（已用 ${lv.used}h）`"
+        >{{ lv.name }} {{ lv.left }}/{{ lv.total }}h</span>
         <span class="ml-2 text-gray-500">工时 {{ summary.hours ?? 0 }}h</span>
         <span class="text-orange-500">休息 {{ summary.restHours ?? 0 }}h</span>
         <span class="text-orange-600">休息 {{ summary.restDays ?? 0 }} 天</span>
@@ -436,8 +474,18 @@ onMounted(async () => {
       </div>
       <span class="ml-2 text-[11px] text-gray-400">滚轮切换月份</span>
       <div class="ml-auto">
+        <el-button size="small" @click="openLeave()">假期设置</el-button>
         <el-button size="small" type="primary" @click="openCreate(null)">+ 新建日程</el-button>
       </div>
+    </div>
+
+    <!-- 12 月：年假/福利假将于 1 月 1 日清零的提醒 -->
+    <div
+      v-if="summary.leaveReminder"
+      class="rounded border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-800"
+    >
+      ⚠ {{ summary.leaveReminder.text }}
+      <span class="ml-2 text-amber-600">（公司福利假 / 法定年假 每年 1 月 1 日按额度重置）</span>
     </div>
 
     <!-- 星期头 -->
@@ -815,6 +863,36 @@ onMounted(async () => {
       <template #footer>
         <el-button size="small" @click="dialogVisible = false">取消</el-button>
         <el-button size="small" type="primary" @click="saveEvent">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 假期额度设置 -->
+    <el-dialog v-model="leaveDialog" title="假期额度设置" width="520px" append-to-body>
+      <div class="space-y-3 text-sm">
+        <div class="text-xs text-gray-500">
+          单位：小时（8 小时 = 1 天）。法定年假与公司福利假每年 1 月 1 日按下面的额度重置，调休不清零。
+        </div>
+        <el-form label-width="110px">
+          <el-form-item label="法定年假">
+            <el-input-number v-model="leaveForm.annual_hours" :min="0" :max="400" :step="4" />
+            <span class="ml-2 text-xs text-gray-400">每年 1 月 1 日重置</span>
+          </el-form-item>
+          <el-form-item label="公司福利假">
+            <el-input-number v-model="leaveForm.welfare_hours" :min="0" :max="400" :step="4" />
+            <span class="ml-2 text-xs text-gray-400">每年 1 月 1 日重置</span>
+          </el-form-item>
+          <el-form-item label="调休">
+            <el-input-number v-model="leaveForm.comp_hours" :min="0" :max="400" :step="1" />
+            <span class="ml-2 text-xs text-gray-400">不清零，可累计</span>
+          </el-form-item>
+        </el-form>
+        <div class="rounded bg-gray-50 p-2 text-xs text-gray-600">
+          已用时长按「日常记录」里休息类型为 年假 / 公司福利假 / 调休 的记录自动统计。
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="leaveDialog = false">取消</el-button>
+        <el-button type="primary" :loading="leaveSaving" @click="saveLeave">保存</el-button>
       </template>
     </el-dialog>
   </div>

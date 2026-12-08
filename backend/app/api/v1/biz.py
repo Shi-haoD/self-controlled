@@ -903,7 +903,11 @@ def options(db: Session = Depends(get_db), current_user: User = Depends(get_curr
             or ["维护任务", "新增需求", "需求变更", "bug修复", "学习", "文档编辑", "会议", "其他"],
             "difficulties": dict_values("difficulty") or ["简单", "一般", "困难", "从零开始"],
             "urgencies": dict_values("urgency") or ["低", "中", "高"],
-            "restTypes": dict_values("rest_type")
+            "restTypes": sorted(
+                set(dict_values("rest_type") or [])
+                | {"法定年假", "公司福利假", "调休", "请假", "双休", "补班"},
+                key=lambda x: ["法定年假", "公司福利假", "调休"].index(x) if x in ("法定年假", "公司福利假", "调休") else 99,
+            )
             or [
                 "双休", "单休", "请假", "请假一天", "请假半天", "请假4小时", "请假2小时", "请假1小时",
                 "元旦放假", "过年放假", "法定放假", "工会团建(一天)", "工会团建(半天)", "工会团建(2小时)",

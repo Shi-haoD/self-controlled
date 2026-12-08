@@ -652,3 +652,17 @@ CREATE TRIGGER update_work_task_updated_at BEFORE UPDATE ON work_task FOR EACH R
 SELECT '数据库表结构创建完成！' as message;
 SELECT '默认管理员账号：admin（占位口令 CHANGE_ME_ON_FIRST_LOGIN，首次登录后必须立刻修改）' as message;
 SELECT '请根据实际需求调整初始数据和权限配置' as message;
+
+-- 假期额度（法定年假 / 公司福利假 / 调休）
+CREATE TABLE IF NOT EXISTS biz_leave_quota (
+    id SERIAL PRIMARY KEY,
+    username VARCHAR(64) NOT NULL,
+    year INTEGER NOT NULL,
+    annual_hours DOUBLE PRECISION DEFAULT 40,
+    welfare_hours DOUBLE PRECISION DEFAULT 24,
+    comp_hours DOUBLE PRECISION DEFAULT 0,
+    remark VARCHAR(200),
+    create_time TIMESTAMP DEFAULT now(),
+    update_time TIMESTAMP DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_leave_quota_user_year ON biz_leave_quota (username, year);

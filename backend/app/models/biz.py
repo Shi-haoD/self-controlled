@@ -403,3 +403,19 @@ class BizPrompt(Base):
     content = Column(Text, comment="提示词内容")
     create_time = Column(DateTime, default=datetime.now)
     update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class BizLeaveQuota(Base):
+    """假期额度：法定年假 / 公司福利假 / 调休（按人 + 年度）"""
+
+    __tablename__ = "biz_leave_quota"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    username = Column(String(64), nullable=False, index=True, comment="所属账号")
+    year = Column(Integer, nullable=False, index=True, comment="年度")
+    annual_hours = Column(Float, default=40, comment="法定年假总额（小时）")
+    welfare_hours = Column(Float, default=24, comment="公司福利假总额（小时）")
+    comp_hours = Column(Float, default=0, comment="调休总额（小时）")
+    remark = Column(String(200), comment="备注")
+    create_time = Column(DateTime, default=datetime.now)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)

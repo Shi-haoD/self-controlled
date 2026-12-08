@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
-from app.models.biz import BizCalendarEvent, BizDaily
+from app.models.biz import BizCalendarEvent, BizDaily, BizLeaveQuota
 from app.models.user import User
 from app.utils.record_scope import sum_rest_hours
 from app.utils.response import fail_response, success_response
@@ -236,6 +236,9 @@ async def month_view(
                 "eventCount": len(events),
                 "restDays": round(rest_only_hours / 8, 1),
                 "leaveDays": round(leave_hours_total / 8, 1),
+                "leaves": _leave_summary(db, current_user, y),
+                "leaveReminder": _leave_reminder(db, getattr(current_user, "username", ""), y),
+                "leaveTypes": list(LEAVE_TYPES),
             },
         }
     )
@@ -406,3 +409,94 @@ async def upcoming(
             for r in rows
         ]
     )
+
+# ---------------- 假期额度（法定年假 / 公司福利假 / 调休） ----------------
+LEAVE_KINDS = [
+    {"kind": "annual", "name": "法定年假", "field": "annual_hours", "types": ("年假", "法定年假"), "refresh": "yearly"},
+    {"kind": "welfare", "name": "公司福利假", "field": "welfare_hours", "types": ("公司福利假", "福利假"), "refresh": "yearly"},
+    {"kind": "comp", "name": "调休", "field": "comp_hours", "types": ("调休", "补休"), "refresh": "never"},
+]
+LEAVE_DEFAULTS = {"annual_hours": 40.0, "welfare_hours": 24.0, "comp_hours": 0.0}
+LEAVE_TYPES = tuple(t for k in LEAVE_KINDS for t in k["types"])
+
+
+def _quota_row(db, username: str, year: int):
+    try:
+        return (
+            db.query(BizLeaveQuota)
+            .filter(BizLeaveQuota.username == username, BizLeaveQuota.year == int(year))
+            .first()
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _leave_summary(db, user, year: int) -> list:
+    username = user if isinstance(user, str) else getattr(user, "username", "")
+    uid = None if isinstance(user, str) else getattr(user, "id", None)
+    disp = None if isinstance(user, str) else getattr(user, "real_name", None)
+    row = _quota_row(db, username, year)
+    out = []
+    for k in LEAVE_KINDS:
+        raw = getattr(row, k["field"], None) if row is not None else None
+        total = float(raw if raw is not None else LEAVE_DEFAULTS[k["field"]])
+        used = 0.0
+        try:
+            from sqlalchemy import or_
+            conds = [BizDaily.rest_type.in_(k["types"]), func.extract("year", BizDaily.work_date) == year]
+            owners = []
+            if uid is not None:
+                owners.append(BizDaily.user_id == uid)
+            for name in {username, disp}:
+                if name:
+                    owners.append(BizDaily.user_name == name)
+            if owners:
+                conds.append(or_(*owners))
+            used = float(db.query(func.coalesce(func.sum(BizDaily.rest_hours), 0)).filter(*conds).scalar() or 0)
+        except Exception:  # noqa: BLE001
+            used = 0.0
+        out.append({
+            "kind": k["kind"], "name": k["name"],
+            "total": round(total, 1), "used": round(used, 1),
+            "left": round(total - used, 1), "refresh": k["refresh"],
+        })
+    return out
+
+
+def _leave_reminder(db, username: str, year: int):
+    """年底提醒：当年 12 月提示年假/福利假即将清零。"""
+    try:
+        today = date.today()
+        if int(year) != today.year or today.month != 12:
+            return None
+        items = _leave_summary(db, username, year)
+        hot = [x for x in items if x["kind"] in ("annual", "welfare") and x["left"] > 0]
+        if not hot:
+            return None
+        parts = "、".join(f"{x['name']} {x['left']:g}h" for x in hot)
+        return {"level": "warn", "text": f"{parts} 将于 1 月 1 日清零，记得安排用掉"}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@router.put("/leaves", summary="保存假期额度（法定年假 / 公司福利假 / 调休）")
+async def save_leaves(
+    body: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    year = int(body.get("year") or date.today().year)
+    row = _quota_row(db, current_user.username, year)
+    if not row:
+        row = BizLeaveQuota(username=current_user.username, year=year)
+        db.add(row)
+    try:
+        row.annual_hours = float(body.get("annual_hours", LEAVE_DEFAULTS["annual_hours"]))
+        row.welfare_hours = float(body.get("welfare_hours", LEAVE_DEFAULTS["welfare_hours"]))
+        row.comp_hours = float(body.get("comp_hours", LEAVE_DEFAULTS["comp_hours"]))
+        row.remark = body.get("remark")
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        return fail_response(message=f"保存假期额度失败: {exc}")
+    return success_response(_leave_summary(db, current_user, year), "已保存")

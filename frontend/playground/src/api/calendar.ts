@@ -55,6 +55,11 @@ export interface CalMonth {
 }
 
 export const calendarApi = {
+  /** 保存假期额度（法定年假 / 公司福利假 / 调休，单位小时） */
+  saveLeaves(data: { year: number; annual_hours: number; welfare_hours: number; comp_hours: number }) {
+    return requestClient.put('/calendar/leaves', data);
+  },
+
   month: (year?: number, month?: number) =>
     requestClient.get<CalMonth>('/calendar/month', {
       params: { year, month },
