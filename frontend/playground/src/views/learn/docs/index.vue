@@ -220,7 +220,10 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="flex h-full w-full min-w-0 flex-col gap-2 p-2">
+  <div
+    class="flex w-full min-w-0 flex-col gap-2 overflow-hidden p-2"
+    style="height: calc(100dvh - 96px)"
+  >
     <!-- 顶栏 -->
     <div
       class="flex flex-wrap items-center gap-2 rounded-lg border bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900"
@@ -250,7 +253,7 @@ onMounted(async () => {
 
     <div class="flex min-h-0 w-full flex-1 gap-2">
       <!-- 分类 -->
-      <div class="w-32 shrink-0 rounded-lg border bg-white p-2 dark:border-gray-700 dark:bg-gray-900">
+      <div class="w-32 shrink-0 overflow-y-auto rounded-lg border bg-white p-2 dark:border-gray-700 dark:bg-gray-900">
         <button
           v-for="c in categories"
           :key="c.key"
@@ -267,7 +270,7 @@ onMounted(async () => {
       <!-- 列表 -->
       <div
         v-loading="loading"
-        class="w-60 shrink-0 overflow-auto rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
+        class="w-60 shrink-0 overflow-y-auto rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
       >
         <div
           v-for="d in filtered"
