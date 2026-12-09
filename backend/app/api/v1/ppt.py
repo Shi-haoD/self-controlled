@@ -363,6 +363,89 @@ async def download(
     return FileResponse(path, filename=os.path.basename(row.file_url))
 
 
+# ---------------- 逐页图片预览（LibreOffice + pdftoppm） ----------------
+
+PREVIEW_DIR = os.path.join(UPLOAD_DIR, "ppt-preview")
+
+
+def _slides_of(tid: int, src: str) -> list:
+    """把 pptx/docx/pdf 转成逐页 PNG，缓存到 uploads/ppt-preview/<tid>/<n>.png。"""
+    import shutil
+    import subprocess
+    import tempfile
+
+    out_dir = os.path.join(PREVIEW_DIR, str(tid))
+    os.makedirs(out_dir, exist_ok=True)
+
+    def _num(name: str) -> int:
+        stem = os.path.splitext(name)[0]
+        return int(stem) if stem.isdigit() else 9999
+
+    existing = sorted([f for f in os.listdir(out_dir) if f.lower().endswith(".png")], key=_num)
+    if existing:
+        return [f"/uploads/ppt-preview/{tid}/{f}" for f in existing]
+
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice:
+        raise RuntimeError("服务器未安装 LibreOffice，无法生成图片预览")
+
+    tmp = tempfile.mkdtemp(prefix="ppt-prev-")
+    env = dict(os.environ)
+    env["HOME"] = tmp
+    try:
+        if src.lower().endswith(".pdf"):
+            pdf = src
+        else:
+            subprocess.run(
+                [soffice, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", tmp, src],
+                check=True, timeout=300, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            pdfs = [os.path.join(tmp, f) for f in os.listdir(tmp) if f.lower().endswith(".pdf")]
+            if not pdfs:
+                raise RuntimeError("转换成 PDF 失败")
+            pdf = pdfs[0]
+        subprocess.run(
+            ["pdftoppm", "-png", "-r", "110", pdf, os.path.join(tmp, "page")],
+            check=True, timeout=300,
+        )
+        pages = [f for f in os.listdir(tmp) if f.startswith("page") and f.lower().endswith(".png")]
+        pages.sort(key=_num)
+        for i, f in enumerate(pages, start=1):
+            shutil.move(os.path.join(tmp, f), os.path.join(out_dir, f"{i}.png"))
+        return [f"/uploads/ppt-preview/{tid}/{i}.png" for i in range(1, len(pages) + 1)]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@router.get(
+    "/{tid}/slides",
+    summary="模板逐页图片（首次访问会等几秒做转换，之后走缓存）",
+    dependencies=[Depends(require_perm("report.ai.view"))],
+)
+async def template_slides(
+    tid: int,
+    refresh: int = Query(0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = db.query(BizPptTemplate).filter(BizPptTemplate.id == tid).first()
+    if not row or not row.file_url:
+        return fail_response(message="模板不存在", code=4004)
+    path = os.path.join(UPLOAD_DIR, row.file_url.replace("/uploads/", ""))
+    if not os.path.exists(path):
+        return fail_response(message="模板文件不存在", code=4004)
+    if refresh:
+        import shutil as _sh
+
+        _sh.rmtree(os.path.join(PREVIEW_DIR, str(tid)), ignore_errors=True)
+    try:
+        pages = _slides_of(tid, path)
+    except Exception as exc:  # noqa: BLE001
+        return success_response(data={"pages": [], "error": str(exc)[:300]}, message="无法生成图片预览")
+    return success_response(data={"pages": pages, "count": len(pages)})
+
+
 # ---------------- AI 生成产物下载 ----------------
 
 GEN_DIR = os.path.join(UPLOAD_DIR, "ppt-out")

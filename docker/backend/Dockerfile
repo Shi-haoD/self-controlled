@@ -17,6 +17,11 @@ RUN sed -i 's/deb.debian.org/mirrors.aliyun.com/g' /etc/apt/sources.list.d/debia
     apt-get update && apt-get install -y --no-install-recommends \
     gcc \
     libpq-dev \
+    libreoffice-impress \
+    libreoffice-writer \
+    poppler-utils \
+    fonts-noto-cjk \
+    fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 # 配置 pip 使用清华镜像源（直连 pypi.org 在国内会卡在某几个 wheel 上）

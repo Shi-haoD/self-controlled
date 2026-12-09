@@ -21,7 +21,10 @@ const src = ref('');
 const docId = ref<number | null>(null);
 
 /** 模板结构预览 */
-const mode = ref<'slides' | 'struct'>('slides');
+const mode = ref<'slides' | 'images' | 'struct'>('slides');
+const slideImgs = ref<string[]>([]);
+const slideError = ref('');
+const slideLoading = ref(false);
 const structSlides = ref<any[]>([]);
 const structSize = ref('');
 const tplFileUrl = ref('');
@@ -71,6 +74,28 @@ async function boot() {
       );
       title = tpl?.name || title;
       tplFileUrl.value = tpl?.file_url || '';
+      // 优先：把 pptx 转成逐页图片，看到的就是真实的 PPT
+      try {
+        slideLoading.value = true;
+        const r: any = await requestClient.get(
+          `/ppt/${route.query.templateId}/slides`,
+          { timeout: 180000 },
+        );
+        const pages: string[] = Array.isArray(r?.pages) ? r.pages : [];
+        if (pages.length > 0) {
+          slideImgs.value = pages;
+          slideError.value = r?.error || '';
+          mode.value = 'images';
+          name.value = title;
+          loading.value = false;
+          return;
+        }
+        slideError.value = r?.error || '没有转换出页面';
+      } catch (e: any) {
+        slideError.value = e?.message || '图片预览不可用';
+      } finally {
+        slideLoading.value = false;
+      }
       const st = parseStructure(tpl?.slides_json);
       if (st && Array.isArray(st.slides)) {
         mode.value = 'struct';
@@ -132,9 +157,12 @@ onMounted(boot);
       <span v-if="mode === 'slides'" class="text-xs text-gray-400">
         ← → 翻页 · 点底部缩略图跳转
       </span>
+      <span v-else-if="mode === 'images'" class="text-xs text-gray-400">
+        真实页面预览（{{ slideImgs.length }} 页 · 由模板文件转换，首次生成需几秒）
+      </span>
       <span v-else class="text-xs text-gray-400">
         模板结构预览（{{ structSlides.length }} 页{{ structSize ? ' · ' + structSize : '' }}）
-        · 生成时会按这个页数和结构填充内容
+        · {{ slideError ? '图片预览不可用（' + slideError + '）' : '生成时会按这个页数和结构填充内容' }}
       </span>
       <a
         v-if="tplFileUrl"
@@ -158,6 +186,28 @@ onMounted(boot);
     <!-- 真实放映 -->
     <div v-if="mode === 'slides'" v-loading="loading" class="min-h-0 flex-1">
       <iframe v-if="src" :src="src" class="h-full w-full" style="border: none" />
+    </div>
+
+    <!-- 模板逐页图片（真实 PPT 样子） -->
+    <div
+      v-else-if="mode === 'images'"
+      v-loading="slideLoading"
+      class="min-h-0 flex-1 overflow-auto bg-gray-100 p-4 dark:bg-gray-900"
+    >
+      <div class="mx-auto flex max-w-5xl flex-col gap-4">
+        <div
+          v-for="(u, i) in slideImgs"
+          :key="u"
+          class="relative rounded-lg border bg-white shadow-sm dark:border-gray-700"
+        >
+          <span
+            class="absolute left-2 top-2 z-10 rounded bg-black/50 px-1.5 py-0.5 text-[11px] text-white"
+          >
+            第 {{ i + 1 }} / {{ slideImgs.length }} 页
+          </span>
+          <img :src="u" class="block w-full rounded-lg" :alt="`第 ${i + 1} 页`" />
+        </div>
+      </div>
     </div>
 
     <!-- 模板结构 -->
