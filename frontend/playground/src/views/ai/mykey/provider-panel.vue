@@ -10,6 +10,7 @@ import { onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 
 import { requestClient } from '#/api/request';
+import { clearModelCatalogCache } from '#/components/model-picker/cache';
 
 const props = withDefaults(defineProps<{ readonly?: boolean }>(), { readonly: false });
 
@@ -38,6 +39,8 @@ async function save(p: any, patch: Record<string, any>, tip = '已保存') {
   try {
     const res: any = await requestClient.put(`/apikey/providers/${p.id}`, patch);
     if (res) Object.assign(p, res);
+    // 默认模型 / 模型名变了，模型选择器的 5 分钟缓存要立刻失效
+    clearModelCatalogCache();
     ElMessage.success(tip);
     await load();
   } catch (e: any) {
@@ -125,6 +128,20 @@ onMounted(load);
             <el-option v-for="m in defaultModel(row)" :key="m" :label="m" :value="m" />
           </el-select>
           <div class="mt-1 text-xs text-gray-400">共 {{ row.models?.length || 0 }} 个候选模型</div>
+          <el-select
+            v-if="!props.readonly"
+            :model-value="row.modelsPreset || []"
+            multiple
+            filterable
+            collapse-tags
+            collapse-tags-tooltip
+            size="small"
+            class="mt-1 w-full"
+            :placeholder="row.models?.length ? '常用模型（勾选的才会出现在报告/助手下拉里）' : '先点「拉模型」'"
+            @change="(v: string[]) => save(row, { modelsPreset: v }, '常用模型已保存')"
+          >
+            <el-option v-for="m in defaultModel(row)" :key="m" :label="m" :value="m" />
+          </el-select>
         </template>
       </el-table-column>
 

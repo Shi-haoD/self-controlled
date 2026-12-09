@@ -378,6 +378,8 @@ def _fallback_markdown(kind: str, digest: Dict[str, Any]) -> str:
 
 LAST_AI_ERROR = ""
 LAST_AI_THINKING = ""
+LAST_AI_PROVIDER = ""
+LAST_AI_MODEL = ""
 
 
 def _chat_url(base: str) -> str:
@@ -438,9 +440,11 @@ async def _ai_write(
     think: bool = False,
 ) -> Optional[str]:
     """按 指定 → 默认 → 其它启用中 的顺序依次尝试，任一成功即返回"""
-    global LAST_AI_ERROR, LAST_AI_THINKING
+    global LAST_AI_ERROR, LAST_AI_THINKING, LAST_AI_PROVIDER, LAST_AI_MODEL
     LAST_AI_ERROR = ""
     LAST_AI_THINKING = ""
+    LAST_AI_PROVIDER = ""
+    LAST_AI_MODEL = ""
 
     enabled = db.query(AiProvider).filter(AiProvider.enabled == 1).all()
     if not enabled:
@@ -498,6 +502,8 @@ async def _ai_write(
             payload["max_tokens"] = 4200
             text, err = await _ai_call(provider, model, payload)
         if text:
+            LAST_AI_PROVIDER = provider.name or ""
+            LAST_AI_MODEL = model or ""
             print(f"[AI] 使用 {provider.name} / {model} 生成成功")
             return text
         errors.append(err)
@@ -539,7 +545,9 @@ async def generate_report(
     is_admin = (current_user.username or "") == "admin"
     digest = _data_digest(db, start, end, is_admin, current_user.id)
 
-    prompt = REPORT_PROMPT.get(kind, REPORT_PROMPT["monthly"])
+    from app.api.v1.prompt import get_prompt_text  # 本地导入，避免循环引用
+
+    prompt = get_prompt_text(db, kind) or REPORT_PROMPT.get(kind, REPORT_PROMPT["monthly"])
     extra = (body.get("extra") or "").strip()
     if extra:
         prompt += f"\n额外要求：{extra}"

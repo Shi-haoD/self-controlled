@@ -5,6 +5,10 @@ import { useAccessStore } from '@vben/stores';
 
 import { message } from 'ant-design-vue';
 
+import { MdPreview } from 'md-editor-v3';
+import 'md-editor-v3/lib/style.css';
+
+import { aiApi } from '#/api/ai';
 import ModelPicker from '#/components/model-picker/index.vue';
 import { requestClient } from '#/api/request';
 import { pptApi } from '#/api/ppt';
@@ -192,10 +196,6 @@ async function pollTask(
 }
 
 async function genWeekly() {
-  if (!model.value) {
-    message.warning('请先选择模型');
-    void import('vue').then(({ nextTick }) => nextTick());
-  }
   weeklyOpen.value = true;
   weeklyLoading.value = true;
   weeklySteps.value = [];
@@ -284,7 +284,35 @@ watch(type, (k) => applyTypeRange(k));
 const providerId = ref<number | null>(null);
 const model = ref('');
 
-const modelLabel = computed(() => model.value || '默认模型（后端配置）');
+const defModel = ref<{ providerId: null | number; providerName: string; model: string }>({
+  providerId: null,
+  providerName: '',
+  model: '',
+});
+
+const modelLabel = computed(() => {
+  if (model.value) return model.value;
+  if (defModel.value.model) {
+    return `${defModel.value.providerName} · ${defModel.value.model}（默认）`;
+  }
+  return '默认模型（后端配置）';
+});
+
+const usingDefault = computed(() => !model.value && !!defModel.value.model);
+
+/** 读后端真正的默认模型：换了默认服务商，这里立刻跟着变 */
+async function loadDefaultModel() {
+  try {
+    const d: any = await aiApi.defaultModel();
+    if (d) defModel.value = { providerId: d.providerId, providerName: d.providerName || '', model: d.model || '' };
+  } catch {
+    /* 拿不到就用占位文案 */
+  }
+}
+
+onMounted(() => {
+  void loadDefaultModel();
+});
 
 const types = [
   { key: 'weekly', label: '周报' },
@@ -383,10 +411,6 @@ async function doExport(format: 'docx' | 'pdf' | 'pptx') {
 }
 
 async function generate() {
-  if (!model.value) {
-    message.warning('请先选择模型');
-    return;
-  }
   loading.value = true;
   steps.value = [];
   result.value = null;
@@ -575,9 +599,11 @@ onMounted(() => {
         </div>
 
         <label class="mb-1 mt-3 block text-xs text-gray-500">模型（谁写）</label>
-        <ModelPicker v-model:provider-id="providerId" v-model:model="model" placeholder="选择模型（必选）" auto-default />
+        <ModelPicker v-model:provider-id="providerId" v-model:model="model" placeholder="不选就用 API Key 里的默认模型" />
         <div class="mt-1 text-[11px] text-gray-400">
-          当前：{{ modelLabel }}<span v-if="providerId"> · 服务商 #{{ providerId }}</span>
+          当前：{{ modelLabel }}
+          <span v-if="usingDefault" class="ml-1 text-emerald-500">（跟随默认，去 API Key 管理里改默认）</span>
+          <el-button v-if="model" size="small" link type="primary" class="ml-1" @click="useDefaultModel">改回默认</el-button>
         </div>
 
         <label class="mb-1 mt-3 block text-xs text-gray-500">补充要求（可选）</label>
@@ -663,7 +689,7 @@ onMounted(() => {
           @click="genWeekly"
         >
           <span v-if="weeklyLoading" class="animate-pulse">生成中…</span>
-          <span v-else>生成企微周报</span>
+          <span v-else>企微周报</span>
         </button>
 
         <div class="mt-3 rounded-lg border p-2 dark:border-gray-700">
@@ -949,7 +975,7 @@ onMounted(() => {
             class="h-[60vh] w-full resize-y rounded border p-3 font-mono text-[13px] leading-6 dark:border-gray-600 dark:bg-gray-800"
             @input="applyEdit"
           ></textarea>
-          <article v-else class="report-body" v-html="html"></article>
+          <MdPreview v-else :model-value="result?.markdown || ''" preview-theme="github" class="report-body" />
         </template>
       </div>
     </div>

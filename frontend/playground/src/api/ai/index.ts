@@ -47,6 +47,11 @@ export interface AiConversation {
 export const aiApi = {
   // 服务商 / Key
   listProviders: () => requestClient.get<AiProvider[]>('/ai/providers'),
+  /** 后端真正会用的默认模型（is_default 优先） */
+  defaultModel: () =>
+    requestClient.get<{ providerId: null | number; providerName: string; model: string }>(
+      '/apikey/providers/default',
+    ),
   createProvider: (data: Record<string, any>) =>
     requestClient.post<AiProvider>('/ai/providers', data),
   updateProvider: (id: number, data: Record<string, any>) =>

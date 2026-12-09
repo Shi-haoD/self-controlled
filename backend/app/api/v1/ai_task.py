@@ -299,14 +299,16 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
             "读取工作数据",
             "ok",
             f"{digest.get('records', 0)} 条记录 · {digest.get('actualHours', 0)}h · "
-            f"{len(digest.get('projects') or [])} 个项目",
+            f"{len(digest.get('topProjects') or digest.get('projects') or [])} 个项目",
         )
         _finish(tid, period=digest.get("period", ""), brief={
             "records": digest.get("records", 0),
             "hours": digest.get("actualHours", 0),
         })
 
-        prompt = DEFAULT_PROMPTS.get(kind) or REPORT_PROMPT.get(kind) or DEFAULT_PROMPTS["monthly"]
+        from app.api.v1.prompt import get_prompt_text  # 本地导入，避免循环引用
+
+        prompt = get_prompt_text(db, kind) or DEFAULT_PROMPTS.get(kind) or REPORT_PROMPT.get(kind) or DEFAULT_PROMPTS["monthly"]
         extra = (body.get("extra") or "").strip()
         if extra:
             prompt += f"\n\n【额外要求】{extra}"
@@ -339,6 +341,18 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
             if _thinking:
                 _step(tid, "模型思考", "ok", _thinking[:3000])
                 _finish(tid, thinking=_thinking[:8000])
+            _used = ""
+            try:
+                from app.api.v1 import report as _rm
+
+                _pv = (getattr(_rm, "LAST_AI_PROVIDER", "") or "").strip()
+                _md = (getattr(_rm, "LAST_AI_MODEL", "") or "").strip()
+                if _pv or _md:
+                    _used = f"{_pv} · {_md}" if (_pv and _md) else (_pv or _md)
+                    _step(tid, "实际使用", "ok", _used)
+                    _finish(tid, aiProvider=_pv, aiModel=_md)
+            except Exception:  # noqa: BLE001
+                pass
             _step(tid, "模型返回", "ok", f"{len(markdown)} 字")
         else:
             markdown = _fallback_markdown(kind, digest)
@@ -382,7 +396,9 @@ async def _run_wecom_task(tid: str, body: Dict[str, Any], user_id: int, username
         _step(tid, "汇总本周工作", "ok", f"{built['records']} 条记录 · 区间 {built['period']}")
         _finish(tid, period=built["period"], brief={"records": built["records"]})
 
-        prompt = DEFAULT_PROMPTS["wecom"]
+        from app.api.v1.prompt import get_prompt_text  # 本地导入，避免循环引用
+
+        prompt = get_prompt_text(db, "wecom") or DEFAULT_PROMPTS["wecom"]
         custom = (body.get("prompt") or "").strip()
         if custom:
             prompt = custom
@@ -980,8 +996,21 @@ async def save_report_doc(
 # 路由
 # ---------------------------------------------------------------------------
 @router.get("/report/prompts", summary="默认提示词")
-async def get_prompts(current_user: User = Depends(get_current_user)):
-    return success_response(data=DEFAULT_PROMPTS)
+async def get_prompts(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """提示词：库里改过就用库里的，没改过用内置默认值，并标明是否自定义。"""
+    from app.models.biz import BizPrompt
+
+    rows = {r.key: r for r in db.query(BizPrompt).all()}
+    out = {}
+    for key, default in DEFAULT_PROMPTS.items():
+        row = rows.get(key)
+        custom = bool(row and (row.content or "").strip())
+        out[key] = {
+            "content": (row.content if custom else default),
+            "custom": custom,
+            "updateTime": str(row.update_time) if (custom and row.update_time) else "",
+        }
+    return success_response(data=out)
 
 
 @router.post(
@@ -1027,6 +1056,8 @@ async def task_get(tid: str, current_user: User = Depends(get_current_user)):
             "period": t["period"],
             "aiUsed": t["aiUsed"],
             "thinking": t.get("thinking") or "",
+            "aiProvider": t.get("aiProvider") or "",
+            "aiModel": t.get("aiModel") or "",
             "error": t["error"],
             "brief": t["brief"],
             "output": {

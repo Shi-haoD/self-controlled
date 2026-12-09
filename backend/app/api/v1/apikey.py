@@ -378,6 +378,20 @@ def _prov_models(p: AiProvider) -> List[str]:
         return []
 
 
+def _prov_preset(p: AiProvider) -> List[str]:
+    """常用模型白名单：勾选过的才出现在报告/助手的模型下拉里。"""
+    try:
+        raw = (p.models_preset or "").strip()
+        if not raw:
+            return []
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return [str(x) for x in data if str(x).strip()]
+    except Exception:  # noqa: BLE001
+        pass
+    return []
+
+
 def _prov_row(p: AiProvider) -> Dict[str, Any]:
     plain = p.api_key or ""
     return {
@@ -387,6 +401,7 @@ def _prov_row(p: AiProvider) -> Dict[str, Any]:
         "protocol": p.protocol or "openai",
         "model": p.model,
         "models": _prov_models(p),
+        "modelsPreset": _prov_preset(p),
         "enabled": int(p.enabled or 0),
         "isDefault": int(p.is_default or 0),
         "keyMask": mask_key(plain),
@@ -464,6 +479,35 @@ def list_providers(
     return success_response(data=[_prov_row(p) for p in rows])
 
 
+@router.get("/providers/default", summary="当前默认模型（报告/生成用它）")
+def default_provider(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """返回真正会被使用的服务商 + 模型。
+
+    优先级与 _ai_write 一致：enabled=1 且 is_default=1 的那条最先，
+    否则取第一条启用的；模型名取服务商自己的 model 字段。
+    """
+    p = (
+        db.query(AiProvider)
+        .filter(AiProvider.enabled == 1)
+        .order_by(AiProvider.is_default.desc(), AiProvider.id.asc())
+        .first()
+    )
+    if not p:
+        return success_response(data={"providerId": None, "providerName": "", "model": ""})
+    return success_response(
+        data={
+            "providerId": p.id,
+            "providerName": p.name or "",
+            "model": (p.model or "").strip(),
+            "modelsPreset": _prov_preset(p),
+            "isDefault": bool(p.is_default),
+        }
+    )
+
+
 @router.put(
     "/providers/{pid}",
     summary="修改公用服务商（模型 / 默认 / 启停 / 备注）",
@@ -479,6 +523,13 @@ def update_provider(
     if not p:
         return fail_response(message="服务商不存在", code=4004)
 
+    if "modelsPreset" in body:
+        raw = body.get("modelsPreset") or []
+        if isinstance(raw, (list, tuple)):
+            clean = [str(x).strip() for x in raw if str(x).strip()]
+        else:
+            clean = []
+        p.models_preset = json.dumps(clean, ensure_ascii=False) if clean else ""
     if "model" in body:
         p.model = str(body.get("model") or "").strip() or p.model
     if "remark" in body:
@@ -493,11 +544,14 @@ def update_provider(
     if body.get("isDefault"):
         db.query(AiProvider).update({AiProvider.is_default: 0})
         p.is_default = 1
-        cfg = db.query(AiConfig).first()
-        if not cfg:
-            cfg = AiConfig(id=1)
-            db.add(cfg)
-        cfg.model = p.model
+        try:
+            cfg = db.query(AiConfig).first()
+            if not cfg:
+                cfg = AiConfig(id=1)
+                db.add(cfg)
+            cfg.model = p.model
+        except Exception:  # noqa: BLE001  配置表异常不要挡住「设默认」
+            db.rollback()
     elif "isDefault" in body and not body.get("isDefault"):
         p.is_default = 0
 

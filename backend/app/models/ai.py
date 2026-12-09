@@ -50,6 +50,7 @@ class AiProvider(Base):
     is_default = Column(SmallInteger, default=0, comment="1为默认服务商")
     remark = Column(String(255), comment="备注")
     models_json = Column(Text, comment="最近一次拉取到的可用模型列表 JSON")
+    models_preset = Column(Text, comment="常用模型白名单（JSON 数组）")
     create_time = Column(DateTime, default=datetime.now, comment="创建时间")
     update_time = Column(
         DateTime, default=datetime.now, onupdate=datetime.now, comment="更新时间"

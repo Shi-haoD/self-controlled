@@ -8,6 +8,7 @@ import { onMounted, ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
 
 import { aiApi } from '#/api/ai';
+import { MODEL_CACHE_KEY } from './cache';
 
 const props = withDefaults(
   defineProps<{
@@ -46,7 +47,20 @@ const groups = ref<Array<{ id: number; name: string; models: ModelItem[] }>>([])
 const loading = ref(false);
 const key = ref('');
 
-const CACHE_KEY = 'ai-model-catalog-v1';
+const CACHE_KEY = MODEL_CACHE_KEY;
+
+/**
+ * 服务商配了「常用模型」(modelsPreset) 就只列这些，
+ * 没配就列拉取到的全部候选模型。
+ */
+function pickModels(p: any, all: ModelItem[]): ModelItem[] {
+  const preset: string[] = Array.isArray(p?.modelsPreset) ? p.modelsPreset : [];
+  if (!preset.length) return all;
+  const byId = new Map(all.map((m) => [m.id, m]));
+  const out: ModelItem[] = [];
+  for (const id of preset) out.push(byId.get(id) || { id });
+  return out;
+}
 
 function formatCtx(n?: null | number) {
   if (!n) return '';
@@ -67,13 +81,20 @@ function readCache() {
   }
 }
 
-/** 未选择时自动选中第一个服务商的第一个模型 */
+/**
+ * 未选择时自动选中模型：
+ * 1) 优先「默认服务商」(isDefault) 的默认模型；
+ * 2) 否则取第一个有模型的服务商。
+ * 这样在 API Key 管理里「设为默认」之后，报告页会跟着变。
+ */
 function applyDefault() {
   if (!props.autoDefault) return;
   if (props.providerId && props.model) return;
-  const g = groups.value.find((x) => x.models.length > 0);
+  const def = groups.value.find((x: any) => x.isDefault && x.models.length > 0);
+  const g = def || groups.value.find((x) => x.models.length > 0);
   if (!g) return;
-  const m = g.models[0]?.id || '';
+  const dm = ((g as any).defaultModel || '').trim();
+  const m = (dm && g.models.some((x) => x.id === dm) ? dm : g.models[0]?.id) || '';
   emit('update:providerId', g.id);
   emit('update:model', m);
   emit('change', { providerId: g.id, model: m });
