@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
-from app.models.biz import BizCalendarEvent, BizDaily, BizLeaveQuota
+from app.models.biz import BizCalendarEvent, BizDaily, BizLeaveQuota, BizLedger
 from app.models.user import User
 from app.utils.record_scope import sum_rest_hours
 from app.utils.response import fail_response, success_response
@@ -203,6 +203,33 @@ async def month_view(
             }
         )
 
+    # 工作台账：按 record_date 落到日历上（团队共用，不做用户隔离）
+    led_rows = (
+        db.query(BizLedger)
+        .filter(BizLedger.record_date >= first, BizLedger.record_date <= last)
+        .order_by(BizLedger.record_date, BizLedger.id)
+        .all()
+    )
+    led_by_day: Dict[str, List[Dict[str, Any]]] = {}
+    for r in led_rows:
+        if not r.record_date:
+            continue
+        key = r.record_date.isoformat()
+        led_by_day.setdefault(key, []).append(
+            {
+                "id": r.id,
+                "title": r.title,
+                "project": r.project,
+                "category": r.category,
+                "priority": r.priority,
+                "status": r.status,
+                "source": r.source,
+                "detail": r.detail,
+                "ownerNames": r.owner_names,
+                "done": (r.status or "") in ("已解决", "已完成", "关闭", "已关闭"),
+            }
+        )
+
     for day in days:
         key = day["date"]
         rec = by_day.get(key, {})
@@ -217,6 +244,9 @@ async def month_view(
         }
         day["items"] = rec.get("items", [])
         day["events"] = ev_by_day.get(key, [])
+        day["ledgers"] = led_by_day.get(key, [])
+        day["ledgerCount"] = len(day["ledgers"])
+        day["ledgerOpen"] = sum(1 for x in day["ledgers"] if not x.get("done"))
         day["isToday"] = key == today.isoformat()
 
     return success_response(
@@ -234,6 +264,8 @@ async def month_view(
                 "restHoursOnly": rest_only_hours,
                 "leaveHours": leave_hours_total,
                 "eventCount": len(events),
+                "ledgerCount": len(led_rows),
+                "ledgerOpen": sum(1 for x in led_rows if (x.status or "") not in ("已解决", "已完成", "关闭", "已关闭")),
                 "restDays": round(rest_only_hours / 8, 1),
                 "leaveDays": round(leave_hours_total / 8, 1),
                 "leaves": _leave_summary(db, current_user, y),

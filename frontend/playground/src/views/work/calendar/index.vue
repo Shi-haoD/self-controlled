@@ -90,6 +90,21 @@ const recordForm = reactive<any>({
   remark: '',
 });
 
+// ---- 工作台账（日历里直接记） ----
+const ledgerDialog = ref(false);
+const ledgerSaving = ref(false);
+const ledgerForm = reactive<any>({
+  id: null as number | null,
+  record_date: '',
+  project: '',
+  title: '',
+  category: '缺失功能',
+  priority: '中',
+  status: '待处理',
+  source: '',
+  detail: '',
+});
+
 const selected = ref<CalDay | null>(null);
 const drawerVisible = ref(false);
 const dialogVisible = ref(false);
@@ -450,6 +465,79 @@ async function removeRecord(item: any) {
   refreshSelected();
 }
 
+// ---- 工作台账：打开 / 保存 / 删除 ----
+function openLedger(date?: string | null, item?: any) {
+  const d = date || selected.value?.date || new Date().toISOString().slice(0, 10);
+  Object.assign(ledgerForm, {
+    id: item?.id ?? null,
+    record_date: d,
+    project: item?.project || '',
+    title: item?.title || '',
+    category: item?.category || '缺失功能',
+    priority: item?.priority || '中',
+    status: item?.status || '待处理',
+    source: item?.source || '',
+    detail: item?.detail || '',
+  });
+  ledgerDialog.value = true;
+}
+
+async function saveLedger() {
+  if (!ledgerForm.title || !String(ledgerForm.title).trim())
+    return ElMessage.warning('请填写「缺失功能 / 待办事项」');
+  if (!ledgerForm.record_date) return ElMessage.warning('请选择日期');
+  ledgerSaving.value = true;
+  const body = {
+    record_date: ledgerForm.record_date,
+    project: ledgerForm.project || null,
+    title: String(ledgerForm.title).trim(),
+    category: ledgerForm.category || null,
+    priority: ledgerForm.priority || null,
+    status: ledgerForm.status || null,
+    source: ledgerForm.source || null,
+    detail: ledgerForm.detail || null,
+  };
+  try {
+    if (ledgerForm.id) await bizApi.update('biz', 'ledgers', ledgerForm.id, body);
+    else await bizApi.create('biz', 'ledgers', body);
+    ElMessage.success('台账已保存');
+    ledgerDialog.value = false;
+    await load();
+    refreshSelected();
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || '保存失败');
+  } finally {
+    ledgerSaving.value = false;
+  }
+}
+
+async function removeLedger(it: any) {
+  try {
+    await ElMessageBox.confirm(`删除台账「${it.title}」？`, '删除确认', { type: 'warning' });
+  } catch {
+    return;
+  }
+  try {
+    await bizApi.remove('biz', 'ledgers', it.id);
+    ElMessage.success('已删除');
+    await load();
+    refreshSelected();
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || '删除失败');
+  }
+}
+
+const ledgerStatusTone: Record<string, string> = {
+  待处理: 'bg-rose-50 text-rose-600',
+  处理中: 'bg-amber-50 text-amber-700',
+  已解决: 'bg-emerald-50 text-emerald-600',
+  已关闭: 'bg-gray-100 text-gray-500',
+};
+
+function ledgerTone(st?: string) {
+  return ledgerStatusTone[st || ''] || 'bg-gray-100 text-gray-500';
+}
+
 onMounted(async () => {
   await load();
   try {
@@ -533,7 +621,9 @@ onMounted(async () => {
         </div>
         <div v-if="d.record?.projects?.length" class="mt-0.5 truncate text-[11px] text-gray-500">{{ d.record.projects.join(' / ') }}</div>
         <div v-else-if="restOfDay(d)" class="mt-0.5 text-[11px] text-amber-600">{{ restOfDay(d) }}</div>
-        <div v-if="d.items?.length" class="mt-0.5 text-[11px] text-gray-400">共 {{ d.items.length }} 条记录</div>
+        <div v-if="d.items?.length" class="mt-0.5 text-[11px] text-gray-400">
+              共 {{ d.items.length }} 条记录
+            </div>
       </div>
     </div>
     <!-- 月网格（滚轮翻月，带 0.7s 缓冲） -->
@@ -569,6 +659,14 @@ onMounted(async () => {
                 :title="`${attachCountOf(d)} 个附件`"
               >
                 📎{{ attachCountOf(d) }}
+              </span>
+              <span
+                v-if="(d as any).ledgerCount"
+                class="rounded bg-violet-100 px-1 text-[10px] text-violet-600"
+                :title="`${(d as any).ledgerCount} 条台账（未解决 ${(d as any).ledgerOpen || 0}）`"
+                @click.stop="openDay(d)"
+              >
+                📋{{ (d as any).ledgerCount }}
               </span>
               <span v-if="d.record.hours > 0" class="text-[10px] font-medium text-blue-600">
                 {{ d.record.hours }}h
@@ -706,6 +804,44 @@ onMounted(async () => {
           </div>
           <div v-if="!selected.items.length" class="py-3 text-center text-xs text-gray-400">
             这天还没有工作记录
+          </div>
+        </div>
+
+        <div class="mb-4">
+          <div class="mb-1 flex items-center text-xs font-medium text-gray-500">
+            工作台账
+            <span v-if="(selected as any).ledgerOpen" class="ml-1 text-[11px] text-rose-500">
+              未解决 {{ (selected as any).ledgerOpen }}
+            </span>
+            <el-button class="ml-auto" size="small" link type="primary" @click="openLedger(selected.date)">
+              + 添加台账
+            </el-button>
+          </div>
+          <div
+            v-for="it in ((selected as any).ledgers || [])"
+            :key="it.id"
+            class="mb-1 rounded border px-2 py-1.5 text-xs dark:border-gray-700"
+            :class="it.done ? 'bg-emerald-50/60 dark:bg-emerald-900/10' : ''"
+          >
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="font-medium">{{ it.title }}</span>
+              <span
+                v-if="it.status"
+                class="rounded px-1 text-[10px]"
+                :class="ledgerTone(it.status)"
+              >{{ it.status }}</span>
+              <span v-if="it.category" class="rounded bg-violet-50 px-1 text-[10px] text-violet-600">
+                {{ it.category }}
+              </span>
+              <span v-if="it.priority" class="text-[10px] text-gray-400">紧 {{ it.priority }}</span>
+              <el-button class="ml-auto" link size="small" @click="openLedger(selected.date, it)">改</el-button>
+              <el-button link size="small" type="danger" @click="removeLedger(it)">删</el-button>
+            </div>
+            <div v-if="it.project" class="mt-0.5 text-gray-500">{{ it.project }}</div>
+            <div v-if="it.detail" class="mt-0.5 text-gray-400">{{ it.detail }}</div>
+          </div>
+          <div v-if="!((selected as any).ledgers || []).length" class="py-2 text-center text-xs text-gray-400">
+            这天没有台账事项
           </div>
         </div>
 
@@ -885,6 +1021,63 @@ onMounted(async () => {
     </el-dialog>
 
     <!-- 假期额度设置 -->
+    <!-- 新增 / 编辑工作台账 -->
+    <el-dialog
+      draggable
+      v-model="ledgerDialog"
+      :title="ledgerForm.id ? '编辑台账' : '添加台账'"
+      width="560px"
+      append-to-body
+    >
+      <el-form label-width="112px" size="small">
+        <el-form-item label="日期" required>
+          <el-date-picker
+            v-model="ledgerForm.record_date"
+            type="date"
+            value-format="YYYY-MM-DD"
+            style="width: 180px"
+          />
+        </el-form-item>
+        <el-form-item label="缺失功能 / 待办" required>
+          <el-input v-model="ledgerForm.title" type="textarea" :rows="2" placeholder="一句话说清要做什么" />
+        </el-form-item>
+        <el-form-item label="项目">
+          <el-select v-model="ledgerForm.project" filterable clearable placeholder="可不选" style="width: 100%">
+            <el-option v-for="p in options.projects || []" :key="p" :label="p" :value="p" />
+          </el-select>
+        </el-form-item>
+        <div class="grid grid-cols-2 gap-3">
+          <el-form-item label="类型">
+            <el-select v-model="ledgerForm.category" style="width: 100%">
+              <el-option v-for="c in options.ledgerCategories || []" :key="c" :label="c" :value="c" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="紧急度">
+            <el-select v-model="ledgerForm.priority" style="width: 100%">
+              <el-option v-for="c in options.ledgerPriorities || []" :key="c" :label="c" :value="c" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="状态">
+            <el-select v-model="ledgerForm.status" style="width: 100%">
+              <el-option v-for="c in options.ledgerStatus || []" :key="c" :label="c" :value="c" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="来源">
+            <el-select v-model="ledgerForm.source" clearable style="width: 100%">
+              <el-option v-for="c in options.ledgerSources || []" :key="c" :label="c" :value="c" />
+            </el-select>
+          </el-form-item>
+        </div>
+        <el-form-item label="详细说明">
+          <el-input v-model="ledgerForm.detail" type="textarea" :rows="3" placeholder="复现步骤、要改的点…" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="ledgerDialog = false">取消</el-button>
+        <el-button type="primary" :loading="ledgerSaving" @click="saveLedger">保存</el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="leaveDialog" title="假期额度设置" width="520px" append-to-body>
       <div class="space-y-3 text-sm">
         <div class="text-xs text-gray-500">
