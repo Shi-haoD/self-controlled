@@ -9,6 +9,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
 
 import { requestClient } from '#/api/request';
+import PptAiDialog from '../ai-dialog.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -21,6 +22,7 @@ const ready = ref(false);
 const templateId = ref<number | null>(null);
 const loading = ref(true);
 const pptSrc = ref(`/ppt/editor?v=${Date.now()}`);
+const aiOpen = ref(false);
 
 function parseSlides(v: any): any[] {
   if (!v) return [];
@@ -52,7 +54,25 @@ async function boot() {
       const tpl: any = await requestClient.get(`/biz/pptTemplates/${templateId.value}`);
       if (tpl) {
         name.value = `${tpl.name} - 副本`;
-        seed(parseSlides(tpl.slides_json), name.value);
+        let slides = parseSlides(tpl.slides_json);
+        if (!slides.length) {
+          // 上传的 pptx 存的是「结构对象」而不是 slides 数组：
+          // 让后端把真实 pptx 转成可编辑的（文字 + 图片）再种进编辑器
+          try {
+            const conv: any = await requestClient.get(
+              `/ppt/${templateId.value}/pptslides`,
+              { timeout: 120000 },
+            );
+            const list: any[] = Array.isArray(conv?.slides) ? conv.slides : [];
+            if (list.length) {
+              slides = list;
+              ElMessage.success(`已把模板转成 ${list.length} 页可编辑内容（含图片）`);
+            }
+          } catch {
+            // ignore
+          }
+        }
+        seed(slides, name.value);
       }
     }
   } catch (e: any) {
@@ -131,6 +151,14 @@ onMounted(boot);
       <el-button size="small" type="primary" :loading="saving" @click="save()">保存</el-button>
       <el-button size="small" :loading="saving" @click="save(true)">另存为</el-button>
       <el-button size="small" type="primary" plain @click="goPreview">预览</el-button>
+      <el-button
+        v-if="templateId"
+        size="small"
+        type="success"
+        @click="aiOpen = true"
+      >
+        AI 按此模板生成
+      </el-button>
       <span class="text-xs text-gray-400">
         编辑器里改完点「保存」写回系统；导出 pptx 用编辑器右上角「导出」
       </span>
@@ -144,5 +172,10 @@ onMounted(boot);
         style="border: none"
       ></iframe>
     </div>
+    <PptAiDialog
+      v-model="aiOpen"
+      :template-id="templateId"
+      :template-name="name.replace(' - 副本', '')"
+    />
   </div>
 </template>

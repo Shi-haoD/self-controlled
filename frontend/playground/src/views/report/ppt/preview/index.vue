@@ -11,6 +11,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
 
 import { requestClient } from '#/api/request';
+import PptAiDialog from '../ai-dialog.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -19,6 +20,7 @@ const loading = ref(true);
 const name = ref('PPT 预览');
 const src = ref('');
 const docId = ref<number | null>(null);
+const aiOpen = ref(false);
 
 /** 模板结构预览 */
 const mode = ref<'slides' | 'images' | 'struct'>('slides');
@@ -83,7 +85,11 @@ async function boot() {
         );
         const pages: string[] = Array.isArray(r?.pages) ? r.pages : [];
         if (pages.length > 0) {
-          slideImgs.value = pages;
+          slideImgs.value = [...pages].sort((a: string, b: string) => {
+            const na = Number(String(a).match(/(\d+)\.png$/)?.[1] ?? 0);
+            const nb = Number(String(b).match(/(\d+)\.png$/)?.[1] ?? 0);
+            return na - nb;
+          });
           slideError.value = r?.error || '';
           mode.value = 'images';
           name.value = title;
@@ -173,7 +179,15 @@ onMounted(boot);
         下载模板文件
       </a>
       <el-button
+        v-if="route.query.templateId"
         class="ml-auto"
+        size="small"
+        type="success"
+        @click="aiOpen = true"
+      >
+        AI 按此模板生成
+      </el-button>
+      <el-button
         size="small"
         type="primary"
         plain
@@ -252,5 +266,11 @@ onMounted(boot);
         </div>
       </div>
     </div>
+
+    <PptAiDialog
+      v-model="aiOpen"
+      :template-id="route.query.templateId ? Number(route.query.templateId) : null"
+      :template-name="name"
+    />
   </div>
 </template>

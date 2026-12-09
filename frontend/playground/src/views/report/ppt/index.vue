@@ -10,6 +10,7 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 
 import { requestClient } from '#/api/request';
 import { pptApi } from '#/api/ppt';
+import PptAiDialog from './ai-dialog.vue';
 
 const router = useRouter();
 
@@ -19,6 +20,13 @@ const docs = ref<any[]>([]);
 const templates = ref<any[]>([]);
 
 const previewOpen = ref(false);
+const aiOpen = ref(false);
+const aiTpl = ref<any>(null);
+
+function openAi(t: any) {
+  aiTpl.value = t;
+  aiOpen.value = true;
+}
 const previewSlides = ref<any[]>([]);
 const previewName = ref('');
 
@@ -268,6 +276,7 @@ onMounted(load);
             </div>
             <div class="absolute inset-0 hidden items-center justify-center gap-2 bg-black/45 group-hover:flex">
               <el-button size="small" type="primary" @click.stop="openEditor(undefined, t)">用这套</el-button>
+              <el-button size="small" type="success" @click.stop="openAi(t)">AI 生成</el-button>
               <el-button size="small" @click.stop="previewTemplate(t)">预览</el-button>
               <el-button v-if="t.file_url" size="small" @click.stop="downloadTemplate(t)">下载</el-button>
             </div>
@@ -340,5 +349,8 @@ onMounted(load);
         <el-button size="small" type="primary" :loading="uploading" @click="doUpload">上传</el-button>
       </template>
     </el-dialog>
+    <!-- AI 按模板生成 -->
+    <PptAiDialog v-model="aiOpen" :template-id="aiTpl?.id" :template-name="aiTpl?.name" />
+
   </div>
 </template>

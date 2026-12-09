@@ -608,35 +608,102 @@ def _render_pptx(
 
     if template_path and template_kind == "pptx" and os.path.exists(template_path):
         prs = Presentation(template_path)
-        used = 0
         slides = list(prs.slides)
+
+        def _decor(text: str) -> bool:
+            """装饰性/页码类文本：纯数字、单个小节号等，不要覆盖"""
+            t = (text or "").strip()
+            if not t:
+                return True
+            if t.isdigit():
+                return True
+            return False
+
+        def _font_pt(shape) -> float:
+            try:
+                for p in shape.text_frame.paragraphs:
+                    for r in p.runs:
+                        if r.font.size:
+                            return float(r.font.size.pt)
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            return 0.0
+
+        def _fit_pt(lines, w_pt, h_pt, cap_pt, min_pt=10):
+            """按文本框宽高估一个不溢出的字号（中文字宽≈字号）"""
+            import math as _m
+
+            fs = float(cap_pt)
+            while fs > min_pt:
+                cpl = max(6, int(w_pt / fs)) if w_pt else 12
+                used = sum(max(1, _m.ceil(len(str(t)) / cpl)) for t in lines)
+                if used * fs * 1.35 <= (h_pt or fs * 1.35 * len(lines)):
+                    return fs
+                fs -= 1
+            return float(min_pt)
+
+        def _set_tf(tf, lines, cap_pt=16, bold=False):
+            """替换文本，尽量保留模板字号/颜色/字体，但按框大小自动缩小避免溢出"""
+            lines = [str(x) for x in lines if str(x).strip()] or [""]
+            shape = getattr(tf, "_parent", None)
+            w_pt = (shape.width / 12700.0) if getattr(shape, "width", None) else 0
+            h_pt = (shape.height / 12700.0) if getattr(shape, "height", None) else 0
+            size = None
+            color = None
+            name = None
+            was_bold = False
+            for p in tf.paragraphs:
+                for r in p.runs:
+                    size = r.font.size
+                    try:
+                        color = r.font.color.rgb
+                    except Exception:  # noqa: BLE001
+                        color = None
+                    name = r.font.name
+                    was_bold = bool(r.font.bold)
+                    break
+                if size or color or name:
+                    break
+            base = min(cap_pt, size.pt if size else cap_pt)
+            fit = _fit_pt(lines, w_pt, h_pt, base)
+            tf.word_wrap = True
+            tf.text = "\n".join(lines)
+            for p in tf.paragraphs:
+                for r in p.runs:
+                    r.font.size = Pt(max(9, int(fit)))
+                    if was_bold or bold:
+                        r.font.bold = True
+                    if color is not None:
+                        r.font.color.rgb = color
+                    if name:
+                        r.font.name = name
+
         for i, item in enumerate(outline):
             if i < len(slides):
                 slide = slides[i]
-                # 标题与正文：取每页前两个文本形状
-                texts = [s for s in slide.shapes if getattr(s, "has_text_frame", False)]
-                texts.sort(key=lambda s: (s.top or 0, s.left or 0))
-                if texts:
-                    tf = texts[0].text_frame
-                    tf.text = item["title"]
-                    for p in tf.paragraphs:
-                        for r in p.runs:
-                            r.font.size = Pt(28)
-                            r.font.bold = True
-                if len(texts) > 1 and item["bullets"]:
-                    body_tf = texts[1].text_frame
-                    body_tf.text = item["bullets"][0]
-                    for extra in item["bullets"][1:]:
-                        p = body_tf.add_paragraph()
-                        p.text = extra
-                        for r in p.runs:
-                            r.font.size = Pt(16)
-                    for p in body_tf.paragraphs:
-                        for r in p.runs:
-                            if r.font.size is None:
-                                r.font.size = Pt(16)
+                cand = [
+                    s
+                    for s in slide.shapes
+                    if getattr(s, "has_text_frame", False) and not _decor(s.text_frame.text)
+                ]
+                cand.sort(key=lambda s: -_font_pt(s))
+                if cand:
+                    _set_tf(cand[0].text_frame, [item["title"]], 30, bold=True)
+                # 正文只往「够大」的框里写，避免挤到标题/装饰小字上
+                bodies = [s for s in cand[1:] if (s.height or 0) >= 500000]
+                if bodies and item.get("bullets"):
+                    bullets = list(item["bullets"])
+                    slots = bodies[: max(1, min(len(bodies), len(bullets)))]
+                    if len(slots) == 1:
+                        _set_tf(slots[0].text_frame, bullets, 18)
+                    else:
+                        per = max(1, (len(bullets) + len(slots) - 1) // len(slots))
+                        for si, shape in enumerate(slots):
+                            chunk = bullets[si * per : (si + 1) * per]
+                            if chunk:
+                                _set_tf(shape.text_frame, chunk, 18)
             else:
-                # 模板页不够，追加空白页
                 layout = prs.slide_layouts[1] if len(prs.slide_layouts) > 1 else prs.slide_layouts[0]
                 s = prs.slides.add_slide(layout)
                 if s.shapes.title:
@@ -647,8 +714,6 @@ def _render_pptx(
                     for extra in item["bullets"][1:]:
                         p = body.text_frame.add_paragraph()
                         p.text = extra
-            used += 1
-        # 模板中多余的页保留（可能是结尾页），不删
         for ch in charts or []:
             try:
                 _render_chart_slide(prs, ch["title"], ch["categories"], ch["values"], ch.get("kind", "col"))
@@ -656,7 +721,6 @@ def _render_pptx(
                 pass
         prs.save(out_path)
         return len(list(prs.slides))
-
     # 无模板 / docx / pdf：新建一份
     prs = Presentation()
     prs.slide_width = 12192000
@@ -701,7 +765,12 @@ async def _run_ppt_task(tid: str, body: Dict[str, Any], user_id: int, username: 
             codes = [codes]
         label = (body.get("title") or "").strip() or "工作汇报"
 
-        _step(tid, "准备生成", "ok", f"标题：{label} · 数据集：{len(codes)} 个")
+        _step(
+            tid,
+            "准备生成",
+            "ok",
+            f"标题：{label} · 数据集：{len(codes)} 个" + (f" · 年份：{body.get('year')}" if body.get("year") else ""),
+        )
 
         # 模板
         template_path = None
@@ -733,6 +802,13 @@ async def _run_ppt_task(tid: str, body: Dict[str, Any], user_id: int, username: 
         # 数据集
         start = body.get("start")
         end = body.get("end")
+        year = body.get("year")
+        if year and not (start or end):
+            try:
+                start = "%d-01-01" % int(year)
+                end = "%d-12-31" % int(year)
+            except Exception:  # noqa: BLE001
+                year = None
         ds_rows: Dict[str, Any] = {}
         ds_brief: Dict[str, Any] = {"period": f"{start or '不限'} ~ {end or '不限'}", "datasets": {}}
         close = {"records": 0, "hours": 0.0, "projects": 0}
