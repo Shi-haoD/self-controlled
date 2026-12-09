@@ -226,6 +226,12 @@ async def month_view(
                 "source": r.source,
                 "detail": r.detail,
                 "ownerNames": r.owner_names,
+                "createdBy": getattr(r, "created_by", None),
+                "canEdit": bool(
+                    (current_user.username or "") == "admin"
+                    or not getattr(r, "created_by", None)
+                    or int(getattr(r, "created_by", 0) or 0) == int(current_user.id)
+                ),
                 "done": (r.status or "") in ("已解决", "已完成", "关闭", "已关闭"),
             }
         )

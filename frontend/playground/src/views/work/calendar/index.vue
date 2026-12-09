@@ -465,6 +465,32 @@ async function removeRecord(item: any) {
   refreshSelected();
 }
 
+// ---- 工作台账：改/删只给创建人（管理员不拦） ----
+const myUserId = computed(() => {
+  try {
+    const raw = localStorage.getItem('userInfo') || '';
+    const o = raw ? JSON.parse(raw) : {};
+    return Number(o.userId || o.id || 0) || 0;
+  } catch {
+    return 0;
+  }
+});
+const isAdminUser = computed(() => {
+  try {
+    const raw = localStorage.getItem('userInfo') || '';
+    const o = raw ? JSON.parse(raw) : {};
+    return (o.username || '') === 'admin' || (o.roles || []).includes('admin');
+  } catch {
+    return false;
+  }
+});
+function canEditLedger(it: any) {
+  if (isAdminUser.value) return true;
+  const owner = Number(it?.createdBy || 0);
+  if (!owner) return true; // 历史数据没有创建人，交给后端判定
+  return owner === myUserId.value;
+}
+
 // ---- 工作台账：打开 / 保存 / 删除 ----
 function openLedger(date?: string | null, item?: any) {
   const d = date || selected.value?.date || new Date().toISOString().slice(0, 10);
@@ -834,8 +860,11 @@ onMounted(async () => {
                 {{ it.category }}
               </span>
               <span v-if="it.priority" class="text-[10px] text-gray-400">紧 {{ it.priority }}</span>
-              <el-button class="ml-auto" link size="small" @click="openLedger(selected.date, it)">改</el-button>
-              <el-button link size="small" type="danger" @click="removeLedger(it)">删</el-button>
+              <template v-if="canEditLedger(it)">
+                <el-button class="ml-auto" link size="small" @click="openLedger(selected.date, it)">改</el-button>
+                <el-button link size="small" type="danger" @click="removeLedger(it)">删</el-button>
+              </template>
+              <span v-else class="ml-auto text-[10px] text-gray-400" :title="`由 ${it.ownerNames || '他人'} 创建的台账，只有创建人可改`">只读</span>
             </div>
             <div v-if="it.project" class="mt-0.5 text-gray-500">{{ it.project }}</div>
             <div v-if="it.detail" class="mt-0.5 text-gray-400">{{ it.detail }}</div>
