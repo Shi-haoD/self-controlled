@@ -11,6 +11,12 @@ const routes: RouteRecordRaw[] = [
     path: '/learn',
     children: [
       {
+        path: '/learn/overview',
+        name: 'LearnOverview',
+        meta: { icon: 'lucide:layers', title: '本项目概览' },
+        component: () => import('#/views/learn/overview/index.vue'),
+      },
+      {
         path: '/learn/docs',
         name: 'LearnDocs',
         meta: { icon: 'lucide:book-open', title: '学习资料' },

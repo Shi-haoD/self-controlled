@@ -30,6 +30,7 @@ const categories = [
   { key: '后端', label: '后端', icon: '⚙️' },
   { key: '大数据', label: '大数据', icon: '📊' },
   { key: 'AI', label: 'AI', icon: '🤖' },
+  { key: '项目', label: '项目', icon: '🏗️' },
 ];
 
 const docs = ref<Doc[]>([]);
@@ -240,6 +241,9 @@ onMounted(async () => {
           <el-option label="Cyanosis" value="cyanosis" />
           <el-option label="VuePress" value="vuepress" />
         </el-select>
+        <RouterLink to="/learn/overview">
+          <el-button size="small">项目概览</el-button>
+        </RouterLink>
         <el-button size="small" type="primary" @click="addDoc">+ 写文档</el-button>
       </div>
     </div>
@@ -360,7 +364,7 @@ onMounted(async () => {
             <div>
               <label class="mb-0.5 block text-xs text-gray-500">分类</label>
               <el-select v-model="form.category" size="small" placeholder="选择分类" style="width: 100%">
-                <el-option v-for="c in ['前端', '后端', '大数据', 'AI']" :key="c" :label="c" :value="c" />
+                <el-option v-for="c in ['前端', '后端', '大数据', 'AI', '项目']" :key="c" :label="c" :value="c" />
               </el-select>
             </div>
             <div>
