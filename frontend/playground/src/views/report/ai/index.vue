@@ -45,7 +45,6 @@ const loading = ref(false);
 const result = ref<any>(null);
 
 /* ---------------- 企微周报 ---------------- */
-const weeklyOpen = ref(false);
 const weeklyLoading = ref(false);
 const weeklyText = ref('');
 const weeklyPeriod = ref('');
@@ -196,10 +195,12 @@ async function pollTask(
 }
 
 async function genWeekly() {
-  weeklyOpen.value = true;
+  activeMode.value = 'wecom';
+  rightTab.value = 'steps';
   weeklyLoading.value = true;
   weeklySteps.value = [];
   weeklyText.value = '';
+  weeklyDoc.value = null;
   weeklyByAI.value = false;
   weeklyAiError.value = '';
   try {
@@ -215,12 +216,16 @@ async function genWeekly() {
       weeklySteps,
       (d) => {
         weeklyText.value = d.content || '';
+        weeklyDoc.value = { ...d, taskId: r.id };
         weeklyPeriod.value = d.period || '';
         weeklyByAI.value = !!d.aiUsed;
         message.success(`已生成（${d.period || ''}）${d.aiUsed ? ' · AI 润色' : ''}`);
         if (weeklyFormat.value !== 'md' && weeklyText.value) {
           void exportText(weeklyFormat.value, weeklyText.value, '企微周报 ' + (d.period || ''));
+        } else {
+          rightTab.value = 'result';
         }
+        void loadHistory(true);
       },
       (m) => {
         weeklyAiError.value = m;
@@ -356,7 +361,106 @@ function md2html(md: string) {
 }
 
 const html = computed(() => md2html(result.value?.markdown || ''));
-const rightTab = ref<'steps' | 'preview'>('steps');
+const rightTab = ref<'result' | 'steps' | 'history'>('steps');
+/** 右栏当前展示的是「报告」还是「企微周报」 */
+const activeMode = ref<'report' | 'wecom'>('report');
+const weeklyDoc = ref<any>(null);
+
+// ---- 历史记录 ----
+const histList = ref<any[]>([]);
+const histLoading = ref(false);
+const histTotal = ref(0);
+const histPage = ref(1);
+const histPageSize = ref(10);
+const histQ = ref('');
+const histMode = ref('');
+const histStatus = ref('');
+const histDetail = ref<any>(null);
+const histDetailLoading = ref(false);
+const HIST_MODES = [
+  { value: '', label: '全部' },
+  { value: 'report', label: '报告' },
+  { value: 'wecom', label: '企微周报' },
+  { value: 'ppt', label: 'PPT' },
+];
+
+/** 右栏「过程」列表：报告看 steps，企微看 weeklySteps */
+const stepsShown = computed(() => (activeMode.value === 'wecom' ? weeklySteps.value : steps.value));
+const stepKeyPrefix = computed(() => (activeMode.value === 'wecom' ? 'w' : 'r'));
+const stepsRunning = computed(() => (activeMode.value === 'wecom' ? weeklyLoading.value : loading.value));
+const stepsStatus = computed(() => (activeMode.value === 'wecom' ? (weeklyLoading.value ? 'run' : weeklyDoc.value ? 'done' : weeklyAiError.value ? 'error' : '') : taskStatus.value));
+const wecomText = computed(() => weeklyDoc.value?.content || weeklyText.value || '');
+
+function histModeLabel(m: string) {
+  return HIST_MODES.find((x) => x.value === m)?.label || m || '报告';
+}
+function histSourceLabel(src: string) {
+  if (!src) return '';
+  if (src.startsWith('db')) return '提示词库';
+  if (src === 'custom') return '本次自定义';
+  return '内置默认';
+}
+
+async function loadHistory(reset = false) {
+  if (reset) histPage.value = 1;
+  histLoading.value = true;
+  try {
+    const r: any = await reportApi.taskHistory({
+      mode: histMode.value || undefined,
+      status: histStatus.value || undefined,
+      q: histQ.value || undefined,
+      page: histPage.value,
+      page_size: histPageSize.value,
+    });
+    histList.value = (r.items || r.data?.items || []) as any[];
+    histTotal.value = (r.total ?? r.data?.total ?? histList.value.length) as number;
+  } catch (e: any) {
+    message.error(e?.response?.data?.message || '历史记录加载失败');
+  } finally {
+    histLoading.value = false;
+  }
+}
+
+async function openHistory(it: any) {
+  histDetailLoading.value = true;
+  histDetail.value = null;
+  rightTab.value = 'result';
+  try {
+    const r: any = await reportApi.taskGet(it.taskId);
+    const d = r?.data || r;
+    const isWecom =
+      it.mode === 'wecom' || /wecom/i.test(String(d?.promptKey || '')) || /wecom/i.test(String(it.kind || ''));
+    activeMode.value = isWecom ? 'wecom' : 'report';
+    if (activeMode.value === 'wecom') {
+      weeklyDoc.value = { ...d, taskId: it.taskId, title: it.title, createdAt: it.createdAt };
+      weeklyText.value = d?.content || '';
+      weeklyPeriod.value = d?.period || it.period || '';
+      weeklySteps.value = d?.steps || [];
+      weeklyByAI.value = !!d?.aiUsed;
+    } else {
+      result.value = {
+        markdown: d?.content || '',
+        period: d?.period || it.period || '',
+        title: it.title || '',
+        aiUsed: !!d?.aiUsed,
+        taskId: it.taskId,
+        fromHistory: true,
+      };
+      editMd.value = d?.content || '';
+      steps.value = d?.steps || [];
+    }
+    histDetail.value = { ...it, ...d, promptSource: d?.promptSource || it.promptSource || '' };
+    message.success('已载入历史记录');
+  } catch (e: any) {
+    message.error(e?.response?.data?.message || '详情加载失败');
+  } finally {
+    histDetailLoading.value = false;
+  }
+}
+
+watch(rightTab, (v) => {
+  if (v === 'history' && !histList.value.length) void loadHistory(true);
+});
 const previewFmt = ref<'docx' | 'md' | 'pdf' | 'pptx'>('md');
 const editMode = ref(false);
 const editMd = ref('');
@@ -411,6 +515,8 @@ async function doExport(format: 'docx' | 'pdf' | 'pptx') {
 }
 
 async function generate() {
+  activeMode.value = 'report';
+  rightTab.value = 'steps';
   loading.value = true;
   steps.value = [];
   result.value = null;
@@ -442,7 +548,7 @@ async function generate() {
             digest: d.brief || {},
           };
           pptOut.value = d.output || null;
-          rightTab.value = 'preview';
+          rightTab.value = 'result';
           message.success(`PPT 已生成${d.output?.pageCount ? `（${d.output.pageCount} 页）` : ''}`);
         },
         (m) => message.error(m),
@@ -480,7 +586,7 @@ async function generate() {
         };
         editMd.value = d.content || '';
         previewFmt.value = format.value;
-        rightTab.value = 'preview';
+        rightTab.value = 'result';
         message.success(d.aiUsed ? 'AI 已生成' : 'AI 不可用，已用数据模板生成');
         if (format.value !== 'md' && d.content) {
           void exportText(format.value, d.content, `${type.value}报告 ${d.period || ''}`);
@@ -540,6 +646,40 @@ function downloadMd() {
   a.download = `${type.value}报告-${result.value.period}.md`;
   a.click();
   URL.revokeObjectURL(a.href);
+}
+
+function downloadWeekly() {
+  const text = wecomText.value;
+  if (!text) return;
+  const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `企微周报-${weeklyPeriod.value || ''}.md`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function printWeekly() {
+  const text = wecomText.value;
+  if (!text) return;
+  const title = `企微周报 ${weeklyPeriod.value || ''}`;
+  const w = window.open('', '_blank');
+  if (!w) return;
+  const safe = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  w.document.write(`
+    <html><head><meta charset="utf-8"><title>${title}</title>
+    <style>
+      @page { size: A4; margin: 18mm 16mm; }
+      body{font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#0f172a;font-size:14px;line-height:1.8}
+      pre{white-space:pre-wrap;word-break:break-word;font-family:inherit;margin:0}
+      .meta{color:#64748b;font-size:12px;margin:0 0 14px}
+    </style></head><body>
+    <div class="meta">生成时间：${new Date().toLocaleString('zh-CN')} · 统计区间 ${weeklyPeriod.value || ''}${weeklyByAI.value ? ' · AI 润色' : ''}</div>
+    <pre>${safe}</pre>
+    </body></html>`);
+  w.document.close();
+  w.focus();
+  setTimeout(() => w.print(), 500);
 }
 
 async function copyMd() {
@@ -749,186 +889,136 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 企微周报 -->
-    <el-dialog v-model="weeklyOpen" title="企微周报（直接复制粘贴）" width="720px" draggable append-to-body>
-      <div class="mb-2 flex flex-wrap items-center gap-2 text-xs text-gray-400">
-        <span>统计区间：{{ weeklyPeriod || '本周' }}</span>
-        <el-tag v-if="weeklyByAI" size="small" type="success">AI 润色</el-tag>
-        <el-tag v-else-if="!weeklyLoading" size="small" type="info">按本周数据生成</el-tag>
-        <span class="ml-auto">可自行修改后再复制</span>
-      </div>
-
-      <!-- AI 执行过程 -->
-      <div class="mb-3 rounded-lg border bg-gray-50 p-2 dark:border-gray-700 dark:bg-gray-800/40">
-        <div class="mb-1 flex items-center gap-2 text-xs font-medium text-gray-500">
-          <span>AI 执行过程</span>
-          <span v-if="weeklyLoading" class="animate-pulse text-blue-600">进行中…</span>
-          <span v-else-if="weeklyText" class="text-emerald-600">已完成</span>
-          <span v-else-if="weeklyAiError" class="text-rose-600">失败</span>
-        </div>
-        <div class="max-h-56 space-y-1 overflow-auto">
-          <div
-            v-for="(s, i) in weeklySteps"
-            :key="i"
-            class="text-[11px] leading-5"
-          >
-            <div
-              class="flex items-start gap-2"
-              :class="s.detail ? 'cursor-pointer select-none hover:bg-gray-100 dark:hover:bg-gray-700/40' : ''"
-              @click="toggleStep('w' + i)"
-            >
-              <span :class="stepClass(s.state)" class="mt-0.5 w-3 shrink-0">{{ stepIcon(s.state) }}</span>
-              <span class="w-14 shrink-0 text-gray-400">{{ s.at }}</span>
-              <span class="min-w-0 flex-1 text-gray-600 dark:text-gray-300">
-                {{ s.text }}
-                <span v-if="s.detail && !openStep['w' + i]" class="text-gray-400">· {{ String(s.detail).slice(0, 40) }}…</span>
-              </span>
-              <span v-if="s.detail" class="shrink-0 text-[10px] text-gray-400">{{ openStep['w' + i] ? '收起' : '展开' }}</span>
-            </div>
-            <div
-              v-if="s.detail && openStep['w' + i]"
-              class="ml-[72px] mt-0.5 whitespace-pre-wrap break-all rounded border bg-white px-2 py-1 text-[11px] leading-5 text-gray-600 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300"
-            >{{ s.detail }}</div>
-          </div>
-          <div v-if="!weeklySteps.length" class="text-[11px] text-gray-400">等待开始…</div>
-        </div>
-      </div>
-
-      <div class="mb-2 flex items-center gap-2 text-xs">
-        <span class="text-gray-500">生成格式</span>
-        <button
-          v-for="f in FORMATS"
-          :key="f.value"
-          class="rounded border px-2 py-0.5 text-xs"
-          :class="weeklyFormat === f.value ? 'border-primary bg-primary/10 text-primary' : 'dark:border-gray-600'"
-          @click="weeklyFormat = f.value as any"
-        >
-          {{ f.label }}
-        </button>
-        <label class="ml-2 flex cursor-pointer items-center gap-1 text-[11px] text-gray-500">
-          <input v-model="think" type="checkbox" class="h-3 w-3" />
-          深度思考
-        </label>
-      </div>
-
-      <div v-if="weeklyAiError" class="mb-2 rounded bg-amber-50 px-2 py-1 text-xs text-amber-700 dark:bg-amber-900/20">
-        AI 未生效（已用规则生成）：{{ weeklyAiError }}
-      </div>
-      <textarea
-        v-model="weeklyText"
-        rows="14"
-        class="w-full resize-y rounded border bg-gray-50 p-3 text-sm leading-7 dark:border-gray-600 dark:bg-gray-800"
-        style="font-family: 'Microsoft YaHei', 'PingFang SC', sans-serif"
-        :placeholder="weeklyLoading ? 'AI 正在写…' : '点「重新生成」获取本周周报'"
-      ></textarea>
-      <template #footer>
-        <el-button size="small" @click="weeklyOpen = false">关闭</el-button>
-        <el-button size="small" @click="genWeekly" :loading="weeklyLoading">重新生成</el-button>
-        <el-button
-          v-if="weeklyFormat !== 'md'"
-          size="small"
-          @click="exportText(weeklyFormat as any, weeklyText, '企微周报 ' + weeklyPeriod)"
-        >
-          导出 {{ weeklyFormat.toUpperCase() }}
-        </el-button>
-        <el-button size="small" type="primary" @click="copyWeekly">复制</el-button>
-      </template>
-    </el-dialog>
 
     <!-- 右侧预览 -->
     <div class="flex min-w-0 flex-1 flex-col rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
-      <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
-        <div class="flex overflow-hidden rounded border text-xs dark:border-gray-600">
+      <div class="flex flex-wrap items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
+        <div class="flex overflow-hidden rounded-lg border text-xs dark:border-gray-600">
           <button
-            class="px-3 py-1"
-            :class="rightTab === 'steps' ? 'bg-primary text-white' : 'text-gray-500'"
+            class="px-3 py-1.5"
+            :class="rightTab === 'steps' ? 'bg-primary text-white' : 'text-gray-500 hover:bg-gray-50 dark:hover:bg-gray-800'"
             @click="rightTab = 'steps'"
           >
-            AI 执行过程
-            <span v-if="loading" class="ml-1 animate-pulse">●</span>
+            执行过程
+            <span v-if="stepsRunning" class="ml-1 animate-pulse">●</span>
           </button>
           <button
-            class="px-3 py-1"
-            :class="rightTab === 'preview' ? 'bg-primary text-white' : 'text-gray-500'"
-            @click="rightTab = 'preview'"
+            class="px-3 py-1.5"
+            :class="rightTab === 'result' ? 'bg-primary text-white' : 'text-gray-500 hover:bg-gray-50 dark:hover:bg-gray-800'"
+            @click="rightTab = 'result'"
           >
-            报告预览
+            {{ activeMode === 'wecom' ? '企微周报' : '报告预览' }}
+          </button>
+          <button
+            class="px-3 py-1.5"
+            :class="rightTab === 'history' ? 'bg-primary text-white' : 'text-gray-500 hover:bg-gray-50 dark:hover:bg-gray-800'"
+            @click="rightTab = 'history'"
+          >
+            历史记录
           </button>
         </div>
-        <span v-if="result" class="text-xs text-gray-400">{{ result.period }}</span>
-        <div class="ml-auto flex gap-2">
-          <button
-            class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600"
-            :disabled="!result"
-            @click="copyMd"
-          >
-            复制
-          </button>
-          <button
-            class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600"
-            :disabled="!result"
-            @click="saveToPpt"
-          >
-            保存到我的 PPT
-          </button>
-          <button
-            class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600"
-            :disabled="!result"
-            @click="downloadMd"
-          >
-            下载 .md
-          </button>
-          <button
-            class="rounded bg-primary px-3 py-1 text-xs text-white disabled:opacity-40"
-            :disabled="!result"
-            @click="printPdf"
-          >
-            打印 / 导出 PDF
-          </button>
-          <button
-            v-if="pptOut"
-            class="rounded bg-emerald-600 px-3 py-1 text-xs text-white"
-            @click="pptApi.genDownload(pptOut.downloadUrl, pptOut.fileName)"
-          >
-            下载 PPT{{ pptOut.pageCount ? `（${pptOut.pageCount} 页）` : '' }}
-          </button>
+        <span v-if="rightTab === 'result' && activeMode === 'report' && result" class="text-xs text-gray-400">{{ result.period }}</span>
+        <span v-if="rightTab === 'result' && activeMode === 'wecom' && wecomText" class="text-xs text-gray-400">{{ weeklyPeriod }}</span>
+        <div class="ml-auto flex flex-wrap gap-2">
+          <template v-if="rightTab === 'result' && activeMode === 'wecom'">
+            <button class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600" :disabled="!wecomText" @click="copyWeekly">
+              复制
+            </button>
+            <button class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600" :disabled="!wecomText" @click="downloadWeekly">
+              下载 .md
+            </button>
+            <button class="rounded bg-primary px-3 py-1 text-xs text-white disabled:opacity-40" :disabled="!wecomText" @click="printWeekly">
+              打印 / 导出 PDF
+            </button>
+          </template>
+          <template v-else-if="rightTab === 'result'">
+            <button class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600" :disabled="!result" @click="copyMd">
+              复制
+            </button>
+            <button class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600" :disabled="!result" @click="saveToPpt">
+              保存到我的 PPT
+            </button>
+            <button class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600" :disabled="!result" @click="downloadMd">
+              下载 .md
+            </button>
+            <button class="rounded bg-primary px-3 py-1 text-xs text-white disabled:opacity-40" :disabled="!result" @click="printPdf">
+              打印 / 导出 PDF
+            </button>
+            <button
+              v-if="pptOut"
+              class="rounded bg-emerald-600 px-3 py-1 text-xs text-white"
+              @click="pptApi.genDownload(pptOut.downloadUrl, pptOut.fileName)"
+            >
+              下载 PPT{{ pptOut.pageCount ? `（${pptOut.pageCount} 页）` : '' }}
+            </button>
+          </template>
         </div>
       </div>
 
       <div class="min-h-0 flex-1 overflow-auto p-5">
         <!-- 执行过程 -->
-        <div v-if="rightTab === 'steps'" class="rounded-lg border bg-gray-50 p-3 dark:border-gray-700 dark:bg-gray-800/40">
+        <div v-if="rightTab === 'steps'" class="rounded-xl border bg-gray-50/70 p-3 dark:border-gray-700 dark:bg-gray-800/40">
           <div class="mb-2 flex items-center gap-2 text-xs font-medium text-gray-500">
-            <span>AI 执行过程</span>
-            <span v-if="loading" class="animate-pulse text-blue-600">进行中…</span>
-            <span v-else-if="taskStatus === 'done'" class="text-emerald-600">已完成</span>
-            <span v-else-if="taskStatus === 'error'" class="text-rose-600">失败</span>
+            <span>{{ activeMode === 'wecom' ? '企微周报执行过程' : 'AI 执行过程' }}</span>
+            <span v-if="stepsRunning" class="animate-pulse text-blue-600">进行中…</span>
+            <span v-else-if="stepsStatus === 'done'" class="text-emerald-600">已完成</span>
+            <span v-else-if="stepsStatus === 'error'" class="text-rose-600">失败</span>
           </div>
-          <div class="max-h-56 space-y-1 overflow-auto">
-            <div v-for="(s, i) in steps" :key="i" class="text-[11px] leading-5">
+          <div class="max-h-[62vh] space-y-1 overflow-auto">
+            <div v-for="(s, i) in stepsShown" :key="i" class="text-[11px] leading-5">
               <div
-                class="flex items-start gap-2"
+                class="flex items-start gap-2 rounded px-1 py-0.5"
                 :class="s.detail ? 'cursor-pointer select-none hover:bg-gray-100 dark:hover:bg-gray-700/40' : ''"
-                @click="toggleStep('r' + i)"
+                @click="toggleStep(stepKeyPrefix + i)"
               >
                 <span :class="stepClass(s.state)" class="mt-0.5 w-3 shrink-0">{{ stepIcon(s.state) }}</span>
                 <span class="w-14 shrink-0 text-gray-400">{{ s.at }}</span>
                 <span class="min-w-0 flex-1 text-gray-600 dark:text-gray-300">
                   {{ s.text }}
-                  <span v-if="s.detail && !openStep['r' + i]" class="text-gray-400">· {{ String(s.detail).slice(0, 40) }}…</span>
+                  <span v-if="s.detail && !openStep[stepKeyPrefix + i]" class="text-gray-400">· {{ String(s.detail).slice(0, 40) }}…</span>
                 </span>
-                <span v-if="s.detail" class="shrink-0 text-[10px] text-gray-400">{{ openStep['r' + i] ? '收起' : '展开' }}</span>
+                <span v-if="s.detail" class="shrink-0 text-[10px] text-gray-400">{{ openStep[stepKeyPrefix + i] ? '收起' : '展开' }}</span>
               </div>
               <div
-                v-if="s.detail && openStep['r' + i]"
+                v-if="s.detail && openStep[stepKeyPrefix + i]"
                 class="ml-[72px] mt-0.5 whitespace-pre-wrap break-all rounded border bg-white px-2 py-1 text-[11px] leading-5 text-gray-600 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300"
               >{{ s.detail }}</div>
+            </div>
+            <div v-if="!stepsShown.length" class="py-6 text-center text-[11px] text-gray-400">
+              {{ activeMode === 'wecom' ? '点左侧「企微周报」开始生成' : '选好类型和时间范围，点「生成报告」' }}
             </div>
           </div>
         </div>
 
         <div
-          v-if="rightTab === 'preview' && !result"
+          v-if="rightTab === 'result' && activeMode === 'wecom'"
+          class="h-full"
+        >
+          <div v-if="!wecomText" class="py-20 text-center text-sm text-gray-400">
+            <template v-if="weeklyLoading">正在生成，切到「执行过程」看进度</template>
+            <template v-else>
+              点左侧「企微周报」生成<br />
+              <span class="text-xs">结果是纯文本，直接复制粘贴到企业微信</span>
+            </template>
+          </div>
+          <template v-else>
+            <div class="mb-2 flex flex-wrap items-center gap-2 text-[11px] text-gray-400">
+              <el-tag v-if="weeklyByAI" size="small" type="success">AI 润色</el-tag>
+              <el-tag v-else size="small" type="info">按本周数据生成</el-tag>
+              <span>统计区间：{{ weeklyPeriod || '本周' }}</span>
+              <span v-if="weeklyDoc?.promptSource" class="text-gray-400">提示词：{{ histSourceLabel(weeklyDoc.promptSource) }}</span>
+              <span class="ml-auto">可直接在下面修改，再复制</span>
+            </div>
+            <textarea
+              v-model="weeklyText"
+              class="h-[64vh] w-full resize-y rounded-lg border p-3 font-mono text-[13px] leading-6 dark:border-gray-600 dark:bg-gray-800"
+              spellcheck="false"
+            ></textarea>
+          </template>
+        </div>
+
+        <div
+          v-else-if="rightTab === 'result' && !result"
           class="py-20 text-center text-sm text-gray-400"
         >
           <template v-if="loading">AI 正在撰写，切到「AI 执行过程」看进度</template>
@@ -937,7 +1027,7 @@ onMounted(() => {
             <span class="text-xs">AI 会读取工作数据，写成周报/月报/述职，可直接打印成 PDF</span>
           </template>
         </div>
-        <template v-else-if="rightTab === 'preview' && result">
+        <template v-else-if="rightTab === 'result' && result">
           <!-- 格式切换 + 编辑/预览 -->
           <div class="mb-3 flex flex-wrap items-center gap-2">
             <div class="flex overflow-hidden rounded border text-xs dark:border-gray-600">
@@ -977,6 +1067,93 @@ onMounted(() => {
           ></textarea>
           <MdPreview v-else :model-value="result?.markdown || ''" preview-theme="github" class="report-body" />
         </template>
+
+        <!-- 历史记录 -->
+        <div v-if="rightTab === 'history'" class="space-y-3">
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="flex overflow-hidden rounded-lg border text-xs dark:border-gray-600">
+              <button
+                v-for="m in HIST_MODES"
+                :key="m.value"
+                class="px-2.5 py-1"
+                :class="histMode === m.value ? 'bg-primary text-white' : 'text-gray-500 hover:bg-gray-50 dark:hover:bg-gray-800'"
+                @click="histMode = m.value; loadHistory(true)"
+              >
+                {{ m.label }}
+              </button>
+            </div>
+            <el-input
+              v-model="histQ"
+              placeholder="搜标题 / 区间 / 正文"
+              clearable
+              size="small"
+              style="width: 220px"
+              @keyup.enter="loadHistory(true)"
+              @clear="loadHistory(true)"
+            />
+            <el-select v-model="histStatus" size="small" placeholder="全部状态" style="width: 120px" @change="loadHistory(true)">
+              <el-option label="全部状态" value="" />
+              <el-option label="已完成" value="done" />
+              <el-option label="失败" value="error" />
+            </el-select>
+            <button class="rounded border px-2 py-1 text-xs dark:border-gray-600" @click="loadHistory(true)">查询</button>
+            <span class="text-[11px] text-gray-400">共 {{ histTotal }} 条</span>
+            <span class="ml-auto text-[11px] text-gray-400">点任意一条可在右侧重新打开</span>
+          </div>
+
+          <div v-if="histLoading" class="py-16 text-center text-sm text-gray-400">加载中…</div>
+          <div v-else-if="!histList.length" class="py-16 text-center text-sm text-gray-400">
+            还没有历史记录<br />
+            <span class="text-xs">生成过的报告 / 企微周报都会自动记在这里，服务器重启也不会丢</span>
+          </div>
+          <div v-else class="space-y-2">
+            <div
+              v-for="it in histList"
+              :key="it.taskId"
+              class="group cursor-pointer rounded-xl border bg-white p-3 transition hover:border-primary/60 hover:shadow-sm dark:border-gray-700 dark:bg-gray-900"
+              @click="openHistory(it)"
+            >
+              <div class="flex flex-wrap items-center gap-2">
+                <span
+                  class="rounded px-1.5 py-0.5 text-[11px]"
+                  :class="it.mode === 'wecom' ? 'bg-emerald-50 text-emerald-700' : it.mode === 'ppt' ? 'bg-violet-50 text-violet-700' : 'bg-blue-50 text-blue-700'"
+                >{{ histModeLabel(it.mode) }}</span>
+                <span class="min-w-0 flex-1 truncate text-[13px] font-medium">{{ it.title }}</span>
+                <span
+                  class="text-[11px]"
+                  :class="it.status === 'error' ? 'text-rose-600' : it.status === 'running' ? 'text-amber-600' : 'text-emerald-600'"
+                >{{ it.status === 'error' ? '失败' : it.status === 'running' ? '生成中' : '已完成' }}</span>
+              </div>
+              <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-gray-400">
+                <span>{{ it.createdAt }}</span>
+                <span>{{ it.period || '—' }}</span>
+                <span v-if="it.chars">{{ it.chars }} 字</span>
+                <span v-if="it.promptSource">提示词：{{ histSourceLabel(it.promptSource) }}</span>
+                <span v-if="it.aiModel" class="truncate">{{ it.aiModel }}</span>
+                <span v-if="it.durationMs">耗时 {{ Math.round(it.durationMs / 1000) }}s</span>
+                <span v-if="it.hasFile" class="text-emerald-600">有导出文件</span>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="histTotal > histPageSize" class="flex items-center justify-center gap-2 pt-2">
+            <button
+              class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600"
+              :disabled="histPage <= 1"
+              @click="histPage--; loadHistory()"
+            >
+              上一页
+            </button>
+            <span class="text-[11px] text-gray-400">{{ histPage }} / {{ Math.max(1, Math.ceil(histTotal / histPageSize)) }}</span>
+            <button
+              class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600"
+              :disabled="histPage * histPageSize >= histTotal"
+              @click="histPage++; loadHistory()"
+            >
+              下一页
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

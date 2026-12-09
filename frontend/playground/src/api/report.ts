@@ -50,6 +50,9 @@ export const reportApi = {
       error: string;
       brief: any;
     }>(`/report/task/${id}`, { timeout: 30_000 }),
+  /** AI 生成历史（报告 / 企微 / PPT） */
+  taskHistory: (params?: Record<string, any>) =>
+    requestClient.get<any>('/report/tasks/history', { params }),
 
   /** 默认提示词 */
   prompts: () => requestClient.get<Record<string, string>>('/report/prompts'),

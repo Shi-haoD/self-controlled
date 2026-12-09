@@ -419,3 +419,37 @@ class BizLeaveQuota(Base):
     remark = Column(String(200), comment="备注")
     create_time = Column(DateTime, default=datetime.now)
     update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class BizAiTask(Base):
+    """AI 报告 / 企微周报 / PPT 生成任务的历史归档（进程内 AI_TASKS 只做热缓存）"""
+
+    __tablename__ = "biz_ai_task"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(String(32), index=True, unique=True, comment="任务 ID")
+    user_id = Column(Integer, index=True, comment="发起人")
+    username = Column(String(64), comment="发起人登录名快照")
+    mode = Column(String(16), index=True, comment="report / wecom / ppt")
+    kind = Column(String(32), comment="weekly/monthly/yearly/述职 …")
+    format = Column(String(8), comment="md/docx/pptx/pdf")
+    status = Column(String(16), index=True, comment="running/done/error")
+    period = Column(String(80), comment="统计区间")
+    title = Column(String(240), comment="标题摘要（列表用）")
+    content = Column(Text, comment="生成正文（列表不返回）")
+    thinking = Column(Text, comment="模型思考（截断）")
+    steps = Column(Text, comment="过程步骤 JSON")
+    brief = Column(Text, comment="摘要 JSON")
+    error = Column(Text, comment="错误信息")
+    prompt_key = Column(String(32), comment="使用的提示词 key")
+    prompt_source = Column(String(16), comment="db / default / custom")
+    prompt_chars = Column(Integer, comment="提示词字数")
+    ai_used = Column(Boolean, default=False, comment="是否 AI 生成")
+    ai_provider = Column(String(64), comment="服务商")
+    ai_model = Column(String(64), comment="模型")
+    output_file_name = Column(String(200), comment="产出文件名")
+    output_file_path = Column(String(400), comment="产出文件路径")
+    page_count = Column(Integer, default=0, comment="页数")
+    create_time = Column(DateTime, index=True, comment="创建时间")
+    finish_time = Column(DateTime, comment="结束时间")
+    duration_ms = Column(Integer, comment="耗时毫秒")

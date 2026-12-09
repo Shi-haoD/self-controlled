@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 import uuid
@@ -29,10 +30,12 @@ from app.api.v1.report import (
 from app.core.database import SessionLocal
 from app.core.deps import get_current_user, get_db
 from app.core.perms import require_perm
-from app.models.biz import BizDaily, BizPlan
+from app.models.biz import BizAiTask, BizDaily, BizPlan
 from app.models.user import User
 from app.utils.record_scope import work_record_clause
 from app.utils.response import fail_response, success_response
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -111,6 +114,86 @@ TASK_TTL = 3600
 TASK_MAX = 200
 
 
+def _dumps(v: Any) -> str:
+    try:
+        return json.dumps(v, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _db_new_task(tid: str, mode: str, fmt: str, user_id, username: str) -> None:
+    """落库：任务一启动就写一行 running，保证重启后历史仍在。失败不影响生成。"""
+    db = None
+    try:
+        from datetime import datetime as _dt
+
+        db = SessionLocal()
+        db.add(
+            BizAiTask(
+                task_id=tid,
+                user_id=user_id,
+                username=username or "",
+                mode=mode,
+                format=fmt or "md",
+                status="running",
+                create_time=_dt.now(),
+            )
+        )
+        db.commit()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("AI 任务落库失败（不影响生成）：%s", e)
+    finally:
+        if db is not None:
+            db.close()
+
+
+def _db_finish_task(tid: str, data: Dict[str, Any]) -> None:
+    db = None
+    try:
+        from datetime import datetime as _dt
+
+        db = SessionLocal()
+        row = db.query(BizAiTask).filter(BizAiTask.task_id == tid).first()
+        if row is None:
+            row = BizAiTask(task_id=tid, create_time=_dt.now())
+            db.add(row)
+        content = data.get("content") or ""
+        row.status = data.get("status") or ("done" if content else "running")
+        row.content = content[:400000]
+        row.period = (data.get("period") or "")[:80]
+        row.thinking = (data.get("thinking") or "")[:8000]
+        row.steps = _dumps(data.get("steps") or [])[:400000]
+        row.brief = _dumps(data.get("brief") or {})
+        row.error = (data.get("error") or "")[:2000]
+        row.ai_used = bool(data.get("aiUsed"))
+        row.ai_provider = (data.get("aiProvider") or "")[:64]
+        row.ai_model = (data.get("aiModel") or "")[:64]
+        row.prompt_key = (data.get("promptKey") or "")[:32] or row.prompt_key
+        row.prompt_source = (data.get("promptSource") or "")[:16] or row.prompt_source
+        if data.get("promptChars"):
+            row.prompt_chars = int(data["promptChars"])
+        row.output_file_name = (data.get("fileName") or "")[:200] or row.output_file_name
+        row.output_file_path = (data.get("filePath") or "")[:400] or row.output_file_path
+        if data.get("pageCount"):
+            row.page_count = int(data["pageCount"])
+        if data.get("title"):
+            row.title = (data["title"] or "")[:240]
+        elif not row.title:
+            row.title = (row.period or "")[:240]
+        if data.get("kind"):
+            row.kind = (data["kind"] or "")[:32]
+        if row.status != "running":
+            row.finish_time = _dt.now()
+            if row.create_time:
+                row.duration_ms = int((row.finish_time - row.create_time).total_seconds() * 1000)
+        db.commit()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("AI 任务结果落库失败：%s", e)
+    finally:
+        if db is not None:
+            db.close()
+
+
 def _new_task(mode: str, fmt: str, user_id: int = None, username: str = None) -> str:
     tid = uuid.uuid4().hex[:12]
     AI_TASKS[tid] = {
@@ -140,6 +223,7 @@ def _new_task(mode: str, fmt: str, user_id: int = None, username: str = None) ->
             AI_TASKS.items(), key=lambda kv: kv[1].get("startedAt", 0)
         )[:overflow]:
             AI_TASKS.pop(k, None)
+    _db_new_task(tid, mode, fmt, user_id, username or "")
     return tid
 
 
@@ -162,6 +246,9 @@ def _finish(tid: str, **kw) -> None:
     if not t:
         return
     t.update(kw)
+    # 终态才写库（running 行启动时已写），避免每次 _finish 都 UPDATE
+    if kw.get("status") in ("done", "error", "failed") or kw.get("content"):
+        _db_finish_task(tid, t)
 
 
 # ---------------------------------------------------------------------------
@@ -308,14 +395,33 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
 
         from app.api.v1.prompt import get_prompt_text  # 本地导入，避免循环引用
 
-        prompt = get_prompt_text(db, kind) or DEFAULT_PROMPTS.get(kind) or REPORT_PROMPT.get(kind) or DEFAULT_PROMPTS["monthly"]
+        db_prompt = get_prompt_text(db, kind)
+        prompt = db_prompt or DEFAULT_PROMPTS.get(kind) or REPORT_PROMPT.get(kind) or DEFAULT_PROMPTS["monthly"]
+        src = "db" if (db_prompt or "").strip() else "default"
         extra = (body.get("extra") or "").strip()
         if extra:
             prompt += f"\n\n【额外要求】{extra}"
+            src += "+extra"
         custom = (body.get("prompt") or "").strip()
         if custom:
             prompt = custom
-        _step(tid, "组装提示词", "ok", f"{len(prompt)} 字{'（自定义）' if custom else ''}")
+            src = "custom"
+        _KIND_LABEL = {"weekly": "周报", "monthly": "月报", "yearly": "年终总结", "shuzhi": "述职报告", "述职": "述职报告"}
+        _period0 = (digest.get("period") or "").strip()
+        _finish(
+            tid,
+            promptKey=kind,
+            promptSource=src[:16],
+            promptChars=len(prompt),
+            kind=kind,
+            title=(f"{_KIND_LABEL.get(kind, '报告')} {_period0}").strip(),
+        )
+        _step(
+            tid,
+            "组装提示词",
+            "ok",
+            f"来源：{'提示词库' if src.startswith('db') else ('本次自定义' if src == 'custom' else '内置默认')} · {len(prompt)} 字",
+        )
 
         model = (body.get("model") or "").strip()
         _step(tid, "调用大模型", "run", f"模型：{model or '默认'}")
@@ -398,11 +504,27 @@ async def _run_wecom_task(tid: str, body: Dict[str, Any], user_id: int, username
 
         from app.api.v1.prompt import get_prompt_text  # 本地导入，避免循环引用
 
-        prompt = get_prompt_text(db, "wecom") or DEFAULT_PROMPTS["wecom"]
+        db_prompt = get_prompt_text(db, "wecom")
+        prompt = db_prompt or DEFAULT_PROMPTS["wecom"]
+        src = "db" if (db_prompt or "").strip() else "default"
         custom = (body.get("prompt") or "").strip()
         if custom:
             prompt = custom
-        _step(tid, "组装提示词", "ok", f"{len(prompt)} 字")
+            src = "custom"
+        _finish(
+            tid,
+            promptKey="wecom",
+            promptSource=src,
+            promptChars=len(prompt),
+            kind="wecom",
+            title=f"企微周报 {(built.get('period') or '').strip()}".strip(),
+        )
+        _step(
+            tid,
+            "组装提示词",
+            "ok",
+            f"来源：{'提示词库' if src == 'db' else ('本次自定义' if src == 'custom' else '内置默认')} · {len(prompt)} 字",
+        )
 
         model = (body.get("model") or "").strip()
         _step(tid, "调用大模型润色", "run", f"模型：{model or '默认'}")
@@ -1116,6 +1238,51 @@ async def task_start(
 async def task_get(tid: str, current_user: User = Depends(get_current_user)):
     t = AI_TASKS.get(tid)
     if not t:
+        # 内存已清理（重启 / 超过 TTL）→ 回退历史表
+        from app.core.database import SessionLocal as _SL
+
+        db2 = _SL()
+        try:
+            row = db2.query(BizAiTask).filter(BizAiTask.task_id == tid).first()
+            if row is not None:
+                is_admin2 = (current_user.username or "") == "admin"
+                if row.user_id and not is_admin2 and row.user_id != current_user.id:
+                    return fail_response(message="无权查看该任务", code=4003)
+                try:
+                    steps = json.loads(row.steps or "[]")
+                except Exception:  # noqa: BLE001
+                    steps = []
+                try:
+                    brief = json.loads(row.brief or "{}")
+                except Exception:  # noqa: BLE001
+                    brief = {}
+                return success_response(
+                    data={
+                        "id": row.task_id,
+                        "status": row.status or "done",
+                        "steps": steps,
+                        "content": row.content or "",
+                        "format": row.format or "md",
+                        "period": row.period or "",
+                        "aiUsed": bool(row.ai_used),
+                        "thinking": row.thinking or "",
+                        "aiProvider": row.ai_provider or "",
+                        "aiModel": row.ai_model or "",
+                        "error": row.error or "",
+                        "brief": brief,
+                        "fromHistory": True,
+                        "promptSource": row.prompt_source or "",
+                        "promptKey": row.prompt_key or "",
+                        "createdAt": row.create_time.strftime("%Y-%m-%d %H:%M") if row.create_time else "",
+                        "output": {
+                            "fileName": row.output_file_name or "",
+                            "pageCount": row.page_count or 0,
+                            "downloadUrl": ("/api/v1/ppt/gen/" + tid + "/file") if row.output_file_path else "",
+                        },
+                    }
+                )
+        finally:
+            db2.close()
         return success_response(data={"status": "missing", "steps": []}, message="任务不存在或已过期")
     # 任务按用户隔离：管理员（username=admin，与 dataset.py 口径一致）可查看全部
     is_admin = (current_user.username or "") == "admin"
@@ -1136,6 +1303,11 @@ async def task_get(tid: str, current_user: User = Depends(get_current_user)):
             "aiModel": t.get("aiModel") or "",
             "error": t["error"],
             "brief": t["brief"],
+            "promptKey": t.get("promptKey") or "",
+            "promptSource": t.get("promptSource") or "",
+            "promptChars": t.get("promptChars") or 0,
+            "kind": t.get("kind") or "",
+            "title": t.get("title") or "",
             "output": {
                 "fileName": t.get("fileName") or "",
                 "pageCount": t.get("pageCount") or 0,
@@ -1143,3 +1315,80 @@ async def task_get(tid: str, current_user: User = Depends(get_current_user)):
             },
         }
     )
+
+
+@router.get(
+    "/report/tasks/history",
+    summary="AI 生成历史（分页）",
+    dependencies=[Depends(require_perm("report.ai.view"))],
+)
+async def tasks_history(
+    mode: str = "",
+    status: str = "",
+    q: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    page: int = 1,
+    page_size: int = 20,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from datetime import datetime as _dt
+
+    page = max(1, page)
+    page_size = max(1, min(100, page_size))
+    query = db.query(BizAiTask)
+    is_admin = (current_user.username or "") == "admin"
+    if not is_admin:
+        query = query.filter(BizAiTask.user_id == current_user.id)
+    if mode:
+        query = query.filter(BizAiTask.mode == mode)
+    if status:
+        query = query.filter(BizAiTask.status == status)
+    if q:
+        like = f"%{q.strip()}%"
+        query = query.filter(
+            (BizAiTask.title.like(like)) | (BizAiTask.period.like(like)) | (BizAiTask.content.like(like))
+        )
+    if date_from:
+        try:
+            query = query.filter(BizAiTask.create_time >= _dt.strptime(date_from, "%Y-%m-%d"))
+        except ValueError:
+            pass
+    if date_to:
+        try:
+            query = query.filter(
+                BizAiTask.create_time < _dt.strptime(date_to, "%Y-%m-%d") + timedelta(days=1)
+            )
+        except ValueError:
+            pass
+    total = query.count()
+    rows = (
+        query.order_by(BizAiTask.create_time.desc(), BizAiTask.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    items = []
+    for r in rows:
+        items.append(
+            {
+                "taskId": r.task_id,
+                "mode": r.mode or "report",
+                "kind": r.kind or "",
+                "format": r.format or "md",
+                "status": r.status or "done",
+                "title": r.title or (r.period or "") or "（无标题）",
+                "period": r.period or "",
+                "aiUsed": bool(r.ai_used),
+                "aiModel": r.ai_model or "",
+                "promptSource": r.prompt_source or "",
+                "chars": len(r.content or ""),
+                "username": r.username or "",
+                "createdAt": r.create_time.strftime("%Y-%m-%d %H:%M") if r.create_time else "",
+                "durationMs": r.duration_ms or 0,
+                "pageCount": r.page_count or 0,
+                "hasFile": bool(r.output_file_path),
+            }
+        )
+    return success_response(data={"total": total, "page": page, "pageSize": page_size, "items": items})
