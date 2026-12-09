@@ -111,7 +111,10 @@ def dashboard(
         k = i.status or "待处理"
         issue_bucket[k] = issue_bucket.get(k, 0) + 1
 
-    studies = db.query(BizStudy).all()
+    studies_q = db.query(BizStudy)
+    if not is_admin:
+        studies_q = studies_q.filter(BizStudy.user_id == current_user.id)
+    studies = studies_q.all()
     study_bucket: Dict[str, float] = {}
     for s in studies:
         k = s.category or "未分类"
@@ -203,7 +206,13 @@ def mindmap(
         )
 
     if kind == "study":
-        studies = db.query(BizStudy).all()
+        is_admin = (current_user.username or "") == "admin"
+        user_id = current_user.id
+        studies_q = db.query(BizStudy)
+        if not is_admin and user_id:
+            # 学习记录是个人数据（BizStudy 有 user_id）；问题/计划是团队共享实体，不在此过滤
+            studies_q = studies_q.filter(BizStudy.user_id == user_id)
+        studies = studies_q.all()
         by_cat: Dict[str, List] = {}
         for s in studies:
             by_cat.setdefault(s.category or "未分类", []).append(s)
@@ -279,7 +288,10 @@ def _data_digest(db: Session, start: date, end: date, is_admin: bool, user_id: i
             by_week[wk] = round(by_week.get(wk, 0) + (d.actual_hours or 0), 1)
 
     issues = db.query(BizIssue).filter(BizIssue.found_date >= start, BizIssue.found_date <= end).all()
-    studies = db.query(BizStudy).filter(BizStudy.study_date >= start, BizStudy.study_date <= end).all()
+    studies_q = db.query(BizStudy).filter(BizStudy.study_date >= start, BizStudy.study_date <= end)
+    if not is_admin:
+        studies_q = studies_q.filter(BizStudy.user_id == user_id)
+    studies = studies_q.all()
     plans = db.query(BizPlan).filter(BizPlan.year == end.year).all()
 
     return {

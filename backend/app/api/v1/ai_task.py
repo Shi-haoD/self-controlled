@@ -29,7 +29,7 @@ from app.api.v1.report import (
 )
 from app.core.database import SessionLocal
 from app.core.deps import get_current_user, get_db
-from app.core.perms import require_perm
+from app.core.perms import require_any, require_perm
 from app.models.biz import BizAiTask, BizDaily, BizPlan
 from app.models.user import User
 from app.utils.record_scope import work_record_clause
@@ -1214,7 +1214,8 @@ async def get_prompts(db: Session = Depends(get_db), current_user: User = Depend
 @router.post(
     "/report/task/start",
     summary="启动 AI 报告任务（带过程日志）",
-    dependencies=[Depends(require_perm("work.stats.view"))],
+    # 报告/企微/PPT 三种生成都走这个入口：任一权限即可，避免「能进 AI 页但生成 403」
+    dependencies=[Depends(require_any("report.ai.view", "work.stats.view"))],
 )
 async def task_start(
     body: Dict[str, Any],

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -15,6 +17,8 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.perms import require_perm
 from app.utils.response import fail_response, success_response
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -58,8 +62,14 @@ def get_prompt_text(db: Optional[Session], key: str) -> str:
                 row = db.query(_model()).filter(_model().key == key).first()
                 if row and (row.content or "").strip():
                     return row.content
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                # 读提示词失败不能让整条报告链路挂掉，但必须留痕 + 回滚事务，
+                # 否则 SQLAlchemy 会话进入 PendingRollbackError，后续写库全 500。
+                logger.warning("读取提示词 %s 失败，回退内置默认：%s", key, exc, exc_info=True)
+                try:
+                    db.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
     finally:
         if own is not None:
             own.close()
@@ -73,7 +83,7 @@ def _rows(db: Session) -> Dict[str, "object"]:
         return {}
 
 
-@router.get("/list")
+@router.get("/list", dependencies=[Depends(require_perm("report.ai.view"))])
 def list_prompts(db: Session = Depends(get_db), user=Depends(get_current_user)):
     defaults = _defaults()
     rows = _rows(db)

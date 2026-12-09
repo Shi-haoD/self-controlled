@@ -659,20 +659,52 @@ GEN_DIR = os.path.join(UPLOAD_DIR, "ppt-out")
     summary="下载 AI 生成的 PPTX",
     dependencies=[Depends(require_perm("report.ai.view"))],
 )
-async def download_generated(tid: str):
+def download_generated(
+    tid: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """下载 AI 生成的 PPTX。
+
+    - 先看进程内任务缓存（快）；
+    - 缓存没有（进程重启 / 被 TTL 驱逐 / 另一个 worker）时回源 biz_ai_task；
+    - 归属校验：非管理员只能下自己的任务。生成文件不再走公开静态目录。
+    """
     from fastapi.responses import FileResponse
 
     from app.api.v1.ai_task import AI_TASKS
+    from app.core.perms import is_superuser
+    from app.models.biz import BizAiTask
 
-    task = AI_TASKS.get(tid)
-    if not task:
-        return fail_response(message="任务不存在或已过期", code=4004)
+    admin = False
+    try:
+        admin = is_superuser(current_user, db)
+    except Exception:  # noqa: BLE001
+        admin = (getattr(current_user, "username", "") or "") == "admin"
+
+    user_id = getattr(current_user, "id", None)
+    task = AI_TASKS.get(tid) or {}
+    owner = task.get("user_id")
     path = (task.get("filePath") or "").strip()
-    if not path or not os.path.exists(path):
-        return fail_response(message="生成文件不存在", code=4004)
-    fname = task.get("fileName") or os.path.basename(path)
+    fname = (task.get("fileName") or "").strip()
+
+    if owner and not admin and owner != user_id:
+        return fail_response(message="无权下载该任务的文件", code=4003)
+
+    row = None
+    if not (path and os.path.exists(path)):
+        row = db.query(BizAiTask).filter(BizAiTask.task_id == tid).first()
+        if not row:
+            return fail_response(message="任务不存在或已过期", code=4004)
+        if row.user_id and not admin and row.user_id != user_id:
+            return fail_response(message="无权下载该任务的文件", code=4003)
+        path = (row.output_file_path or "").strip()
+        fname = (row.output_file_name or "").strip() or os.path.basename(path)
+        if not path or not os.path.exists(path):
+            return fail_response(message="生成文件不存在或已被清理", code=4004)
+
     return FileResponse(
         path,
         media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        filename=fname,
+        filename=fname or os.path.basename(path),
     )
