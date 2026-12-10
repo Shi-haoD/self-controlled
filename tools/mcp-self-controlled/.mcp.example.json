@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "self-controlled": {
+      "command": "python",
+      "args": ["C:/gitHub/self-controlled/tools/mcp-self-controlled/server.py"],
+      "env": {
+        "SC_API_BASE": "http://127.0.0.1:8000",
+        "SC_API_TOKEN": "<登录后的 accessToken，不要提交真实值>",
+        "SC_SSH_HOST": "<server-ip>",
+        "SC_SSH_USER": "ubuntu",
+        "SC_SSH_KEY": "C:/path/to/key.pem",
+        "SC_DOCKER": "sudo docker",
+        "SC_PG_USER": "mcp_ro",
+        "SC_PG_PASSWORD": "<只读角色密码>",
+        "SC_ALLOW_QUERY": "0",
+        "SC_ALLOW_LOGS": "0"
+      }
+    }
+  }
+}
