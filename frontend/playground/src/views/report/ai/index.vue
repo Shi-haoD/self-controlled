@@ -490,6 +490,20 @@ const HIST_MODES = [
 ];
 
 /** 右栏「过程」列表：报告看 steps，企微看 weeklySteps */
+const rootRef = ref<HTMLElement | null>(null);
+const rootH = ref(0);
+function fitHeight() {
+  const el = rootRef.value;
+  if (!el) return;
+  const top = el.getBoundingClientRect().top;
+  rootH.value = Math.max(480, Math.floor(window.innerHeight - top - 12));
+}
+onMounted(() => {
+  fitHeight();
+  window.addEventListener('resize', fitHeight);
+});
+onBeforeUnmount(() => window.removeEventListener('resize', fitHeight));
+
 const stepsShown = computed(() => (activeMode.value === 'wecom' ? weeklySteps.value : steps.value));
 const stepKeyPrefix = computed(() => (activeMode.value === 'wecom' ? 'w' : 'r'));
 const stepsRunning = computed(() => (activeMode.value === 'wecom' ? weeklyLoading.value : loading.value));
@@ -800,9 +814,9 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="flex h-full gap-3 p-3">
+  <div ref="rootRef" class="flex gap-3 p-3" :style="{ height: rootH ? rootH + 'px' : 'calc(100vh - 96px)' }">
     <!-- 左侧配置 -->
-    <div class="w-[360px] shrink-0 space-y-3">
+    <div class="h-full w-[360px] shrink-0 space-y-3 overflow-y-auto pr-1">
       <div class="rounded-lg border bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
         <div class="mb-4 flex items-center gap-2">
           <span class="flex h-6 w-6 items-center justify-center rounded-md bg-primary/10 text-[13px] text-primary">✦</span>
@@ -1043,7 +1057,7 @@ onMounted(() => {
 
 
     <!-- 右侧预览 -->
-    <div class="flex min-w-0 flex-1 flex-col rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
+    <div class="flex h-full min-w-0 flex-1 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
       <div class="flex flex-wrap items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
         <div class="flex items-center gap-1 rounded-lg bg-gray-100 p-1 text-xs dark:bg-gray-800">
           <button
@@ -1122,7 +1136,7 @@ onMounted(() => {
             </div>
           </div>
 
-          <div class="max-h-[62vh] space-y-1 overflow-auto p-2">
+          <div class="space-y-1 p-2">
             <div v-for="(s, i) in stepsShown" :key="i">
               <div
                 class="flex items-start gap-2 rounded px-1.5 py-1 text-[11px] leading-5"
@@ -1168,7 +1182,7 @@ onMounted(() => {
 
         <div
           v-if="rightTab === 'result' && activeMode === 'wecom'"
-          class="h-full"
+          class="flex h-full flex-col"
         >
           <div v-if="!wecomText" class="py-20 text-center text-sm text-gray-400">
             <template v-if="weeklyLoading">正在生成，切到「执行过程」看进度</template>
@@ -1187,7 +1201,7 @@ onMounted(() => {
             </div>
             <textarea
               v-model="weeklyText"
-              class="h-[64vh] w-full resize-y rounded-lg border p-3 font-mono text-[13px] leading-6 dark:border-gray-600 dark:bg-gray-800"
+              class="min-h-[300px] w-full flex-1 resize-none rounded-lg border p-3 font-mono text-[13px] leading-6 dark:border-gray-600 dark:bg-gray-800"
               spellcheck="false"
             ></textarea>
           </template>
