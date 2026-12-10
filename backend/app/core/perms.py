@@ -48,6 +48,7 @@ PERMISSION_TREE: List[Dict] = [
         "children": [
             {"code": "report.board", "name": "数据看板", "actions": ["view"]},
             {"code": "report.mindmap", "name": "思维导图", "actions": ["view"]},
+                        {"code": "report.tools", "name": "AI 工具与 Skill", "actions": ["view", "use"]},
             {"code": "report.ai", "name": "AI 报告", "actions": ["view", "generate"]},
             {"code": "report.prompt", "name": "提示词管理", "actions": ["view", "update"]},
             {"code": "ai.automation", "name": "自动化", "actions": ["view", "update", "run"]},

@@ -56,6 +56,24 @@ const routes: RouteRecordRaw[] = [
         },
       },
       {
+        name: 'AiMcpServer',
+        path: '/ai/mcp',
+        component: () => import('#/views/ai/mcp/index.vue'),
+        meta: {
+          icon: 'lucide:plug',
+          title: 'MCP 服务',
+        },
+      },
+      {
+        name: 'AiSkillDocs',
+        path: '/ai/skill',
+        component: () => import('#/views/ai/skill/index.vue'),
+        meta: {
+          icon: 'lucide:book-open',
+          title: 'Skill 技能包',
+        },
+      },
+      {
         name: 'AiAutomation',
         path: '/ai/automation',
         component: () => import('#/views/ai/automation/index.vue'),
