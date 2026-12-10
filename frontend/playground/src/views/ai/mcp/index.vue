@@ -84,9 +84,11 @@ const mcpJson = `{
       "command": "python",
       "args": ["tools/mcp-self-controlled/server.py"],
       "env": {
-        "SC_API_BASE": "http://self.liushihao.top/api/v1",
-        "SC_API_USER": "admin",
-        "SC_API_PASS": "你的密码"
+        "SC_SSH_HOST": "49.232.185.105",
+        "SC_SSH_USER": "ubuntu",
+        "SC_SSH_KEY": "C:\\Users\\you\\yuancheng.pem",
+        "SC_DOCKER": "sudo docker",
+        "SC_ALLOW_QUERY": "0"
       }
     }
   }
@@ -216,10 +218,13 @@ onBeforeUnmount(() => window.removeEventListener('resize', onResize));
     <div v-show="showConnect" class="mb-3 flex shrink-0 gap-3">
       <div class="flex-1 rounded-xl border border-border/60 bg-card p-3">
         <div class="mb-1.5 flex items-center justify-between">
-          <span class="text-xs font-semibold">① 站外客户端接入（.mcp.json）</span>
+          <span class="text-xs font-semibold">① 站外客户端接入（.mcp.json · 远程 SSH 模式）</span>
           <el-button link size="small" @click="copy(mcpJson)">复制</el-button>
         </div>
         <pre class="max-h-40 overflow-auto rounded-lg bg-[#0f172a] p-2 text-[11px] leading-relaxed text-slate-200">{{ mcpJson }}</pre>
+        <div class="mt-1.5 text-[10.5px] text-gray-400">
+          也支持本机模式（<code>SC_PG_MODE=docker</code> 走本机 docker/psql）；<code>SC_ALLOW_QUERY=1</code> 才开只读 SQL。
+        </div>
       </div>
       <div class="flex-1 rounded-xl border border-border/60 bg-card p-3">
         <div class="mb-1.5 flex items-center justify-between">
