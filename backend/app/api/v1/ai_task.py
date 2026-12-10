@@ -850,6 +850,330 @@ def _fallback_outline(ds_brief: Dict[str, Any], label: str) -> List[Dict[str, An
     return slides
 
 
+
+def _shape_kind(shape) -> str:
+    try:
+        if shape.has_text_frame and (shape.text_frame.text or "").strip():
+            return "text"
+        if getattr(shape, "shape_type", None) == 13:
+            return "pic"
+        if getattr(shape, "has_chart", False) and shape.has_chart:
+            return "chart"
+        if getattr(shape, "has_table", False) and shape.has_table:
+            return "table"
+        if shape.has_text_frame:
+            return "text"
+    except Exception:  # noqa: BLE001
+        pass
+    return "other"
+
+
+def _analyze_pages(path: str) -> List[Dict[str, Any]]:
+    """逐页读出模板结构：每页有哪些文字框（含原文）、几张图、表格行数"""
+    from pptx import Presentation
+
+    prs = Presentation(path)
+    out: List[Dict[str, Any]] = []
+    for idx, slide in enumerate(prs.slides, start=1):
+        texts = []
+        pics = 0
+        tables = 0
+        charts = 0
+        for shp in slide.shapes:
+            kind = _shape_kind(shp)
+            if kind == "pic":
+                pics += 1
+            elif kind == "table":
+                tables += 1
+            elif kind == "chart":
+                charts += 1
+            elif kind == "text":
+                t = (shp.text_frame.text or "").strip()
+                if not t:
+                    continue
+                texts.append(
+                    {
+                        "text": t,
+                        "size": _pt_of(shp),
+                        "w": int(shp.width or 0),
+                        "h": int(shp.height or 0),
+                        "decor": bool(re.fullmatch(r"\d{1,3}", t)) or len(t) <= 2,
+                    }
+                )
+        texts.sort(key=lambda x: (x["decor"], -x["size"]))
+        out.append(
+            {
+                "index": idx,
+                "texts": texts[:8],
+                "text_count": len(texts),
+                "pic": pics,
+                "table": tables,
+                "chart": charts,
+            }
+        )
+    return out
+
+
+def _pt_of(shape) -> float:
+    try:
+        for p in shape.text_frame.paragraphs:
+            for r in p.runs:
+                if r.font.size:
+                    return float(r.font.size.pt)
+            break
+    except Exception:  # noqa: BLE001
+        pass
+    return 0.0
+
+
+def _blank(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return True
+    return bool(re.fullmatch(r"[\d\s\-./%:]{1,6}", t)) or len(t) <= 1
+
+
+def _set_text_keep_style(tf, lines, cap_pt=18, bold=False) -> int:
+    """写入文本并尽量沿用原字体/颜色；按框大小自动缩字号，返回写入字数"""
+    import math as _m
+
+    from pptx.util import Pt
+
+    lines = [str(x).strip() for x in lines if str(x).strip()]
+    if not lines:
+        lines = [""]
+    shape = getattr(tf, "_parent", None)
+    w_pt = (shape.width / 12700.0) if getattr(shape, "width", None) else 0
+    h_pt = (shape.height / 12700.0) if getattr(shape, "height", None) else 0
+    size = None
+    color = None
+    name = None
+    was_bold = False
+    for p in tf.paragraphs:
+        for r in p.runs:
+            size = r.font.size
+            try:
+                color = r.font.color.rgb
+            except Exception:  # noqa: BLE001
+                color = None
+            name = r.font.name
+            was_bold = bool(r.font.bold)
+            if size or color or name:
+                break
+        if size or color or name:
+            break
+    base = min(float(cap_pt), float(size.pt) if size else float(cap_pt))
+    fs = max(9.0, base)
+    while fs > 9:
+        cpl = max(8, int(w_pt / fs)) if w_pt else 14
+        used = sum(max(1, _m.ceil(len(t) / cpl)) for t in lines)
+        if used * fs * 1.35 <= (h_pt or fs * 1.35 * len(lines)):
+            break
+        fs -= 1
+    tf.word_wrap = True
+    tf.text = "\n".join(lines)
+    for p in tf.paragraphs:
+        for r in p.runs:
+            r.font.size = Pt(max(9, int(fs)))
+            if was_bold or bold:
+                r.font.bold = True
+            if color is not None:
+                try:
+                    r.font.color.rgb = color
+                except Exception:  # noqa: BLE001
+                    pass
+            if name:
+                r.font.name = name
+    return sum(len(t) for t in lines)
+
+
+def _drop_shape(shape) -> None:
+    try:
+        el = shape._element
+        el.getparent().remove(el)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _page_chart(title: str, ds_rows: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """根据页标题决定这页画什么图（有数据才画）"""
+    t = title or ""
+    bp = (ds_rows.get("daily_by_project") or {}).get("rows") or []
+    bm = (ds_rows.get("daily_by_month") or {}).get("rows") or []
+    ledger = (ds_rows.get("ledger") or {}).get("rows") or []
+    if any(k in t for k in ("项目", "工时", "投入", "开发")):
+        rows = sorted([r for r in bp if float(r.get("工时") or 0) > 0], key=lambda r: -float(r.get("工时") or 0))[:8]
+        if rows:
+            return {
+                "kind": "col",
+                "categories": [str(r.get("项目") or "-")[:12] for r in rows],
+                "values": [round(float(r.get("工时") or 0), 1) for r in rows],
+            }
+    if any(k in t for k in ("月", "趋势", "季度", "统计")):
+        rows = sorted(bm, key=lambda r: str(r.get("月份") or ""))
+        if len(rows) >= 2:
+            return {
+                "kind": "line",
+                "categories": [str(r.get("月份") or "") for r in rows],
+                "values": [round(float(r.get("工时") or 0), 1) for r in rows],
+            }
+    if any(k in t for k in ("台账", "风险", "问题", "遗留")):
+        if ledger:
+            from collections import Counter
+
+            cnt = Counter(str(r.get("状态") or "未填") for r in ledger)
+            return {"kind": "col", "categories": list(cnt.keys())[:6], "values": [int(v) for v in list(cnt.values())[:6]]}
+    return None
+
+
+def _chart_into_slide(slide, box, chart: Dict[str, Any]) -> bool:
+    try:
+        from pptx.chart.data import CategoryChartData
+        from pptx.enum.chart import XL_CHART_TYPE
+        from pptx.util import Pt
+
+        data = CategoryChartData()
+        cats = [str(c)[:14] for c in (chart.get("categories") or [])][:10]
+        vals = [float(v or 0) for v in (chart.get("values") or [])][:10]
+        if not cats or not vals:
+            return False
+        data.categories = cats
+        data.add_series("工时/数量", vals)
+        s = slide.shapes.add_chart(
+            XL_CHART_TYPE.LINE_MARKERS if chart.get("kind") == "line" else XL_CHART_TYPE.COLUMN_CLUSTERED,
+            *box,
+            data,
+        ).chart
+        s.has_legend = False
+        try:
+            s.has_title = False
+            s.category_axis.tick_labels.font.size = Pt(9)
+            s.value_axis.tick_labels.font.size = Pt(9)
+            s.value_axis.has_major_gridlines = True
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]], slide_w: int = 0, slide_h: int = 0) -> Dict[str, int]:
+    """一页新内容：标题沿用模板标题框（或自建），正文自建文本框，旧文字全清，大图换原生图表"""
+    from pptx.util import Emu, Pt
+
+    SW = int(slide_w or 9144000)
+    SH = int(slide_h or 6858000)
+    shapes = list(slide.shapes)
+    texts = [s for s in shapes if getattr(s, "has_text_frame", False)]
+    pics = [s for s in shapes if getattr(s, "shape_type", None) == 13]
+    stat = {"cleared": 0, "written": 0, "chart": 0, "pic_removed": 0}
+
+    def _area(sh):
+        return int(sh.width or 0) * int(sh.height or 0)
+
+    def _decor(sh) -> bool:
+        t = (sh.text_frame.text or "").strip()
+        return bool(re.fullmatch(r"[\d\s\-./%:]{1,6}", t)) or len(t) <= 2
+
+    title = str(page.get("title") or "").strip()[:24]
+    bullets = [str(b).strip()[:70] for b in (page.get("bullets") or []) if str(b).strip()]
+
+    # 标题：挑一个够宽、位置靠上、字号最大的模板标题框
+    tops = [
+        t
+        for t in texts
+        if not _decor(t) and (t.width or 0) >= SW * 0.22 and int(t.top or 0) <= SH * 0.55
+    ]
+    head = max(tops, key=_pt_of) if tops else None
+    head_bottom = 0
+    if head is not None and title:
+        stat["written"] += _set_text_keep_style(head.text_frame, [title], 26, bold=True)
+        head_bottom = int(head.top or 0) + int(head.height or 0)
+    elif title:
+        box = slide.shapes.add_textbox(Emu(int(SW * 0.06)), Emu(int(SH * 0.06)), Emu(int(SW * 0.88)), Emu(int(SH * 0.16)))
+        tf = box.text_frame
+        tf.word_wrap = True
+        tf.text = title
+        for p in tf.paragraphs:
+            for r in p.runs:
+                r.font.size = Pt(26)
+                r.font.bold = True
+        stat["written"] += len(title)
+        head_bottom = int(SH * 0.22)
+
+    # 其余模板文字全部清空（包括去年的统计周期、汇报人、装饰数字）
+    for shp in texts:
+        if shp is head:
+            continue
+        try:
+            if (shp.text_frame.text or "").strip():
+                shp.text_frame.text = ""
+                stat["cleared"] += 1
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 大图 → 原生图表（小装饰图保留）；有图表的页不再叠正文，避免压在图上看不清
+    big = [p for p in pics if _area(p) >= SW * SH * 0.22]
+    big.sort(key=lambda s: -_area(s))
+    chart_left = 0
+    for target in big:
+        x, y, w, h = int(target.left or 0), int(target.top or 0), int(target.width or 0), int(target.height or 0)
+        if w * h > SW * SH * 0.6:
+            x, y = int(SW * 0.03), int(SH * 0.16)
+            w, h = int(SW * 0.94), int(SH * 0.80)
+        if _chart_into_slide(slide, (x, y, w, h), chart):
+            for p in big:
+                _drop_shape(p)
+                stat["pic_removed"] += 1
+            stat["chart"] = 1
+            bullets = []
+            break
+        chart_left = x + w
+
+    # 正文：自建文本框，放标题下方（左侧有大图时避开）
+    if bullets:
+        by = min(int(SH * 0.72), max(head_bottom + int(SH * 0.02), int(SH * 0.26)))
+        bh = int(SH * 0.92) - by
+        if bh < int(SH * 0.2):
+            by = int(SH * 0.26)
+            bh = int(SH * 0.6)
+        left = int(SW * 0.07)
+        if int(page.get("index") or 0) == 1:
+            # 封面：图/装饰在左，文字放右半边
+            left = int(SW * 0.30)
+            by = max(by, int(SH * 0.52))
+            bh = int(SH * 0.92) - by
+        keep_pics = [p for p in pics if _area(p) >= SW * SH * 0.05]
+        for p in keep_pics:
+            right = int(p.left or 0) + int(p.width or 0)
+            if right <= SW * 0.45:
+                left = max(left, right + int(SW * 0.03))
+        avail = int(SW * 0.94) - left
+        if avail < SW * 0.4:
+            left, avail = int(SW * 0.07), int(SW * 0.86)
+        box = slide.shapes.add_textbox(Emu(left), Emu(by), Emu(avail), Emu(bh))
+        tf = box.text_frame
+        tf.word_wrap = True
+        stat["written"] += _set_text_keep_style(tf, bullets, 16)
+
+    return stat
+
+
+def _page_prompt(page: Dict[str, Any], ds_brief: Dict[str, Any], label: str, total: int) -> str:
+    olds = " / ".join(t["text"][:26] for t in page.get("texts", [])[:4])
+    data = _brief_json(ds_brief, 1500)
+    return (
+        f"你在做一份「{label}」的 PPT，共 {total} 页，现在只写第 {page['index']} 页。\n"
+        f"这一页模板结构：文字框 {page.get('text_count', 0)} 个，图片 {page.get('pic', 0)} 张，表格 {page.get('table', 0)} 个。"
+        f"原页文字（旧的，必须被替换）：{olds or '（无）'}\n"
+        f"可用数据（JSON，取自本项目真实工时/台账/计划）：\n{data}\n\n"
+        "要求：只输出 JSON，形如 {\"title\":\"本页标题\",\"bullets\":[\"要点1\",\"要点2\"]}。"
+        "title 不超过 20 字；bullets 3-5 条，每条不超过 40 字，必须用上面数据里的真实项目名/数字；"
+        "不要写「2025 年」「去年」这类旧年份，不要复述模板原文。"
+    )
+
+
+
 def _render_chart_slide(prs, title: str, categories: List[str], values: List[float], kind: str = "col"):
     """用 python-pptx 原生图表插页（不依赖 matplotlib，PowerPoint 里是可选中的数据图）"""
     from pptx.chart.data import CategoryChartData
@@ -883,12 +1207,34 @@ def _render_pptx(
     template_path: Optional[str],
     template_kind: str,
     charts: Optional[List[Dict[str, Any]]] = None,
+    pages: Optional[List[Dict[str, Any]]] = None,
+    ds_rows: Optional[Dict[str, Any]] = None,
 ) -> int:
     """把 outline 写进 pptx。模板是 pptx 时尽量沿用其页数与版式。"""
     from pptx import Presentation
     from pptx.util import Pt
 
     if template_path and template_kind == "pptx" and os.path.exists(template_path):
+        if pages:
+            prs = Presentation(template_path)
+            slides = list(prs.slides)
+            for i, pg in enumerate(pages):
+                if i >= len(slides):
+                    break
+                _fill_one_slide(
+                    slides[i],
+                    pg,
+                    _page_chart(pg.get("title") or "", ds_rows or {}),
+                    int(prs.slide_width or 9144000),
+                    int(prs.slide_height or 6858000),
+                )
+            for ch in charts or []:
+                try:
+                    _render_chart_slide(prs, ch["title"], ch["categories"], ch["values"], ch.get("kind", "col"))
+                except Exception:  # noqa: BLE001
+                    pass
+            prs.save(out_path)
+            return len(list(prs.slides))
         prs = Presentation(template_path)
         slides = list(prs.slides)
 
@@ -1160,25 +1506,86 @@ async def _run_ppt_task(tid: str, body: Dict[str, Any], user_id: int, username: 
         except Exception as e:  # noqa: BLE001
             _step(tid, "生成图表", "warn", str(e)[:80])
 
+        # ---- 逐页分析模板 ----
+        pages_meta: List[Dict[str, Any]] = []
+        if template_path and template_kind == "pptx":
+            try:
+                pages_meta = _analyze_pages(template_path)
+                total_txt = sum(p["text_count"] for p in pages_meta)
+                total_pic = sum(p["pic"] for p in pages_meta)
+                total_tb = sum(p["table"] for p in pages_meta)
+                _step(
+                    tid,
+                    "逐页分析模板",
+                    "ok",
+                    f"{len(pages_meta)} 页 · 文字框 {total_txt} 个 · 图片 {total_pic} 张 · 表格 {total_tb} 个\n\n"
+                    + "\n".join(
+                        f"第 {p['index']} 页：文字 {p['text_count']} / 图 {p['pic']} / 表 {p['table']} · "
+                        + (p["texts"][0]["text"][:24] if p["texts"] else "（空白页）")
+                        for p in pages_meta[:24]
+                    ),
+                )
+            except Exception as e:  # noqa: BLE001
+                pages_meta = []
+                _step(tid, "逐页分析模板", "warn", str(e)[:160])
+
         prompt = _ppt_outline_prompt(template_info, ds_brief, body)
         _step(tid, "整理数据", "ok", _brief_json(ds_brief, 2400))
         _step(tid, "组装提示词", "ok", f"生成 PPT 大纲 · {len(prompt)} 字\n\n{prompt}")
 
         model = (body.get("model") or "").strip()
-        _step(
-            tid,
-            "调用大模型",
-            "run",
-            f"模型：{model or '默认'} · 提示词 {len(prompt)} 字 · 数据 {len(_brief_json(ds_brief, 2400))} 字",
-        )
-        text = await _ai_write(
-            prompt,
-            {"outline": True},
-            db,
-            provider_id=body.get("providerId"),
-            model_override=model or None,
-        )
-        outline = _parse_outline(text or "", int(template_info.get("slideCount") or 8))
+        page_contents: List[Dict[str, Any]] = []
+        if pages_meta:
+            _step(tid, "准备逐页生成", "ok", f"{len(pages_meta)} 页 · 每页单独调模型，内容按本页结构写")
+            for pm in pages_meta:
+                ptxt = _page_prompt(pm, ds_brief, label, len(pages_meta))
+                _step(
+                    tid,
+                    f"第 {pm['index']} 页 · 组装提示词",
+                    "ok",
+                    f"文字框 {pm['text_count']} / 图 {pm['pic']} · 提示词 {len(ptxt)} 字",
+                )
+                t0 = datetime.now()
+                raw = await _ai_write(ptxt, {"page": pm["index"]}, db, provider_id=body.get("providerId"), model_override=model or None)
+                cost = (datetime.now() - t0).total_seconds()
+                content: Dict[str, Any] = {}
+                if raw:
+                    try:
+                        content = json.loads(raw[raw.find("{") : raw.rfind("}") + 1]) if "{" in raw else {}
+                    except Exception:  # noqa: BLE001
+                        content = {}
+                if not isinstance(content, dict) or not content.get("title"):
+                    page_contents_fallback = _fallback_outline(ds_brief, label)
+                    idx = min(pm["index"] - 1, max(0, len(page_contents_fallback) - 1))
+                    content = page_contents_fallback[idx] if page_contents_fallback else {"title": f"第 {pm['index']} 页", "bullets": []}
+                    _step(tid, f"第 {pm['index']} 页 · 模型输出不可用", "warn", (raw or "")[:80] or "空返回")
+                else:
+                    _step(
+                        tid,
+                        f"第 {pm['index']} 页 · 模型返回",
+                        "ok",
+                        f"{content.get('title', '')[:24]} · {len(content.get('bullets') or [])} 条要点 · 耗时 {cost:.1f}s",
+                    )
+                content["title"] = str(content.get("title") or "")[:30]
+                content["bullets"] = [str(b)[:60] for b in (content.get("bullets") or [])][:6]
+                page_contents.append(content)
+            outline = page_contents
+            text = "\n".join(f"{i + 1}. {c.get('title', '')}" for i, c in enumerate(page_contents))
+        else:
+            _step(
+                tid,
+                "调用大模型",
+                "run",
+                f"模型：{model or '默认'} · 提示词 {len(prompt)} 字 · 数据 {len(_brief_json(ds_brief, 2400))} 字",
+            )
+            text = await _ai_write(
+                prompt,
+                {"outline": True},
+                db,
+                provider_id=body.get("providerId"),
+                model_override=model or None,
+            )
+            outline = _parse_outline(text or "", int(template_info.get("slideCount") or 8))
         if outline:
             _step(
                 tid,
@@ -1186,6 +1593,8 @@ async def _run_ppt_task(tid: str, body: Dict[str, Any], user_id: int, username: 
                 "ok",
                 f"{len(outline)} 页\n\n" + "\n".join(f"{i + 1}. {s.get('title', '')}" for i, s in enumerate(outline[:12])),
             )
+        elif page_contents:
+            pass
         elif text:
             _step(
                 tid,
@@ -1213,7 +1622,17 @@ async def _run_ppt_task(tid: str, body: Dict[str, Any], user_id: int, username: 
         out_name = f"{label[:20]}-{datetime.now().strftime('%Y%m%d%H%M%S')}.pptx"
         out_path = os.path.join(PPT_OUT_DIR, f"{tid}.pptx")
         _step(tid, "填充模板", "run", f"{len(outline)} 页")
-        pages = _render_pptx(out_path, outline, template_path, template_kind, charts)
+        pages = _render_pptx(
+            out_path,
+            outline,
+            template_path,
+            template_kind,
+            charts,
+            pages=page_contents if template_kind == "pptx" and template_path else None,
+            ds_rows=ds_rows,
+        )
+        if page_contents:
+            _step(tid, "写完模板", "ok", f"{len(page_contents)} 页已替换为本次内容，旧文字已清空")
         size_mb = round(os.path.getsize(out_path) / 1024 / 1024, 2)
         _step(tid, "保存文件", "ok", f"{out_name} · {size_mb}MB")
 
