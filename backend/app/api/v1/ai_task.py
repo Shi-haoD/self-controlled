@@ -1138,6 +1138,14 @@ def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]]
             by = int(SH * 0.26)
             bh = int(SH * 0.6)
         left = int(SW * 0.07)
+        # 整页底色是图片（封面/尾页那种）→ 文字放右半边，别压在图上看不清
+        bg_pic = False
+        try:
+            bg_pic = int(slide.background.fill.type) == 6
+        except Exception:  # noqa: BLE001
+            bg_pic = False
+        if bg_pic:
+            left = int(SW * 0.30)
         if int(page.get("index") or 0) == 1:
             # 封面：图/装饰在左，文字放右半边
             left = int(SW * 0.30)
@@ -1152,6 +1160,14 @@ def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]]
         if avail < SW * 0.4:
             left, avail = int(SW * 0.07), int(SW * 0.86)
         box = slide.shapes.add_textbox(Emu(left), Emu(by), Emu(avail), Emu(bh))
+        # 白底，避免压在模板照片/深色背景上看不清
+        try:
+            from pptx.dml.color import RGBColor
+
+            box.fill.solid()
+            box.fill.fore_color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+        except Exception:  # noqa: BLE001
+            pass
         tf = box.text_frame
         tf.word_wrap = True
         stat["written"] += _set_text_keep_style(tf, bullets, 16)
