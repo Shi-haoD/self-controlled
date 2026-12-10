@@ -315,6 +315,54 @@ function rangeOf(k: string): [string, string] {
   return [`${y}-01-01`, `${y}-12-31`];
 }
 
+const QUICK_RANGES = [
+  { key: 'thisWeek', label: '本周' },
+  { key: 'lastWeek', label: '上周' },
+  { key: 'thisMonth', label: '本月' },
+  { key: 'lastMonth', label: '上月' },
+  { key: 'thisYear', label: '本年' },
+];
+
+const ymd = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+function applyQuick(k: string) {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const day = now.getDay() || 7;
+  if (k === 'thisWeek') {
+    const mon = new Date(now);
+    mon.setDate(now.getDate() - day + 1);
+    const sun = new Date(mon);
+    sun.setDate(mon.getDate() + 6);
+    start.value = ymd(mon);
+    end.value = ymd(sun);
+    return;
+  }
+  if (k === 'lastWeek') {
+    const mon = new Date(now);
+    mon.setDate(now.getDate() - day - 6);
+    const sun = new Date(mon);
+    sun.setDate(mon.getDate() + 6);
+    start.value = ymd(mon);
+    end.value = ymd(sun);
+    return;
+  }
+  if (k === 'thisMonth') {
+    start.value = ymd(new Date(y, m, 1));
+    end.value = ymd(new Date(y, m + 1, 0));
+    return;
+  }
+  if (k === 'lastMonth') {
+    start.value = ymd(new Date(y, m - 1, 1));
+    end.value = ymd(new Date(y, m, 0));
+    return;
+  }
+  start.value = `${y}-01-01`;
+  end.value = `${y}-12-31`;
+}
+
 function applyTypeRange(k: string) {
   const [a, b] = rangeOf(k);
   start.value = a;
@@ -352,9 +400,29 @@ async function loadDefaultModel() {
   }
 }
 
+const statCards = computed(() => {
+  const d: any = digest.value || {};
+  return [
+    { label: '记录', value: `${d.records ?? 0} 条` },
+    { label: '工时', value: `${d.hours ?? d.actualHours ?? 0}h` },
+    { label: '未关闭问题', value: `${d.issues?.open ?? 0} 条` },
+    { label: '学习', value: `${d.study?.hours ?? 0}h` },
+    { label: '计划完成', value: `${d.plans?.done ?? 0}/${d.plans?.total ?? 0}` },
+    { label: '项目数', value: `${(d.topProjects || []).length || 0}` },
+  ];
+});
+
 onMounted(() => {
   void loadDefaultModel();
 });
+
+const typeLabel = computed(() => types.find((t) => t.key === type.value)?.label || '');
+
+const RIGHT_TABS = computed(() => [
+  { key: 'steps', label: '执行过程', icon: '⚡' },
+  { key: 'result', label: activeMode.value === 'wecom' ? '企微周报' : '报告预览', icon: '📄' },
+  { key: 'history', label: '历史记录', icon: '🕘' },
+]);
 
 const types = [
   { key: 'weekly', label: '周报' },
@@ -582,7 +650,7 @@ async function generate() {
             period: d.period,
             markdown: d.content,
             aiUsed: d.aiUsed,
-            digest: d.brief || {},
+            digest: d.digest || d.brief || {},
           };
           pptOut.value = d.output || null;
           rightTab.value = 'result';
@@ -619,7 +687,7 @@ async function generate() {
           period: d.period,
           markdown: d.content,
           aiUsed: d.aiUsed,
-          digest: d.brief || {},
+          digest: d.digest || d.brief || {},
         };
         editMd.value = d.content || '';
         previewFmt.value = format.value;
@@ -736,15 +804,23 @@ onMounted(() => {
     <!-- 左侧配置 -->
     <div class="w-[360px] shrink-0 space-y-3">
       <div class="rounded-lg border bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
-        <h3 class="mb-3 text-sm font-medium">生成设置</h3>
+        <div class="mb-4 flex items-center gap-2">
+          <span class="flex h-6 w-6 items-center justify-center rounded-md bg-primary/10 text-[13px] text-primary">✦</span>
+          <h3 class="text-sm font-semibold">生成设置</h3>
+          <span class="ml-auto rounded-full bg-primary/10 px-2 py-0.5 text-[11px] text-primary">{{ typeLabel }}</span>
+        </div>
 
         <label class="mb-1 block text-xs text-gray-500">报告类型</label>
-        <div class="mb-3 flex items-stretch gap-1">
+        <div class="mb-3 grid grid-cols-4 gap-1 rounded-lg bg-gray-100 p-1 dark:bg-gray-800">
           <button
             v-for="t in types"
             :key="t.key"
-            class="flex-1 rounded px-1 py-1.5 text-xs"
-            :class="type === t.key ? 'bg-primary text-white' : 'border dark:border-gray-600'"
+            class="rounded-md px-1 py-1.5 text-xs transition"
+            :class="
+              type === t.key
+                ? 'bg-white font-medium text-primary shadow-sm dark:bg-gray-700 dark:text-blue-300'
+                : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
+            "
             @click="type = t.key"
           >
             {{ t.label }}
@@ -770,9 +846,19 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="mt-1 text-[11px] text-gray-400">
-          区间：{{ start }} ~ {{ end }}
-          <span v-if="type === '述职' || type === 'yearly'" class="ml-1 text-amber-600">整年，不跨年</span>
+        <div class="mt-1 flex items-center gap-1 text-[11px] text-gray-400">
+          <span>区间：{{ start }} ~ {{ end }}</span>
+          <span v-if="type === '述职' || type === 'yearly'" class="text-amber-600">整年</span>
+        </div>
+        <div class="mt-2 flex flex-wrap gap-1">
+          <button
+            v-for="q in QUICK_RANGES"
+            :key="q.key"
+            class="rounded-full border px-2 py-0.5 text-[11px] text-gray-500 transition hover:border-primary hover:bg-primary/5 hover:text-primary dark:border-gray-600 dark:text-gray-400"
+            @click="applyQuick(q.key)"
+          >
+            {{ q.label }}
+          </button>
         </div>
 
         <div class="mt-3 overflow-hidden rounded-md border dark:border-gray-700">
@@ -847,12 +933,16 @@ onMounted(() => {
         </template>
 
         <label class="mb-1 mt-3 block text-xs text-gray-500">生成格式</label>
-        <div class="flex flex-wrap gap-1">
+        <div class="grid grid-cols-4 gap-1 rounded-lg bg-gray-100 p-1 dark:bg-gray-800">
           <button
             v-for="f in FORMATS"
             :key="f.value"
-            class="rounded border px-2 py-1 text-xs"
-            :class="format === f.value ? 'border-primary bg-primary/10 text-primary' : 'dark:border-gray-600'"
+            class="rounded-md px-1 py-1.5 text-xs transition"
+            :class="
+              format === f.value
+                ? 'bg-white font-medium text-primary shadow-sm dark:bg-gray-700 dark:text-blue-300'
+                : 'text-gray-500 hover:text-gray-700 dark:text-gray-400'
+            "
             @click="format = f.value as any"
           >
             {{ f.label }}
@@ -861,22 +951,33 @@ onMounted(() => {
         <div class="mt-1 text-[11px] text-gray-400">
           {{ format === 'md' ? '只在页面展示，不自动导出文件' : '生成完成后自动下载该格式文件' }}
         </div>
-        <label class="mt-2 flex cursor-pointer items-center gap-1 text-[11px] text-gray-500">
-          <input v-model="think" type="checkbox" class="h-3 w-3" />
-          深度思考（较慢，会展示模型思考过程）
-        </label>
+        <button type="button" class="mt-3 flex w-full items-center gap-2 text-left" @click="think = !think">
+          <span
+            class="relative h-4 w-8 shrink-0 rounded-full transition-colors"
+            :class="think ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'"
+          >
+            <span
+              class="absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all"
+              :class="think ? 'left-[18px]' : 'left-0.5'"
+            ></span>
+          </span>
+          <span class="text-[11px]" :class="think ? 'text-primary' : 'text-gray-500'">
+            深度思考 <span class="text-gray-400">（较慢，会展示模型思考过程）</span>
+          </span>
+        </button>
 
         <button
-          class="mt-3 w-full rounded bg-primary px-4 py-2 text-sm text-white disabled:opacity-50"
+          class="mt-4 flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm shadow-blue-600/20 transition hover:from-blue-700 hover:to-indigo-700 disabled:opacity-60"
           :disabled="loading"
           @click="generate"
         >
-          {{ loading ? '生成中…（AI 约需 10-30 秒）' : '生成报告' }}
+          <span v-if="loading" class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/40 border-t-white"></span>
+          {{ loading ? '生成中…（约 10-30 秒）' : '生成报告' }}
         </button>
 
 
         <button
-          class="mt-2 flex w-full items-center justify-center gap-1 rounded border border-primary px-4 py-2 text-sm text-primary disabled:opacity-50 dark:border-blue-500"
+          class="mt-2 flex w-full items-center justify-center gap-1 rounded-lg border border-primary/60 px-4 py-2 text-sm text-primary transition hover:bg-primary/5 disabled:opacity-50 dark:border-blue-500"
           :disabled="weeklyLoading"
           @click="genWeekly"
         >
@@ -920,24 +1021,23 @@ onMounted(() => {
         </div>
       </div>
 
-      <div
-        v-if="result"
-        class="rounded-lg border bg-white p-4 text-xs dark:border-gray-700 dark:bg-gray-900"
-      >
-        <div class="mb-2 text-sm font-medium">数据摘要</div>
-        <div class="space-y-1 text-gray-500">
-          <div>区间：{{ result.period }}</div>
-          <div>记录：{{ digest.records }} 条</div>
-          <div>工时：{{ digest.actualHours }}h</div>
-          <div>问题：新增 {{ digest.issues?.total }}，未关闭 {{ digest.issues?.open }}</div>
-          <div>学习：{{ digest.study?.hours }}h</div>
-          <div>计划：{{ digest.plans?.done }}/{{ digest.plans?.total }} 完成</div>
-          <div class="pt-1">
-            来源：<span :class="result.aiUsed ? 'text-green-600' : 'text-orange-500'">
-              {{ result.aiUsed ? 'AI 撰写' : '数据模板' }}
-            </span>
+      <div v-if="result" class="rounded-lg border bg-white p-3 dark:border-gray-700 dark:bg-gray-900">
+        <div class="mb-2 flex items-center justify-between">
+          <span class="text-sm font-medium">数据摘要</span>
+          <span
+            class="rounded-full px-2 py-0.5 text-[11px]"
+            :class="result.aiUsed ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'"
+          >
+            {{ result.aiUsed ? 'AI 撰写' : '数据模板' }}
+          </span>
+        </div>
+        <div class="grid grid-cols-2 gap-1.5">
+          <div v-for="c in statCards" :key="c.label" class="rounded-md bg-gray-50 px-2 py-1.5 dark:bg-gray-800">
+            <div class="text-[10px] text-gray-400">{{ c.label }}</div>
+            <div class="text-xs font-semibold text-gray-700 dark:text-gray-200">{{ c.value }}</div>
           </div>
         </div>
+        <div class="mt-2 text-[11px] text-gray-400">区间：{{ result.period }}</div>
       </div>
     </div>
 
@@ -945,28 +1045,21 @@ onMounted(() => {
     <!-- 右侧预览 -->
     <div class="flex min-w-0 flex-1 flex-col rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
       <div class="flex flex-wrap items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
-        <div class="flex overflow-hidden rounded-lg border text-xs dark:border-gray-600">
+        <div class="flex items-center gap-1 rounded-lg bg-gray-100 p-1 text-xs dark:bg-gray-800">
           <button
-            class="px-3 py-1.5"
-            :class="rightTab === 'steps' ? 'bg-primary text-white' : 'text-gray-500 hover:bg-gray-50 dark:hover:bg-gray-800'"
-            @click="rightTab = 'steps'"
+            v-for="tab in RIGHT_TABS"
+            :key="tab.key"
+            class="flex items-center gap-1 rounded-md px-3 py-1.5 transition"
+            :class="
+              rightTab === tab.key
+                ? 'bg-white font-medium text-primary shadow-sm dark:bg-gray-700 dark:text-blue-300'
+                : 'text-gray-500 hover:text-gray-700 dark:text-gray-400'
+            "
+            @click="rightTab = tab.key as any"
           >
-            执行过程
-            <span v-if="stepsRunning" class="ml-1 animate-pulse">●</span>
-          </button>
-          <button
-            class="px-3 py-1.5"
-            :class="rightTab === 'result' ? 'bg-primary text-white' : 'text-gray-500 hover:bg-gray-50 dark:hover:bg-gray-800'"
-            @click="rightTab = 'result'"
-          >
-            {{ activeMode === 'wecom' ? '企微周报' : '报告预览' }}
-          </button>
-          <button
-            class="px-3 py-1.5"
-            :class="rightTab === 'history' ? 'bg-primary text-white' : 'text-gray-500 hover:bg-gray-50 dark:hover:bg-gray-800'"
-            @click="rightTab = 'history'"
-          >
-            历史记录
+            <span class="text-[11px]">{{ tab.icon }}</span>
+            {{ tab.label }}
+            <span v-if="tab.key === 'steps' && stepsRunning" class="animate-pulse text-[10px] text-blue-500">●</span>
           </button>
         </div>
         <span v-if="rightTab === 'result' && activeMode === 'report' && result" class="text-xs text-gray-400">{{ result.period }}</span>
@@ -1063,8 +1156,12 @@ onMounted(() => {
               </div>
             </div>
 
-            <div v-if="!stepsShown.length" class="py-8 text-center text-[11px] text-gray-400">
-              {{ activeMode === 'wecom' ? '点左侧「企微周报」开始生成' : '选好类型和时间范围，点「生成报告」' }}
+            <div v-if="!stepsShown.length" class="flex flex-col items-center gap-2 py-14 text-center">
+              <div class="flex h-10 w-10 items-center justify-center rounded-full bg-gray-100 text-lg dark:bg-gray-700">⚡</div>
+              <div class="text-xs text-gray-500">
+                {{ activeMode === 'wecom' ? '点左侧「企微周报」开始生成' : '选好类型和时间范围，点「生成报告」' }}
+              </div>
+              <div class="text-[11px] text-gray-400">生成过程中，这里会实时显示每一步：提示词全文、数据、模型思考、用量</div>
             </div>
           </div>
         </div>
@@ -1144,18 +1241,27 @@ onMounted(() => {
             class="h-[60vh] w-full resize-y rounded border p-3 font-mono text-[13px] leading-6 dark:border-gray-600 dark:bg-gray-800"
             @input="applyEdit"
           ></textarea>
-          <MdPreview v-else :model-value="result?.markdown || ''" preview-theme="github" class="report-body" />
+          <MdPreview
+            v-else
+            :model-value="result?.markdown || ''"
+            preview-theme="github"
+            class="report-body prose-doc"
+          />
         </template>
 
         <!-- 历史记录 -->
         <div v-if="rightTab === 'history'" class="space-y-3">
           <div class="flex flex-wrap items-center gap-2">
-            <div class="flex overflow-hidden rounded-lg border text-xs dark:border-gray-600">
+            <div class="flex items-center gap-1 rounded-lg bg-gray-100 p-1 text-xs dark:bg-gray-800">
               <button
                 v-for="m in HIST_MODES"
                 :key="m.value"
-                class="px-2.5 py-1"
-                :class="histMode === m.value ? 'bg-primary text-white' : 'text-gray-500 hover:bg-gray-50 dark:hover:bg-gray-800'"
+                class="rounded-md px-2.5 py-1 transition"
+                :class="
+                  histMode === m.value
+                    ? 'bg-white font-medium text-primary shadow-sm dark:bg-gray-700 dark:text-blue-300'
+                    : 'text-gray-500 hover:text-gray-700 dark:text-gray-400'
+                "
                 @click="histMode = m.value; loadHistory(true)"
               >
                 {{ m.label }}
@@ -1236,6 +1342,7 @@ onMounted(() => {
       </div>
     </div>
   </div>
+
 </template>
 
 <style scoped>
@@ -1268,5 +1375,78 @@ onMounted(() => {
 .report-body :deep(li) {
   margin: 3px 0;
   line-height: 1.8;
+}
+
+.prose-doc {
+  max-width: 860px;
+  line-height: 1.85;
+  font-size: 13.5px;
+}
+.prose-doc :deep(h1) {
+  margin: 18px 0 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--el-border-color-lighter, #eeeef2);
+  font-size: 20px;
+  font-weight: 650;
+}
+.prose-doc :deep(h2) {
+  margin: 22px 0 8px;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--el-color-primary, #4f6ef7);
+}
+.prose-doc :deep(h3) {
+  margin: 16px 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.prose-doc :deep(p) {
+  margin: 8px 0;
+}
+.prose-doc :deep(p),
+.prose-doc :deep(li),
+.prose-doc :deep(td) {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+.prose-doc :deep(strong) {
+  color: var(--el-text-color-primary, #111827);
+}
+.prose-doc :deep(ul),
+.prose-doc :deep(ol) {
+  margin: 6px 0 10px;
+  padding-left: 20px;
+}
+.prose-doc :deep(li) {
+  margin: 4px 0;
+}
+.prose-doc :deep(blockquote) {
+  margin: 10px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--el-color-primary-light-5, #a9b6ff);
+  border-radius: 0 6px 6px 0;
+  background: var(--el-color-primary-light-9, #f5f7ff);
+  color: var(--el-text-color-regular, #4b5563);
+}
+.prose-doc :deep(table) {
+  width: 100%;
+  margin: 12px 0;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.prose-doc :deep(th),
+.prose-doc :deep(td) {
+  padding: 6px 10px;
+  border: 1px solid var(--el-border-color-lighter, #eeeef2);
+}
+.prose-doc :deep(th) {
+  background: var(--el-fill-color-light, #f7f8fa);
+  font-weight: 600;
+}
+.prose-doc :deep(code) {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--el-fill-color, #f2f3f5);
+  font-size: 12px;
 }
 </style>

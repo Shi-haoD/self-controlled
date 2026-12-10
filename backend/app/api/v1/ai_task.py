@@ -266,7 +266,7 @@ def _prompt_excludes(prompt: str, words: tuple) -> bool:
         return False
     for w in words:
         for p in _NEG_WORDS:
-            if re.search(re.escape(p) + r"[^\n。；;，,]{0,10}" + re.escape(w), prompt):
+            if re.search(re.escape(p) + r"[^\n。；;，,]{0,6}" + re.escape(w), prompt):
                 return True
         if re.search(re.escape(w) + r"[^\n。；;，,]{0,6}(不写|不要|忽略|排除|剔除)", prompt):
             return True
@@ -478,7 +478,7 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
             f"{digest.get('records', 0)} 条记录 · {digest.get('actualHours', 0)}h · "
             f"{len(digest.get('topProjects') or digest.get('projects') or [])} 个项目",
         )
-        _finish(tid, period=digest.get("period", ""), brief={
+        _finish(tid, period=digest.get("period", ""), digest=digest, brief={
             "records": digest.get("records", 0),
             "hours": digest.get("actualHours", 0),
         })
@@ -1464,6 +1464,7 @@ async def task_get(tid: str, current_user: User = Depends(get_current_user)):
             "aiModel": t.get("aiModel") or "",
             "error": t["error"],
             "brief": t["brief"],
+            "digest": t.get("digest") or {},
             "promptKey": t.get("promptKey") or "",
             "promptSource": t.get("promptSource") or "",
             "promptChars": t.get("promptChars") or 0,
