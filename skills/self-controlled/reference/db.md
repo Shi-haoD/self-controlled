@@ -2,12 +2,12 @@
 
 > 自动生成。主键统一 `id`（自增）；时间字段多为 `create_time/update_time`。
 
-共 41 张表。
+共 43 张表。
 
 ## `ai_provider` — AiProvider
 
 - 定义：`backend/app/models/ai.py`
-- 字段：`id`、`name`、`base_url`、`api_key`、`protocol`、`model`、`enabled`、`is_default`、`remark`、`create_time`、`update_time`
+- 字段：`id`、`name`、`base_url`、`api_key`、`protocol`、`model`、`enabled`、`is_default`、`remark`、`models_json`、`models_preset`、`create_time`、`update_time`
 
 ## `ai_config` — AiConfig
 
@@ -42,7 +42,7 @@
 ## `biz_daily` — BizDaily
 
 - 定义：`backend/app/models/biz.py`
-- 字段：`id`、`user_id`、`user_name`、`work_date`、`project`、`content`、`start_time`、`difficulty`、`urgency`、`plan_hours`、`work_type`、`actual_hours`、`diff_hours`、`file_note` …（共 20 列）
+- 字段：`id`、`user_id`、`user_name`、`work_date`、`project`、`content`、`start_time`、`difficulty`、`urgency`、`plan_hours`、`work_type`、`actual_hours`、`diff_hours`、`file_note` …（共 21 列）
 
 ## `biz_maintain` — BizMaintain
 
@@ -107,7 +107,7 @@
 ## `biz_ppt_doc` — BizPptDoc
 
 - 定义：`backend/app/models/biz.py`
-- 字段：`id`、`name`、`slides`、`slide_count`、`cover_color`、`template_id`、`source`、`username`、`create_time`、`update_time`
+- 字段：`id`、`name`、`slides`、`slide_count`、`cover_color`、`template_id`、`source`、`file_url`、`task_id`、`username`、`create_time`、`update_time`
 
 ## `biz_project_info` — BizProjectInfo
 
@@ -117,7 +117,7 @@
 ## `biz_ledger` — BizLedger
 
 - 定义：`backend/app/models/biz.py`
-- 字段：`id`、`record_date`、`project`、`title`、`category`、`priority`、`status`、`source`、`owner`、`owners`、`owner_names`、`expect_date`、`detail`、`create_time` …（共 15 列）
+- 字段：`id`、`record_date`、`project`、`title`、`category`、`priority`、`status`、`created_by`、`created_by_name`、`source`、`owner`、`owners`、`owner_names`、`expect_date` …（共 17 列）
 
 ## `biz_proj_link` — BizProjLink
 
@@ -133,6 +133,16 @@
 
 - 定义：`backend/app/models/biz.py`
 - 字段：`id`、`key`、`name`、`content`、`create_time`、`update_time`
+
+## `biz_leave_quota` — BizLeaveQuota
+
+- 定义：`backend/app/models/biz.py`
+- 字段：`id`、`username`、`year`、`annual_hours`、`welfare_hours`、`comp_hours`、`remark`、`create_time`、`update_time`
+
+## `biz_ai_task` — BizAiTask
+
+- 定义：`backend/app/models/biz.py`
+- 字段：`id`、`task_id`、`user_id`、`username`、`mode`、`kind`、`format`、`status`、`period`、`title`、`content`、`thinking`、`steps`、`brief` …（共 27 列）
 
 ## `sys_department` — Department
 
@@ -197,7 +207,7 @@
 ## `sys_user` — User
 
 - 定义：`backend/app/models/user.py`
-- 字段：`id`、`username`、`password`、`real_name`、`email`、`phone`、`dept_id`、`position`、`role_id`、`status`、`last_login`、`create_time`、`update_time`
+- 字段：`id`、`username`、`password`、`real_name`、`email`、`phone`、`dept_id`、`position`、`role_id`、`status`、`must_change_password`、`last_login`、`create_time`、`update_time`
 
 ## `sys_role` — Role
 

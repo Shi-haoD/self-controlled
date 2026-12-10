@@ -14,6 +14,7 @@
 | GET | `/api/v1/auth/codes` |
 | GET | `/api/v1/auth/ping` |
 | POST | `/api/v1/auth/logout` |
+| POST | `/api/v1/auth/change-password` |
 | POST | `/api/v1/auth/reset-admin-password` |
 | POST | `/api/v1/auth/refresh` |
 
@@ -91,12 +92,14 @@
 | POST | `/api/v1/biz/dict-items` |
 | PUT | `/api/v1/biz/dict-items/{item_id}` |
 | DELETE | `/api/v1/biz/dict-items/{item_id}` |
+| POST | `/api/v1/biz/daily/upload` |
 | GET | `/api/v1/biz/options` |
 | GET | `/api/v1/biz/stats/work` |
 | GET | `/api/v1/biz/stats/overview` |
 | GET | `/api/v1/biz/stats/plan` |
 | GET | `/api/v1/admin/menus/tree` |
 | POST | `/api/v1/admin/users/{user_id}/password` |
+| POST | `/api/v1/admin/users/{user_id}/reset-password` |
 | GET | `/api/v1/admin/permissions/tree` |
 | GET | `/api/v1/admin/roles/{role_id}/permissions` |
 | PUT | `/api/v1/admin/roles/{role_id}/permissions` |
@@ -104,6 +107,13 @@
 | GET | `/api/v1/admin/depts/tree` |
 | GET | `/api/v1/admin/roles/{role_id}/users` |
 | GET | `/api/v1/admin/depts/{dept_id}/users` |
+
+## `/api/v1/report`（`export.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/report/export/templates` |
+| POST | `/api/v1/report/export` |
 
 ## `/api/v1/report`（`report.py`）
 
@@ -125,13 +135,7 @@
 | GET | `/api/v1/report/prompts` |
 | POST | `/api/v1/report/task/start` |
 | GET | `/api/v1/report/task/{tid}` |
-
-## `/api/v1/report`（`export.py`）
-
-| 方法 | 路径 |
-| --- | --- |
-| GET | `/api/v1/report/export/templates` |
-| POST | `/api/v1/report/export` |
+| GET | `/api/v1/report/tasks/history` |
 
 ## `/api/v1/ppt`（`ppt.py`）
 
@@ -141,6 +145,10 @@
 | GET | `/api/v1/ppt/{tid}/structure` |
 | POST | `/api/v1/ppt/{tid}/reanalyze` |
 | GET | `/api/v1/ppt/{tid}/download` |
+| GET | `/api/v1/ppt/{tid}/pptslides` |
+| GET | `/api/v1/ppt/{tid}/slides` |
+| GET | `/api/v1/ppt/doc/{doc_id}/slides` |
+| GET | `/api/v1/ppt/doc/{doc_id}/file` |
 | GET | `/api/v1/ppt/gen/{tid}/file` |
 
 ## `/api/v1/calendar`（`calendar.py`）
@@ -154,6 +162,7 @@
 | GET | `/api/v1/calendar/reminders/due` |
 | POST | `/api/v1/calendar/reminders/{eid}/ack` |
 | GET | `/api/v1/calendar/reminders/upcoming` |
+| PUT | `/api/v1/calendar/leaves` |
 
 ## `/api/v1/mindmap`（`mindmap.py`）
 
@@ -202,6 +211,7 @@
 | GET | `/api/v1/custom/conns/{cid}/tables` |
 | GET | `/api/v1/custom/conns/{cid}/preview` |
 | GET | `/api/v1/custom/conns/{cid}/columns` |
+| GET | `/api/v1/custom/conns/{cid}/distinct` |
 | POST | `/api/v1/custom/conns/{cid}/query` |
 | POST | `/api/v1/custom/upload` |
 
@@ -217,6 +227,7 @@
 | POST | `/api/v1/ai/automation/jobs/{jid}/run` |
 | GET | `/api/v1/ai/automation/logs` |
 | GET | `/api/v1/ai/automation/rest-days` |
+| POST | `/api/v1/ai/automation/rest-days/seed` |
 | POST | `/api/v1/ai/automation/rest-days` |
 | DELETE | `/api/v1/ai/automation/rest-days/{rid}` |
 
@@ -242,6 +253,11 @@
 | POST | `/api/v1/apikey/test-raw` |
 | POST | `/api/v1/apikey/keys/{kid}/models` |
 | GET | `/api/v1/apikey/keys/audit` |
+| GET | `/api/v1/apikey/providers` |
+| GET | `/api/v1/apikey/providers/default` |
+| PUT | `/api/v1/apikey/providers/{pid}` |
+| POST | `/api/v1/apikey/providers/{pid}/models` |
+| POST | `/api/v1/apikey/providers/{pid}/test` |
 
 ## `/api/v1/project`（`project_info.py`）
 

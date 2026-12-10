@@ -92,7 +92,8 @@ docker exec -it self_postgres psql -U admin -d self_controlled
 
 ```bash
 python scripts/gen_skill_docs.py
-# {"api_routes": 154, "tables": 41, "pages": 32}
+# {"api_routes": 170, "tables": 43, "pages": 33, "datasets": 7, "perm_modules": 34, "mcp_tools": 9}
+python scripts/gen_skill_docs.py --check   # 文档与代码不一致时 exit 2
 ```
 
 ## 数据模型速查（最常用的几张）
@@ -177,24 +178,39 @@ docker exec self_postgres psql -U admin -d self_controlled -c "select work_date,
 
 ## 参考文档（自动生成，改动后重跑脚本）
 
-- [`reference/api.md`](reference/api.md) —— 154 个接口
-- [`reference/db.md`](reference/db.md) —— 41 张表
-- [`reference/frontend.md`](reference/frontend.md) —— 32 个页面
+- [`reference/api.md`](reference/api.md) —— 170 个接口
+- [`reference/db.md`](reference/db.md) —— 43 张表
+- [`reference/frontend.md`](reference/frontend.md) —— 33 个页面
+- [`reference/datasets.md`](reference/datasets.md) —— 7 个内置数据集（AI 报告 / PPT / MCP 共用口径）
+- [`reference/perms.md`](reference/perms.md) —— 34 个权限模块及动作
+- [`reference/mcp-tools.md`](reference/mcp-tools.md) —— MCP 9 个工具与安全默认值
 
 ## 配套 MCP Server
 
-`tools/mcp-self-controlled/server.py`（纯标准库，Python 3.8+，无第三方依赖）提供：
+`tools/mcp-self-controlled/server.py`（v2.0.0，纯标准库，Python 3.8+，无第三方依赖）。
 
-| 工具 | 说明 |
-| --- | --- |
-| `project_overview` | 仓库结构 + 文档索引 + 常用命令 |
-| `list_tables` | 列出数据库所有表及行数 |
-| `describe_table` | 查某张表的字段、类型、注释 |
-| `query` | 执行只读 SQL（拒绝写操作），返回 CSV 结果 |
-| `api_routes` | 列出后端接口 |
-| `tail_logs` | 看后端最近日志 |
+### 设计原则
 
-接入 Claude/其它 MCP 客户端：
+1. **业务数据不做裸 SQL**：数据集/历史/概览走应用 API（`SC_API_BASE` + `SC_API_TOKEN`），鉴权与数据域交给后端，不在 MCP 里重写口径。
+2. **SQL 只是兜底**：`query_readonly` 默认关闭，开了也必须用只读库角色 `mcp_ro`，单条语句、关键字黑名单、敏感表/列拒绝、行数封顶。
+3. **传输按 MCP 规范**：stdio 默认**换行分隔 JSON**（JSONL）；`SC_TRANSPORT=frame` 才是旧式 `Content-Length` 分帧。
+4. **每次调用留痕**：审计写 `~/.sc-mcp/audit.jsonl`，参数只记 sha1 前 12 位。
+
+### 工具
+
+| 工具 | 需要什么 | 说明 |
+| --- | --- | --- |
+| `project_overview` | 无 | 仓库结构、文档索引、常用命令 |
+| `list_tables` | 只读库 | 表清单 + 估算行数（敏感表隐藏） |
+| `describe_table` | 只读库 | 字段/类型/中文注释（敏感列隐藏） |
+| `list_datasets` | `SC_API_TOKEN` | 7 个内置数据集元数据 |
+| `preview_dataset` | `SC_API_TOKEN` | 按 code/时间范围取数据集样本（走 `/dataset/preview`） |
+| `report_history` | `SC_API_TOKEN` | AI 报告 / 企微周报 / PPT 生成历史 |
+| `query_readonly` | `SC_ALLOW_QUERY=1` + 只读库 | 只读 SQL，最多 200 行（上限 500） |
+| `api_routes` | 无 | 后端接口清单 |
+| `tail_logs` | `SC_ALLOW_LOGS=1` | 后端最近的日志（自动脱敏 sk-/ark-/Bearer/password） |
+
+### 接入示例
 
 ```json
 {
@@ -203,41 +219,68 @@ docker exec self_postgres psql -U admin -d self_controlled -c "select work_date,
       "command": "python",
       "args": ["C:/gitHub/self-controlled/tools/mcp-self-controlled/server.py"],
       "env": {
+        "SC_API_BASE": "http://your-server:8000",
+        "SC_API_TOKEN": "<登录后拿到的 accessToken>",
         "SC_SSH_HOST": "your-server-ip",
         "SC_SSH_USER": "ubuntu",
         "SC_SSH_KEY": "C:/path/to/key.pem",
-        "SC_DOCKER": "sudo docker"
+        "SC_DOCKER": "sudo docker",
+        "SC_PG_USER": "mcp_ro",
+        "SC_PG_PASSWORD": "<只读角色密码>"
       }
     }
   }
 }
 ```
 
-环境变量说明：
+### 环境变量
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `SC_REPO` | 脚本上两级 | 仓库根目录 |
-| `SC_SSH_HOST` / `SC_SSH_USER` / `SC_SSH_KEY` / `SC_SSH_PORT` | 空 / ubuntu / 空 / 22 | 设置后走 SSH 远程执行 docker |
-| `SC_DOCKER` | `sudo docker` | 远程需要 sudo 时保持默认；本机可设为 `docker` |
+| `SC_TRANSPORT` | `jsonl` | 生产/客户端用默认；`frame` 只给旧脚本 |
+| `SC_API_BASE` / `SC_API_TOKEN` | 空 | 应用 API 地址与访问令牌（数据集/历史工具需要） |
+| `SC_SSH_HOST` / `SC_SSH_USER` / `SC_SSH_KEY` / `SC_SSH_PORT` | 空 / ubuntu / 空 / 22 | 设置后远程执行 docker |
+| `SC_DOCKER` | `sudo docker` | 远程需要 sudo 时保持默认 |
 | `SC_PG_CONT` / `SC_BE_CONT` | `self_postgres` / `self_backend` | 容器名 |
-| `SC_DB` / `SC_PG_USER` | `self_controlled` / `admin` | 库名 / 用户 |
-| `SC_PSQL_DSN` | 空 | 设了就用本机 `psql` 直连，不用 docker |
-| `SC_TRANSPORT` | `frame` | 设 `jsonl` 用逐行 JSON 传输（调试方便） |
+| `SC_DB` / `SC_PG_USER` / `SC_PG_PASSWORD` | `self_controlled` / `mcp_ro` / 空 | 只读角色，**不要**用 `admin` |
+| `SC_ALLOW_QUERY` / `SC_ALLOW_LOGS` | 关闭 | 显式开启 SQL / 日志工具 |
+| `SC_MAX_ROWS` | 200（上限 500） | `query_readonly` 行数封顶 |
+| `SC_AUDIT_FILE` | `~/.sc-mcp/audit.jsonl` | 审计日志 |
 
-自测（不需要客户端）：
+只读角色建法（服务器执行一次）：
+
+```sql
+CREATE ROLE mcp_ro LOGIN PASSWORD '<强密码>';
+GRANT CONNECT ON DATABASE self_controlled TO mcp_ro;
+GRANT USAGE ON SCHEMA public TO mcp_ro;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO mcp_ro;
+-- 再逐表 REVOKE 敏感表：ai_provider / ai_api_key / ai_config / ai_key_audit / sys_user / sys_user_role / biz_conn
+```
+
+### 自测
 
 ```bash
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | \
-  SC_TRANSPORT=jsonl python tools/mcp-self-controlled/server.py
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | python tools/mcp-self-controlled/server.py
 ```
 
-已有实测输出示例：`query` 返回
+## 数据口径（做分析前必看）
 
-```
-columns: work_date, project, actual_hours
-rows:    2026-12-01 / 政策法规库（2026） / 2
-         2026-12-01 / self-controlled学习项目开发-python+vue3+psql / 2
-```
+| 口径 | 规则 | 代码位置 |
+| --- | --- | --- |
+| 1 天 | **8 小时**（`rest_hours/8`、`actual_hours/8`），展示保留 1 位小数 | 全站约定 |
+| 休息行 | `rest_hours > 0 且 content 为空` → `project/work_type/difficulty/urgency` 必须 NULL；统计工时要排除 | `crud-page`、`export_csv` |
+| 「本期工作天数」 | 该期 `actual_hours` 之和 ÷ 8 | `report.py` analytics |
+| 「本期休息天数」 | 该期 `rest_hours` 之和 ÷ 8 | 同上 |
+| 项目排序 | 一律 `project_order_key()`：`(sort_order IS NULL) OR sort_order = 0` → `sort_order` → `id` | `backend/app/api/v1/biz.py` |
+| 假期额度 | 年假/福利假按年（1 月 1 日重置）、调休按「加班累计 + 手动调整 − 已用」，单位天（最小 0.5） | `calendar.py` `_leave_summary` |
+| 数据域 | 当前用 `username == "admin"` 判定管理员，非管理员只看自己的记录；`sys_role.data_scope` **尚未实现** | `dataset.py _scope()` |
+| 记录数 | 工时统计排除休息行；`biz_daily` 总量包含休息行 | 各接口分别说明 |
 
-`describe_table("biz_daily")` 会带出 `user_id → 填报人`、`work_date → 日期` 等中文注释。
+## AI 相关模块的边界（重要）
+
+- **AI 报告 / 企微周报 / PPT 生成**都在后端进程内完成（`ai_task.py` 任务 + 步骤），不是 MCP 客户端。
+- 想让模型「调用工具」需要先给 `ai_client.build_request/parse_response` 加 `tools`/`tool_calls` 支持；当前没有，所以**不要**在页面里宣称「工具调用」。
+- 页面上的「AI 执行过程」来自 `_step()` 上报（提示词全文、数据摘要、token、耗时、思考），这就是当前可观测性的全部。
+- 新增数据源优先走 `dataset.py` 的 `DATASETS`，AI 报告、PPT、MCP `preview_dataset` 会自动共用。

@@ -3,7 +3,7 @@
 > 自动生成。菜单由**静态路由**驱动（`accessMode = frontend`），不是后端 `sys_menu`。
 > `hideInMenu: true` 的页面只能通过链接/跳转访问。
 
-共 32 个页面。
+共 33 个页面。
 
 | 模块 | 路径 | 菜单名 | 组件 | 隐藏 |
 | --- | --- | --- | --- | --- |
@@ -13,6 +13,7 @@
 | custom | `/custom/screen/edit/:id` | 大屏编辑器 | `custom/screen/editor.vue` | 是 |
 | custom | `/custom/report/edit/:id` | 报表编辑器 | `custom/report/editor.vue` | 是 |
 | custom | `/custom/view/:id` | 自定义页面预览 | `custom/view/index.vue` | 是 |
+| learn | `/learn/overview` | 本项目概览 | `learn/overview/index.vue` |  |
 | learn | `/learn/docs` | 学习资料 | `learn/docs/index.vue` |  |
 | report | `/report/board` | 数据看板 | `report/board/index.vue` |  |
 | report | `/report/mindmap` | 思维导图 | `report/mindmap/index.vue` |  |
