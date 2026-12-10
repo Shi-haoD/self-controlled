@@ -138,6 +138,38 @@ function toggleStep(key: string) {
   openStep.value = { ...openStep.value, [key]: !openStep.value[key] };
 }
 
+/** 折叠时的单行预览：取详情第一行，最多 48 字 */
+function stepPreview(detail: any) {
+  const t = String(detail || '').replace(/\s+/g, ' ').trim();
+  return t.length > 48 ? t.slice(0, 48) + '…' : t;
+}
+/** 详情字数（提示词/数据很长，给个量级提示） */
+function detailLen(detail: any) {
+  const n = String(detail || '').length;
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k 字` : `${n} 字`;
+}
+function allStepsOpen() {
+  const keys = stepsShown.value.map((_: any, i: number) => stepKeyPrefix.value + i);
+  const anyClosed = keys.some((k: string) => !openStep.value[k]);
+  const next: Record<string, boolean> = {};
+  keys.forEach((k: string) => (next[k] = anyClosed));
+  openStep.value = next;
+}
+async function copyText(t: string, tip = '已复制') {
+  try {
+    await navigator.clipboard.writeText(String(t || ''));
+    message.success(tip);
+  } catch {
+    message.warning('复制失败，请手动选中复制');
+  }
+}
+function copySteps() {
+  const lines = stepsShown.value.map(
+    (s: any) => `[${s.at || ''}] ${s.text || ''}${s.detail ? '\n' + String(s.detail) : ''}`,
+  );
+  copyText(lines.join('\n\n'), '执行过程已复制');
+}
+
 const stepIcon = (s: string) =>
   s === 'error' ? '✕' : s === 'warn' ? '!' : s === 'run' ? '◐' : '✓';
 const stepClass = (s: string) =>
@@ -957,34 +989,61 @@ onMounted(() => {
 
       <div class="min-h-0 flex-1 overflow-auto p-5">
         <!-- 执行过程 -->
-        <div v-if="rightTab === 'steps'" class="rounded-xl border bg-gray-50/70 p-3 dark:border-gray-700 dark:bg-gray-800/40">
-          <div class="mb-2 flex items-center gap-2 text-xs font-medium text-gray-500">
-            <span>{{ activeMode === 'wecom' ? '企微周报执行过程' : 'AI 执行过程' }}</span>
-            <span v-if="stepsRunning" class="animate-pulse text-blue-600">进行中…</span>
-            <span v-else-if="stepsStatus === 'done'" class="text-emerald-600">已完成</span>
-            <span v-else-if="stepsStatus === 'error'" class="text-rose-600">失败</span>
+        <div
+          v-if="rightTab === 'steps'"
+          class="rounded-xl border bg-gray-50/70 dark:border-gray-700 dark:bg-gray-800/40"
+        >
+          <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
+            <span class="text-xs font-medium text-gray-600 dark:text-gray-300">
+              {{ activeMode === 'wecom' ? '企微周报执行过程' : 'AI 执行过程' }}
+            </span>
+            <span v-if="stepsRunning" class="animate-pulse text-[11px] text-blue-600">进行中…</span>
+            <span v-else-if="stepsStatus === 'done'" class="text-[11px] text-emerald-600">已完成</span>
+            <span v-else-if="stepsStatus === 'error'" class="text-[11px] text-rose-600">失败</span>
+            <span class="text-[11px] text-gray-400">共 {{ stepsShown.length }} 步</span>
+            <div class="ml-auto flex items-center gap-1">
+              <el-button v-if="stepsShown.length" size="small" link @click="allStepsOpen()">
+                {{ stepsShown.every((s: any, i: number) => openStep[stepKeyPrefix + i]) ? '全部收起' : '全部展开' }}
+              </el-button>
+              <el-button v-if="stepsShown.length" size="small" link @click="copySteps()">复制过程</el-button>
+            </div>
           </div>
-          <div class="max-h-[62vh] space-y-1 overflow-auto">
-            <div v-for="(s, i) in stepsShown" :key="i" class="text-[11px] leading-5">
+
+          <div class="max-h-[62vh] space-y-1 overflow-auto p-2">
+            <div v-for="(s, i) in stepsShown" :key="i">
               <div
-                class="flex items-start gap-2 rounded px-1 py-0.5"
+                class="flex items-start gap-2 rounded px-1.5 py-1 text-[11px] leading-5"
                 :class="s.detail ? 'cursor-pointer select-none hover:bg-gray-100 dark:hover:bg-gray-700/40' : ''"
-                @click="toggleStep(stepKeyPrefix + i)"
+                @click="s.detail && toggleStep(stepKeyPrefix + i)"
               >
                 <span :class="stepClass(s.state)" class="mt-0.5 w-3 shrink-0">{{ stepIcon(s.state) }}</span>
-                <span class="w-14 shrink-0 text-gray-400">{{ s.at }}</span>
-                <span class="min-w-0 flex-1 text-gray-600 dark:text-gray-300">
-                  {{ s.text }}
-                  <span v-if="s.detail && !openStep[stepKeyPrefix + i]" class="text-gray-400">· {{ String(s.detail).slice(0, 40) }}…</span>
+                <span class="w-14 shrink-0 font-mono text-gray-400">{{ s.at }}</span>
+                <span class="min-w-0 flex-1">
+                  <span class="font-medium text-gray-700 dark:text-gray-200">{{ s.text }}</span>
+                  <span v-if="s.detail && !openStep[stepKeyPrefix + i]" class="ml-1 text-gray-400">
+                    · {{ stepPreview(s.detail) }}
+                  </span>
                 </span>
-                <span v-if="s.detail" class="shrink-0 text-[10px] text-gray-400">{{ openStep[stepKeyPrefix + i] ? '收起' : '展开' }}</span>
+                <span v-if="s.detail" class="shrink-0 text-[10px] text-gray-400">
+                  {{ openStep[stepKeyPrefix + i] ? detailLen(s.detail) + ' · 收起' : detailLen(s.detail) + ' · 展开' }}
+                </span>
               </div>
+
               <div
                 v-if="s.detail && openStep[stepKeyPrefix + i]"
-                class="ml-[72px] mt-0.5 whitespace-pre-wrap break-all rounded border bg-white px-2 py-1 text-[11px] leading-5 text-gray-600 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300"
-              >{{ s.detail }}</div>
+                class="ml-[68px] mt-1 mb-1 overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
+              >
+                <div class="flex items-center gap-2 border-b bg-gray-50 px-2 py-1 dark:border-gray-700 dark:bg-gray-800">
+                  <span class="text-[10px] text-gray-400">{{ s.text }} · 详情</span>
+                  <el-button class="ml-auto" size="small" link @click.stop="copyText(s.detail, '已复制')">复制</el-button>
+                </div>
+                <pre
+                  class="max-h-72 overflow-auto whitespace-pre-wrap break-all px-2.5 py-2 font-mono text-[11px] leading-5 text-gray-600 dark:text-gray-300"
+                >{{ s.detail }}</pre>
+              </div>
             </div>
-            <div v-if="!stepsShown.length" class="py-6 text-center text-[11px] text-gray-400">
+
+            <div v-if="!stepsShown.length" class="py-8 text-center text-[11px] text-gray-400">
               {{ activeMode === 'wecom' ? '点左侧「企微周报」开始生成' : '选好类型和时间范围，点「生成报告」' }}
             </div>
           </div>
