@@ -294,7 +294,7 @@ async function copyWeekly() {
     message.error('复制失败，请手动全选复制');
   }
 }
-const digest = computed(() => result.value?.digest || {});
+const digest = computed(() => (result.value as any)?.digest || (result.value as any)?.brief || {});
 
 /** 按报告类型给出默认区间：述职/年终 = 整年不跨年 */
 function rangeOf(k: string): [string, string] {
@@ -816,7 +816,8 @@ onMounted(() => {
 <template>
   <div ref="rootRef" class="flex gap-3 p-3" :style="{ height: rootH ? rootH + 'px' : 'calc(100vh - 96px)' }">
     <!-- 左侧配置 -->
-    <div class="h-full w-[360px] shrink-0 space-y-3 overflow-y-auto pr-1">
+    <div class="flex h-full w-[360px] shrink-0 flex-col gap-3">
+      <div class="min-h-0 flex-1 overflow-y-auto pr-1">
       <div class="rounded-lg border bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
         <div class="mb-4 flex items-center gap-2">
           <span class="flex h-6 w-6 items-center justify-center rounded-md bg-primary/10 text-[13px] text-primary">✦</span>
@@ -1035,7 +1036,11 @@ onMounted(() => {
         </div>
       </div>
 
-      <div v-if="result" class="rounded-lg border bg-white p-3 dark:border-gray-700 dark:bg-gray-900">
+      </div>
+      <div
+        v-if="result"
+        class="shrink-0 rounded-lg border bg-white p-3 dark:border-gray-700 dark:bg-gray-900"
+      >
         <div class="mb-2 flex items-center justify-between">
           <span class="text-sm font-medium">数据摘要</span>
           <span
@@ -1045,7 +1050,10 @@ onMounted(() => {
             {{ result.aiUsed ? 'AI 撰写' : '数据模板' }}
           </span>
         </div>
-        <div class="grid grid-cols-2 gap-1.5">
+<div v-if="!digest.records && !digest.hours" class="rounded-md bg-gray-50 px-2 py-2 text-[11px] leading-relaxed text-gray-400 dark:bg-gray-800">
+          旧记录未保存数据摘要；新生成的报告会带「记录 / 工时 / 问题 / 学习 / 计划」统计。
+        </div>
+        <div v-else class="grid grid-cols-2 gap-1.5">
           <div v-for="c in statCards" :key="c.label" class="rounded-md bg-gray-50 px-2 py-1.5 dark:bg-gray-800">
             <div class="text-[10px] text-gray-400">{{ c.label }}</div>
             <div class="text-xs font-semibold text-gray-700 dark:text-gray-200">{{ c.value }}</div>
