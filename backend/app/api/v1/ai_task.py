@@ -1161,10 +1161,16 @@ async def _run_ppt_task(tid: str, body: Dict[str, Any], user_id: int, username: 
             _step(tid, "生成图表", "warn", str(e)[:80])
 
         prompt = _ppt_outline_prompt(template_info, ds_brief, body)
-        _step(tid, "组装提示词", "ok", f"{len(prompt)} 字")
+        _step(tid, "整理数据", "ok", _brief_json(ds_brief, 2400))
+        _step(tid, "组装提示词", "ok", f"生成 PPT 大纲 · {len(prompt)} 字\n\n{prompt}")
 
         model = (body.get("model") or "").strip()
-        _step(tid, "调用大模型", "run", f"模型：{model or '默认'}")
+        _step(
+            tid,
+            "调用大模型",
+            "run",
+            f"模型：{model or '默认'} · 提示词 {len(prompt)} 字 · 数据 {len(_brief_json(ds_brief, 2400))} 字",
+        )
         text = await _ai_write(
             prompt,
             {"outline": True},
@@ -1174,7 +1180,12 @@ async def _run_ppt_task(tid: str, body: Dict[str, Any], user_id: int, username: 
         )
         outline = _parse_outline(text or "", int(template_info.get("slideCount") or 8))
         if outline:
-            _step(tid, "模型返回大纲", "ok", f"{len(outline)} 页")
+            _step(
+                tid,
+                "模型返回大纲",
+                "ok",
+                f"{len(outline)} 页\n\n" + "\n".join(f"{i + 1}. {s.get('title', '')}" for i, s in enumerate(outline[:12])),
+            )
         elif text:
             _step(
                 tid,
@@ -1209,6 +1220,41 @@ async def _run_ppt_task(tid: str, body: Dict[str, Any], user_id: int, username: 
         md = "\n".join(
             f"## {s['title']}\n" + "\n".join(f"- {b}" for b in s["bullets"]) for s in outline
         )
+        # 落一份到「我的 PPT」，用户能在 PPT 页直接看到/预览/下载
+        doc_id = None
+        try:
+            from app.models.biz import BizPptDoc
+
+            slides = markdown_to_slides(md, label)
+            row = BizPptDoc(
+                name=label[:80],
+                slides=json.dumps(slides, ensure_ascii=False),
+                slide_count=pages or len(slides),
+                cover_color="#1E293B",
+                template_id=int(tpl_id) if tpl_id else None,
+                source="ai",
+                file_url=f"/uploads/ppt-out/{tid}.pptx",
+                task_id=tid,
+                username=username or "",
+            )
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            doc_id = row.id
+            _step(tid, "保存到我的 PPT", "ok", f"#{doc_id} {label[:24]} · {pages} 页")
+            # 预热预览图，避免用户第一次点「预览」时现转（要 20 多秒，前端会超时）
+            try:
+                from app.api.v1.ppt import _slides_of as _warm_slides
+
+                _step(tid, "生成预览图", "run", "正在把 pptx 转成页面图片…")
+                n = _warm_slides(f"doc-{doc_id}", out_path)
+                _step(tid, "生成预览图", "ok", f"{len(n)} 页")
+            except Exception as e:  # noqa: BLE001
+                _step(tid, "生成预览图", "warn", str(e)[:160])
+        except Exception as e:  # noqa: BLE001
+            db.rollback()
+            _step(tid, "保存到我的 PPT", "warn", str(e)[:160])
+
         _finish(
             tid,
             status="done",
@@ -1220,6 +1266,9 @@ async def _run_ppt_task(tid: str, body: Dict[str, Any], user_id: int, username: 
             filePath=out_path,
             fileName=out_name,
             pageCount=pages,
+            title=label[:240],
+            kind="ppt",
+            docId=doc_id,
         )
         _step(tid, "完成", "ok", f"共 {pages} 页")
     except Exception as e:  # noqa: BLE001
@@ -1439,6 +1488,7 @@ async def task_get(tid: str, current_user: User = Depends(get_current_user)):
                             "fileName": row.output_file_name or "",
                             "pageCount": row.page_count or 0,
                             "downloadUrl": ("/api/v1/ppt/gen/" + tid + "/file") if row.output_file_path else "",
+                            "docId": None,
                         },
                     }
                 )
@@ -1474,6 +1524,7 @@ async def task_get(tid: str, current_user: User = Depends(get_current_user)):
                 "fileName": t.get("fileName") or "",
                 "pageCount": t.get("pageCount") or 0,
                 "downloadUrl": ("/api/v1/ppt/gen/" + tid + "/file") if t.get("filePath") else "",
+                "docId": t.get("docId"),
             },
         }
     )

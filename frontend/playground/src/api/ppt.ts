@@ -122,4 +122,15 @@ export const pptApi = {
   /** 下载生成结果 */
   genDownload: async (url: string, filename: string) =>
     blobDownload(url, filename),
+
+  /** 我的 PPT（AI 生成）逐页图片 */
+  docSlides: (id: number, refresh = 0) =>
+    requestClient.get<any>(`/ppt/doc/${id}/slides`, {
+      params: refresh ? { refresh } : {},
+      timeout: 300_000,
+    }),
+
+  /** 下载我的 PPT（AI 生成）的 pptx */
+  docDownload: async (id: number, filename: string) =>
+    blobDownload(`${apiBase}/ppt/doc/${id}/file`, filename),
 };

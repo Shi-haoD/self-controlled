@@ -308,6 +308,8 @@ class BizPptDoc(Base):
     cover_color = Column(String(20), default="#3B82F6")
     template_id = Column(Integer, comment="来源模板ID")
     source = Column(String(20), default="blank", comment="blank/template/ai")
+    file_url = Column(Text, comment="生成的 pptx 地址（AI 生成的有）")
+    task_id = Column(String(40), comment="AI 任务 ID")
     username = Column(String(50))
     create_time = Column(DateTime, default=datetime.now)
     update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)

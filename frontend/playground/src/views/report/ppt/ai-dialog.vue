@@ -39,8 +39,32 @@ const dsSel = ref<string[]>(['daily_by_project', 'daily_by_month', 'ledger']);
 
 const running = ref(false);
 const stepText = ref('');
+const steps = ref<any[]>([]);
+const openStep = ref<Record<number, boolean>>({});
 const out = ref<any>(null);
 let timer: any = null;
+
+const stepIcon = (state: string) => (state === 'error' ? '✗' : state === 'warn' ? '!' : '✓');
+const stepClass = (state: string) =>
+  state === 'error' ? 'text-rose-500' : state === 'warn' ? 'text-amber-500' : 'text-emerald-600';
+function toggleStep(i: number) {
+  openStep.value[i] = !openStep.value[i];
+}
+function allStepsOpen() {
+  const open = steps.value.every((_: any, i: number) => openStep.value[i]);
+  const next: Record<number, boolean> = {};
+  steps.value.forEach((_: any, i: number) => {
+    next[i] = !open;
+  });
+  openStep.value = next;
+}
+function stepPreview(detail: string) {
+  const flat = (detail || '').replace(/\s+/g, ' ').trim();
+  return flat.length > 60 ? flat.slice(0, 60) + '…' : flat;
+}
+function detailLen(detail: string) {
+  return (detail || '').length;
+}
 
 watch(
   () => props.modelValue,
@@ -48,6 +72,8 @@ watch(
     if (!v) return;
     out.value = null;
     stepText.value = '';
+    steps.value = [];
+    openStep.value = {};
     title.value = `${props.templateName || '工作汇报'} · ${year.value} 年度汇报`;
     if (!dsList.value.length) {
       try {
@@ -73,9 +99,10 @@ async function poll(tid: string) {
     try {
       const r: any = await pptApi.genGet(tid);
       const t = r?.data ?? r;
-      const steps = t?.steps ?? [];
-      const last = steps[steps.length - 1];
-      if (last) stepText.value = `${last.title || ''}${last.detail ? ' · ' + last.detail : ''}`;
+      const list = t?.steps ?? [];
+      steps.value = list;
+      const last = list[list.length - 1];
+      if (last) stepText.value = `${last.text || last.title || ''}${last.detail ? ' · ' + String(last.detail).slice(0, 40) : ''}`;
       if (t?.status === 'done') {
         stop();
         out.value = t.output ?? t;
@@ -98,6 +125,8 @@ async function generate() {
   }
   running.value = true;
   out.value = null;
+  steps.value = [];
+  openStep.value = {};
   stepText.value = '准备中…';
   try {
     const r: any = await pptApi.genStart({
@@ -127,6 +156,13 @@ async function download() {
   } catch (e: any) {
     ElMessage.error(e?.message || '下载失败');
   }
+}
+
+function goMine() {
+  stop();
+  visible.value = false;
+  emit('done', out.value);
+  window.location.hash = '#/report/ppt';
 }
 
 function close() {
@@ -190,16 +226,50 @@ function close() {
         />
       </div>
 
-      <div v-if="stepText || running" class="rounded bg-gray-50 px-2 py-1.5 text-[11px] text-gray-600">
-        <span v-if="running" class="mr-1 inline-block animate-pulse text-blue-500">●</span>
-        {{ stepText || '执行中…' }}
+      <div v-if="steps.length || running" class="rounded-lg border bg-gray-50/70 p-2 dark:border-gray-700 dark:bg-gray-800/40">
+        <div class="mb-1 flex items-center gap-2 text-[11px] text-gray-500">
+          <span class="font-medium text-gray-700 dark:text-gray-200">AI 执行过程</span>
+          <span class="text-gray-400">共 {{ steps.length }} 步</span>
+          <span v-if="running" class="animate-pulse text-blue-500">进行中…</span>
+          <el-button v-if="steps.length" class="ml-auto" size="small" link @click="allStepsOpen()">
+            {{ steps.every((_: any, i: number) => openStep[i]) ? '全部收起' : '全部展开' }}
+          </el-button>
+        </div>
+        <div class="max-h-[38vh] space-y-0.5 overflow-auto">
+          <div v-for="(s, i) in steps" :key="i">
+            <div
+              class="flex items-start gap-2 rounded px-1 py-1 text-[11px] leading-5"
+              :class="s.detail ? 'cursor-pointer select-none hover:bg-gray-100 dark:hover:bg-gray-700/40' : ''"
+              @click="s.detail && toggleStep(i)"
+            >
+              <span :class="stepClass(s.state)" class="w-3 shrink-0">{{ stepIcon(s.state) }}</span>
+              <span class="w-14 shrink-0 font-mono text-gray-400">{{ s.at }}</span>
+              <span class="min-w-0 flex-1">
+                <span class="font-medium text-gray-700 dark:text-gray-200">{{ s.text }}</span>
+                <span v-if="s.detail && !openStep[i]" class="ml-1 text-gray-400">· {{ stepPreview(s.detail) }}</span>
+              </span>
+              <span v-if="s.detail" class="shrink-0 text-[10px] text-gray-400">
+                {{ openStep[i] ? detailLen(s.detail) + ' · 收起' : detailLen(s.detail) + ' · 展开' }}
+              </span>
+            </div>
+            <pre
+              v-if="s.detail && openStep[i]"
+              class="ml-[64px] mb-1 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-white px-2 py-1.5 font-mono text-[10.5px] leading-5 text-gray-600 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300"
+            >{{ s.detail }}</pre>
+          </div>
+          <div v-if="!steps.length" class="py-3 text-center text-[11px] text-gray-400">准备中…</div>
+        </div>
       </div>
 
-      <div v-if="out" class="rounded border border-emerald-200 bg-emerald-50 px-2 py-2 text-[11px]">
-        <div class="font-medium text-emerald-700">已生成 {{ out.pageCount || '' }} 页</div>
-        <div class="mt-1 flex gap-2">
+      <div v-if="out" class="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-[11px] dark:border-emerald-800 dark:bg-emerald-900/20">
+        <div class="flex items-center gap-2 text-sm font-medium text-emerald-700 dark:text-emerald-300">
+          <span>✓ 已生成 {{ out.pageCount || '' }} 页</span>
+          <span v-if="out.docId" class="rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] text-white">已存到我的 PPT</span>
+        </div>
+        <div class="mt-2 flex flex-wrap gap-2">
           <el-button size="small" type="success" @click="download">下载 PPT</el-button>
-          <el-button size="small" @click="visible = false">关闭</el-button>
+          <el-button v-if="out.docId" size="small" @click="goMine">去「我的 PPT」查看</el-button>
+          <el-button size="small" @click="close">关闭</el-button>
         </div>
       </div>
     </div>

@@ -10,6 +10,7 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 
 import { requestClient } from '#/api/request';
 import { pptApi } from '#/api/ppt';
+import { reportApi } from '#/api/report';
 import PptAiDialog from './ai-dialog.vue';
 
 const router = useRouter();
@@ -22,6 +23,37 @@ const templates = ref<any[]>([]);
 const previewOpen = ref(false);
 const aiOpen = ref(false);
 const aiTpl = ref<any>(null);
+
+// 生成记录（AI 生成过的任务）
+const genOpen = ref(false);
+const genLoading = ref(false);
+const genList = ref<any[]>([]);
+
+async function openGen() {
+  genOpen.value = true;
+  genLoading.value = true;
+  try {
+    const r: any = await reportApi.taskHistory({ mode: 'ppt', page: 1, pageSize: 50 });
+    genList.value = r?.items || (r as any)?.data?.items || [];
+  } catch {
+    genList.value = [];
+  } finally {
+    genLoading.value = false;
+  }
+}
+
+/** AI 生成的 PPT 自带 pptx 文件，预览走逐页图片 */
+function isGenerated(d: any) {
+  return !!d?.file_url;
+}
+
+async function downloadGenerated(d: any) {
+  try {
+    await pptApi.docDownload(d.id, `${d.name || 'ppt'}.pptx`);
+  } catch (e: any) {
+    ElMessage.error(e?.message || '下载失败');
+  }
+}
 
 function openAi(t: any) {
   aiTpl.value = t;
@@ -92,6 +124,14 @@ function thumbOf(item: any) {
   return { title, lines, bg: typeof bg === 'string' ? bg : '#3B82F6', count: slides.length };
 }
 
+function openItem(doc: any) {
+  if (isGenerated(doc)) {
+    router.push({ path: '/report/ppt/preview', query: { docId: doc.id } });
+    return;
+  }
+  openEditor(doc);
+}
+
 function openEditor(doc?: any, template?: any) {
   if (template) {
     router.push({ path: '/report/ppt/edit', query: { templateId: template.id } });
@@ -105,6 +145,10 @@ function openEditor(doc?: any, template?: any) {
 }
 
 function previewDoc(doc: any) {
+  if (isGenerated(doc)) {
+    router.push({ path: '/report/ppt/preview', query: { docId: doc.id } });
+    return;
+  }
   router.push({ path: '/report/ppt/preview', query: { id: doc.id } });
 }
 
@@ -129,6 +173,11 @@ function slideTexts(s: any): string[] {
     .map((e: any) => (e.content || '').replace(/<[^>]+>/g, '').trim())
     .filter(Boolean)
     .slice(1, 5);
+}
+
+function openTaskFile(g: any) {
+  const url = `/api/v1/ppt/gen/${g.taskId}/file`;
+  void pptApi.genDownload(url, `${g.title || 'ppt'}.pptx`);
 }
 
 async function removeDoc(doc: any) {
@@ -203,6 +252,7 @@ onMounted(load);
         <el-radio-button value="public">公共模板（{{ publicTemplates.length }}）</el-radio-button>
       </el-radio-group>
       <div class="ml-auto flex gap-2">
+        <el-button size="small" @click="openGen">生成记录</el-button>
         <el-button size="small" @click="load">刷新</el-button>
         <el-button v-if="tab === 'mine'" size="small" type="primary" @click="openEditor()">
           + 新建 PPT
@@ -220,7 +270,7 @@ onMounted(load);
           v-for="d in docs"
           :key="d.id"
           class="group flex cursor-pointer flex-col overflow-hidden rounded-lg border bg-white shadow-sm transition hover:shadow-md dark:border-gray-700 dark:bg-gray-900"
-          @click="openEditor(d)"
+          @click="openItem(d)"
         >
           <!-- 首页缩略图 -->
           <div class="relative aspect-[16/9] w-full overflow-hidden" :style="{ background: thumbOf(d).bg }">
@@ -233,9 +283,21 @@ onMounted(load);
             <div class="absolute bottom-1 right-2 rounded bg-black/40 px-1 text-[10px] text-white">
               {{ slideCount(d) }} 页
             </div>
+            <div
+              v-if="isGenerated(d)"
+              class="absolute left-1 top-1 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[10px] text-white"
+            >
+              AI 生成 · 可下载
+            </div>
             <div class="absolute inset-0 hidden items-center justify-center gap-2 bg-black/45 group-hover:flex">
-              <el-button size="small" type="primary" @click.stop="openEditor(d)">编辑</el-button>
-              <el-button size="small" @click.stop="previewDoc(d)">预览</el-button>
+              <el-button v-if="isGenerated(d)" size="small" @click.stop="previewDoc(d)">预览</el-button>
+              <el-button v-if="isGenerated(d)" size="small" type="success" @click.stop="downloadGenerated(d)">
+                下载
+              </el-button>
+              <template v-else>
+                <el-button size="small" type="primary" @click.stop="openEditor(d)">编辑</el-button>
+                <el-button size="small" @click.stop="previewDoc(d)">预览</el-button>
+              </template>
             </div>
           </div>
           <div class="flex items-center gap-1 p-2 text-xs">
@@ -323,6 +385,36 @@ onMounted(load);
     </el-dialog>
 
     <!-- 上传模板 -->
+    <!-- 生成记录 -->
+    <el-drawer v-model="genOpen" title="PPT 生成记录" size="620px" append-to-body>
+      <div v-loading="genLoading" class="space-y-2 text-xs">
+        <div v-for="g in genList" :key="g.taskId" class="rounded-lg border p-2.5 dark:border-gray-700">
+          <div class="flex items-center gap-2">
+            <span class="font-medium">{{ g.title || (g.mode === 'ppt' ? '模板生成（旧记录）' : '报告生成（旧记录）') }}</span>
+            <span
+              class="rounded px-1.5 py-0.5 text-[10px]"
+              :class="g.status === 'done' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-600'"
+            >
+              {{ g.status === 'done' ? '已完成' : g.status }}
+            </span>
+            <span v-if="g.pageCount" class="text-[10px] text-gray-400">{{ g.pageCount }} 页</span>
+            <span class="ml-auto text-[10px] text-gray-400">{{ g.createdAt }}</span>
+          </div>
+          <div class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-gray-500">
+            <span>{{ g.period }}</span>
+            <span v-if="g.aiModel" class="text-gray-400">{{ g.aiModel }}</span>
+            <span v-if="g.durationMs" class="text-gray-400">{{ Math.round(g.durationMs / 1000) }}s</span>
+            <el-button v-if="g.hasFile" size="small" link type="primary" @click="openTaskFile(g)">
+              下载 pptx
+            </el-button>
+          </div>
+        </div>
+        <div v-if="!genLoading && !genList.length" class="py-16 text-center text-gray-400">
+          还没有生成记录，去「我的模板」点「AI 生成」
+        </div>
+      </div>
+    </el-drawer>
+
     <el-dialog v-model="uploadOpen" title="上传模板（PPT / Word / PDF）" width="520px" draggable append-to-body>
       <el-form label-width="88px" size="small">
         <el-form-item label="模板文件" required>

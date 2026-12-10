@@ -564,8 +564,11 @@ async def template_pptslides(
 PREVIEW_DIR = os.path.join(UPLOAD_DIR, "ppt-preview")
 
 
-def _slides_of(tid: int, src: str, expect=None) -> list:
-    """把 pptx/docx/pdf 转成逐页 PNG，缓存到 uploads/ppt-preview/<tid>/<n>.png。"""
+def _slides_of(tid, src: str, expect=None) -> list:
+    """把 pptx/docx/pdf 转成逐页 PNG，缓存到 uploads/ppt-preview/<tid>/<n>.png。
+
+    tid 可以是模板 id，也可以是 "doc-3" 这类字符串（AI 生成的 pptx 用 doc-<id> 隔离缓存）。
+    """
     import shutil
     import subprocess
     import tempfile
@@ -647,6 +650,68 @@ async def template_slides(
     except Exception as exc:  # noqa: BLE001
         return success_response(data={"pages": [], "error": str(exc)[:300]}, message="无法生成图片预览")
     return success_response(data={"pages": pages, "count": len(pages)})
+
+
+@router.get(
+    "/doc/{doc_id}/slides",
+    summary="我的 PPT（AI 生成）逐页图片",
+    dependencies=[Depends(require_perm("report.ai.view"))],
+)
+async def doc_slides(
+    doc_id: int,
+    refresh: int = Query(0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.models.biz import BizPptDoc
+
+    row = db.query(BizPptDoc).filter(BizPptDoc.id == doc_id).first()
+    if not row or not row.file_url:
+        return fail_response(message="这份 PPT 没有原始文件（可能是手写的）", code=4004)
+    path = os.path.join(UPLOAD_DIR, row.file_url.replace("/uploads/", ""))
+    if not os.path.exists(path):
+        return fail_response(message="文件不存在", code=4004)
+    key = f"doc-{doc_id}"
+    if refresh:
+        import shutil as _sh
+
+        _sh.rmtree(os.path.join(PREVIEW_DIR, key), ignore_errors=True)
+    try:
+        pages = _slides_of(key, path, row.slide_count or None)
+    except Exception as exc:  # noqa: BLE001
+        return success_response(data={"pages": [], "error": str(exc)[:300]}, message="无法生成图片预览")
+    return success_response(
+        data={
+            "pages": pages,
+            "count": len(pages),
+            "name": row.name or "",
+            "fileUrl": row.file_url,
+        }
+    )
+
+
+@router.get(
+    "/doc/{doc_id}/file",
+    summary="下载我的 PPT（AI 生成）的 pptx",
+    dependencies=[Depends(require_perm("report.ai.view"))],
+)
+async def doc_file(
+    doc_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from fastapi.responses import FileResponse
+
+    from app.models.biz import BizPptDoc
+
+    row = db.query(BizPptDoc).filter(BizPptDoc.id == doc_id).first()
+    if not row or not row.file_url:
+        return fail_response(message="文件不存在", code=4004)
+    path = os.path.join(UPLOAD_DIR, row.file_url.replace("/uploads/", ""))
+    if not os.path.exists(path):
+        return fail_response(message="文件不存在", code=4004)
+    fn = (row.name or "ppt") + ".pptx"
+    return FileResponse(path, filename=fn)
 
 
 # ---------------- AI 生成产物下载 ----------------

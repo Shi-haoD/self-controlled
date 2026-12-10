@@ -11,6 +11,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
 
 import { requestClient } from '#/api/request';
+import { pptApi } from '#/api/ppt';
 import PptAiDialog from '../ai-dialog.vue';
 
 const route = useRoute();
@@ -30,6 +31,7 @@ const slideLoading = ref(false);
 const structSlides = ref<any[]>([]);
 const structSize = ref('');
 const tplFileUrl = ref('');
+const genDocId = ref<number | null>(null);
 
 function parseSlides(v: any): any[] {
   if (!v) return [];
@@ -54,6 +56,43 @@ function parseStructure(v: any): any {
 async function boot() {
   const id = Number(route.query.id || 0);
   docId.value = id || null;
+
+  // AI 生成并已存到「我的 PPT」的，直接看真实 pptx 页面
+  const gid = Number(route.query.docId || 0);
+  if (gid) {
+    genDocId.value = gid;
+    try {
+      const doc: any = await requestClient.get(`/biz/pptDocs/${gid}`);
+      name.value = doc?.name || 'AI 生成的 PPT';
+    } catch {
+      // ignore
+    }
+    try {
+      slideLoading.value = true;
+      const r: any = await requestClient.get(`/ppt/doc/${gid}/slides`, {
+        timeout: 300000,
+      });
+      const pages: string[] = Array.isArray(r?.pages) ? r.pages : [];
+      if (pages.length) {
+        slideImgs.value = [...pages].sort((a: string, b: string) => {
+          const na = Number(String(a).match(/(\d+)\.png$/)?.[1] ?? 0);
+          const nb = Number(String(b).match(/(\d+)\.png$/)?.[1] ?? 0);
+          return na - nb;
+        });
+        mode.value = 'images';
+        loading.value = false;
+        return;
+      }
+      slideError.value = r?.error || '没有转换出页面';
+    } catch (e: any) {
+      slideError.value = e?.message || '图片预览不可用';
+    } finally {
+      slideLoading.value = false;
+    }
+    mode.value = 'struct';
+    loading.value = false;
+    return;
+  }
   try {
     let slides: any[] = [];
     let title = 'PPT 预览';
@@ -136,12 +175,25 @@ async function boot() {
 }
 
 function back() {
+  if (genDocId.value) {
+    router.push('/report/ppt');
+    return;
+  }
   if (docId.value) {
     router.push({ path: '/report/ppt/edit', query: { id: docId.value } });
   } else if (route.query.templateId) {
     router.push('/report/ppt');
   } else {
     router.push('/report/ppt');
+  }
+}
+
+async function downloadGen() {
+  if (!genDocId.value) return;
+  try {
+    await pptApi.docDownload(genDocId.value, `${name.value || 'ppt'}.pptx`);
+  } catch (e: any) {
+    ElMessage.error(e?.message || '下载失败');
   }
 }
 
@@ -170,8 +222,18 @@ onMounted(boot);
         模板结构预览（{{ structSlides.length }} 页{{ structSize ? ' · ' + structSize : '' }}）
         · {{ slideError ? '图片预览不可用（' + slideError + '）' : '生成时会按这个页数和结构填充内容' }}
       </span>
+      <span v-if="genDocId" class="text-xs text-emerald-600">AI 生成 · 可直接下载 pptx</span>
+      <el-button
+        v-if="genDocId"
+        class="ml-auto"
+        size="small"
+        type="success"
+        @click="downloadGen"
+      >
+        下载 PPT
+      </el-button>
       <a
-        v-if="tplFileUrl"
+        v-else-if="tplFileUrl"
         class="ml-auto text-xs text-blue-600 hover:underline"
         :href="tplFileUrl"
         target="_blank"
