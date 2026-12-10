@@ -57,6 +57,11 @@ const weeklyFormat = ref<'docx' | 'md' | 'pdf' | 'pptx'>('md');
 const steps = ref<any[]>([]);
 const taskStatus = ref('');
 const format = ref<'docx' | 'md' | 'pdf' | 'pptx'>('md');
+const advOpen = ref(false);
+const advSummary = computed(() => {
+  const who = model.value ? String(model.value) : '默认模型';
+  return extra.value ? `${who} · 有补充要求` : who;
+});
 const think = ref(false); // 深度思考（推理模型会先思考，慢）
 const FORMATS = [
   { value: 'md', label: 'Markdown' },
@@ -770,21 +775,36 @@ onMounted(() => {
           <span v-if="type === '述职' || type === 'yearly'" class="ml-1 text-amber-600">整年，不跨年</span>
         </div>
 
-        <label class="mb-1 mt-3 block text-xs text-gray-500">模型（谁写）</label>
-        <ModelPicker v-model:provider-id="providerId" v-model:model="model" placeholder="不选就用 API Key 里的默认模型" />
-        <div class="mt-1 text-[11px] text-gray-400">
-          当前：{{ modelLabel }}
-          <span v-if="usingDefault" class="ml-1 text-emerald-500">（跟随默认，去 API Key 管理里改默认）</span>
-          <el-button v-if="model" size="small" link type="primary" class="ml-1" @click="useDefaultModel">改回默认</el-button>
-        </div>
+        <div class="mt-3 overflow-hidden rounded-md border dark:border-gray-700">
+          <button
+            type="button"
+            class="flex w-full items-center justify-between px-2 py-1.5 text-left text-xs transition hover:bg-gray-50 dark:hover:bg-gray-800"
+            @click="advOpen = !advOpen"
+          >
+            <span class="text-gray-600 dark:text-gray-300">高级设置</span>
+            <span class="flex items-center gap-2 text-[11px] text-gray-400">
+              <span class="max-w-[150px] truncate">{{ advSummary }}</span>
+              <span class="transition" :class="advOpen ? 'rotate-180' : ''">▾</span>
+            </span>
+          </button>
+          <div v-show="advOpen" class="border-t px-2 pb-2 dark:border-gray-700">
+            <label class="mb-1 mt-2 block text-xs text-gray-500">模型（谁写）</label>
+            <ModelPicker v-model:provider-id="providerId" v-model:model="model" placeholder="不选就用 API Key 里的默认模型" />
+            <div class="mt-1 text-[11px] text-gray-400">
+              当前：{{ modelLabel }}
+              <span v-if="usingDefault" class="ml-1 text-emerald-500">（跟随默认，去 API Key 管理里改默认）</span>
+              <el-button v-if="model" size="small" link type="primary" class="ml-1" @click="useDefaultModel">改回默认</el-button>
+            </div>
 
-        <label class="mb-1 mt-3 block text-xs text-gray-500">补充要求（可选）</label>
-        <textarea
-          v-model="extra"
-          rows="3"
-          class="w-full resize-none rounded border bg-transparent p-2 text-xs dark:border-gray-600"
-          placeholder="例如：重点突出 AI 能力和项目管理；语气正式；面向部门领导"
-        ></textarea>
+            <label class="mb-1 mt-3 block text-xs text-gray-500">补充要求（可选）</label>
+            <textarea
+              v-model="extra"
+              rows="3"
+              class="w-full resize-none rounded border bg-transparent p-2 text-xs dark:border-gray-600"
+              placeholder="例如：重点突出 AI 能力和项目管理；语气正式；面向部门领导"
+            ></textarea>
+          </div>
+        </div>
 
         <!-- 选 PPT 格式时，才需要模板与数据集 -->
         <template v-if="format === 'pptx'">
