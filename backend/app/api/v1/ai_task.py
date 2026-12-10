@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import logging
 import os
 import time
@@ -30,7 +31,7 @@ from app.api.v1.report import (
 from app.core.database import SessionLocal
 from app.core.deps import get_current_user, get_db
 from app.core.perms import require_any, require_perm
-from app.models.biz import BizAiTask, BizDaily, BizPlan
+from app.models.biz import BizAiTask, BizDaily, BizLedger, BizPlan
 from app.models.user import User
 from app.utils.record_scope import work_record_clause
 from app.utils.response import fail_response, success_response
@@ -254,7 +255,71 @@ def _finish(tid: str, **kw) -> None:
 # ---------------------------------------------------------------------------
 # 企微周报取数（独立实现，避免改动 report.py 里既有的 weekly_text）
 # ---------------------------------------------------------------------------
-def _wecom_build(db: Session, user: User) -> Dict[str, Any]:
+_NEG_WORDS = (
+    "忽略", "不要", "不含", "无需", "去掉", "排除", "剔除", "别写", "跳过", "不需要", "不写",
+)
+
+
+def _prompt_excludes(prompt: str, words: tuple) -> bool:
+    """提示词里是否明确要求「忽略 / 不要」某类内容（忽略计划、不要写学习…）"""
+    if not prompt:
+        return False
+    for w in words:
+        for p in _NEG_WORDS:
+            if re.search(re.escape(p) + r"[^\n。；;，,]{0,10}" + re.escape(w), prompt):
+                return True
+        if re.search(re.escape(w) + r"[^\n。；;，,]{0,6}(不写|不要|忽略|排除|剔除)", prompt):
+            return True
+    return False
+
+
+def _strip_digest(digest: Dict[str, Any], drop_plan: bool = False, drop_study: bool = False) -> Dict[str, Any]:
+    """按提示词要求剔除数据源里的计划 / 学习，避免模型「看到了就写」"""
+    d = dict(digest or {})
+    if drop_study:
+        d.pop("study", None)
+    if drop_plan:
+        d.pop("plans", None)
+        d.pop("planByMonth", None)
+        d.pop("plansDone", None)
+        d.pop("plansTotal", None)
+    return d
+
+
+def _usage_text(chars: int) -> str:
+    """模型返回步骤的详情：字数 + 耗时 + token 用量 + finish 原因"""
+    try:
+        from app.api.v1 import report as _rm
+
+        u = getattr(_rm, "LAST_AI_USAGE", {}) or {}
+        pv = (getattr(_rm, "LAST_AI_PROVIDER", "") or "").strip()
+        md = (getattr(_rm, "LAST_AI_MODEL", "") or "").strip()
+    except Exception:  # noqa: BLE001
+        u, pv, md = {}, "", ""
+    bits = [f"{chars} 字"]
+    if u.get("seconds"):
+        bits.append(f"用时 {u['seconds']}s")
+    if u.get("promptTokens") or u.get("completionTokens"):
+        bits.append(
+            f"tokens 提示 {u.get('promptTokens', 0)} + 输出 {u.get('completionTokens', 0)}"
+            f" = {u.get('totalTokens', 0)}"
+        )
+    if u.get("finish"):
+        bits.append(f"finish={u['finish']}")
+    if pv or md:
+        bits.append(f"{pv} · {md}".strip(" ·"))
+    return " · ".join(bits)
+
+
+def _brief_json(data: Any, limit: int = 3000) -> str:
+    try:
+        txt = json.dumps(data, ensure_ascii=False, indent=1)
+    except Exception:  # noqa: BLE001
+        txt = str(data)
+    return txt if len(txt) <= limit else txt[:limit] + f"\n…（已截断，共 {len(txt)} 字）"
+
+
+def _wecom_build(db: Session, user: User, drop_plan: bool = False) -> Dict[str, Any]:
     today = date.today()
     monday = today - timedelta(days=today.weekday())
     sunday = monday + timedelta(days=6)
@@ -316,14 +381,39 @@ def _wecom_build(db: Session, user: User) -> Dict[str, Any]:
     if not done:
         done = ["本周暂无工作记录，可手动补充"]
 
-    plan_rows = (
-        db.query(BizPlan)
+    # 提示词要求「不要去计划里找、优先去工作台账找」时，直接取未解决的台账事项
+    if drop_plan:
+        led_q = db.query(BizLedger).filter(
+            (BizLedger.status.is_(None))
+            | (~BizLedger.status.in_(("已解决", "已完成", "关闭", "已关闭")))
+        )
+        led_rows = led_q.order_by(BizLedger.id.desc()).limit(12).all()
+        nxt_led: List[str] = []
+        for l in led_rows:
+            t = _short(l.title, 26)
+            if not t or t in nxt_led:
+                continue
+            nxt_led.append(f"{t}" if not l.project else f"{_short(l.project, 12)}：{t}")
+            if len(nxt_led) >= 3:
+                break
+        if nxt_led:
+            plan_rows = []
+            _ledger_next = nxt_led
+        else:
+            plan_rows = []
+            _ledger_next = []
+    else:
+        plan_rows = (
+        []
+        if drop_plan
+        else db.query(BizPlan)
         .filter(BizPlan.result.in_(["进行中", "未开始", "未完成"]))
         .order_by(BizPlan.year.desc(), BizPlan.month.asc())
         .limit(8)
         .all()
-    )
-    nxt: List[str] = []
+        )
+        _ledger_next = []
+    nxt: List[str] = list(_ledger_next)
     for p in plan_rows:
         t = _short(p.title, 32)
         if t and t not in nxt:
@@ -406,6 +496,28 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
         if custom:
             prompt = custom
             src = "custom"
+
+        # 提示词里明确说「忽略计划 / 学习」时，数据源里就不要给，否则模型一定会写
+        _drop_plan = _prompt_excludes(prompt, ("计划", "规划", "待办"))
+        _drop_study = _prompt_excludes(prompt, ("学习", "成长"))
+        if _drop_plan or _drop_study:
+            _names = []
+            if _drop_plan:
+                _names.append("计划")
+            if _drop_study:
+                _names.append("学习")
+            digest = _strip_digest(digest, _drop_plan, _drop_study)
+            prompt += (
+                "\n\n【数据说明】本次提供的数据里已经剔除"
+                + "、".join(_names)
+                + "。请不要写这些内容，也不要自行编造；只依据给定数据分析。"
+            )
+            _step(
+                tid,
+                "按提示词过滤数据",
+                "ok",
+                "已按提示词要求剔除：" + "、".join(_names) + "（模型不会再看到这部分数据）",
+            )
         _KIND_LABEL = {"weekly": "周报", "monthly": "月报", "yearly": "年终总结", "shuzhi": "述职报告", "述职": "述职报告"}
         _period0 = (digest.get("period") or "").strip()
         _finish(
@@ -416,15 +528,23 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
             kind=kind,
             title=(f"{_KIND_LABEL.get(kind, '报告')} {_period0}").strip(),
         )
+        _src_label = "提示词库" if src.startswith("db") else ("本次自定义" if src == "custom" else "内置默认")
         _step(
             tid,
             "组装提示词",
             "ok",
-            f"来源：{'提示词库' if src.startswith('db') else ('本次自定义' if src == 'custom' else '内置默认')} · {len(prompt)} 字",
+            f"来源：{_src_label} · {len(prompt)} 字\n\n" + _brief_json(prompt, 4000),
+        )
+        _step(
+            tid,
+            "整理数据",
+            "ok",
+            f"记录 {digest.get('records', 0)} 条 · {digest.get('actualHours', 0)}h\n\n"
+            + _brief_json(digest, 3000),
         )
 
         model = (body.get("model") or "").strip()
-        _step(tid, "调用大模型", "run", f"模型：{model or '默认'}")
+        _step(tid, "调用大模型", "run", f"模型：{model or '默认'}\n提示词 {len(prompt)} 字 · 数据 {len(json.dumps(digest, ensure_ascii=False))} 字")
 
         markdown = await _ai_write(
             prompt,
@@ -445,8 +565,15 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
             except Exception:  # noqa: BLE001
                 pass
             if _thinking:
-                _step(tid, "模型思考", "ok", _thinking[:3000])
+                _step(tid, "模型思考", "ok", _thinking[:4000])
                 _finish(tid, thinking=_thinking[:8000])
+            else:
+                _step(
+                    tid,
+                    "模型思考",
+                    "warn",
+                    "本次没有返回推理内容。勾选左侧「深度思考」后，模型会先思考再作答，这里就能看到思考过程。",
+                )
             _used = ""
             try:
                 from app.api.v1 import report as _rm
@@ -459,7 +586,7 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
                     _finish(tid, aiProvider=_pv, aiModel=_md)
             except Exception:  # noqa: BLE001
                 pass
-            _step(tid, "模型返回", "ok", f"{len(markdown)} 字")
+            _step(tid, "模型返回", "ok", _usage_text(len(markdown)))
         else:
             markdown = _fallback_markdown(kind, digest)
             _err = ""
@@ -498,9 +625,6 @@ async def _run_wecom_task(tid: str, body: Dict[str, Any], user_id: int, username
     try:
         user = db.query(User).get(user_id)
         _step(tid, "准备生成", "ok", "类型：企微周报")
-        built = _wecom_build(db, user)
-        _step(tid, "汇总本周工作", "ok", f"{built['records']} 条记录 · 区间 {built['period']}")
-        _finish(tid, period=built["period"], brief={"records": built["records"]})
 
         from app.api.v1.prompt import get_prompt_text  # 本地导入，避免循环引用
 
@@ -511,6 +635,28 @@ async def _run_wecom_task(tid: str, body: Dict[str, Any], user_id: int, username
         if custom:
             prompt = custom
             src = "custom"
+
+        _drop_plan = _prompt_excludes(prompt, ("计划", "规划", "待办"))
+        _drop_study = _prompt_excludes(prompt, ("学习", "成长"))
+        if _drop_plan or _drop_study:
+            _note = []
+            if _drop_plan:
+                _note.append("计划")
+            if _drop_study:
+                _note.append("学习")
+            prompt += (
+                "\n\n【数据说明】本次数据里已经剔除"
+                + "、".join(_note)
+                + "，请不要写这些内容，也不要编造。"
+            )
+        built = _wecom_build(db, user, drop_plan=_drop_plan)
+        _step(
+            tid,
+            "汇总本周工作",
+            "ok",
+            f"{built['records']} 条记录 · 区间 {built['period']}" + ("（已按提示词剔除计划）" if _drop_plan else ""),
+        )
+        _finish(tid, period=built["period"], brief={"records": built["records"]})
         _finish(
             tid,
             promptKey="wecom",
@@ -519,15 +665,22 @@ async def _run_wecom_task(tid: str, body: Dict[str, Any], user_id: int, username
             kind="wecom",
             title=f"企微周报 {(built.get('period') or '').strip()}".strip(),
         )
+        _src_label = "提示词库" if src == "db" else ("本次自定义" if src == "custom" else "内置默认")
         _step(
             tid,
             "组装提示词",
             "ok",
-            f"来源：{'提示词库' if src == 'db' else ('本次自定义' if src == 'custom' else '内置默认')} · {len(prompt)} 字",
+            f"来源：{_src_label} · {len(prompt)} 字\n\n" + _brief_json(prompt, 4000),
+        )
+        _step(
+            tid,
+            "整理数据",
+            "ok",
+            f"汇总 {built['records']} 条记录\n\n" + _brief_json({"raw": built["content"]}, 3000),
         )
 
         model = (body.get("model") or "").strip()
-        _step(tid, "调用大模型润色", "run", f"模型：{model or '默认'}")
+        _step(tid, "调用大模型润色", "run", f"模型：{model or '默认'}\n提示词 {len(prompt)} 字")
         polished = await _ai_write(
             prompt,
             {"raw": built["content"]},
@@ -551,9 +704,16 @@ async def _run_wecom_task(tid: str, body: Dict[str, Any], user_id: int, username
             except Exception:  # noqa: BLE001
                 pass
             if _thinking:
-                _step(tid, "模型思考", "ok", _thinking[:3000])
+                _step(tid, "模型思考", "ok", _thinking[:4000])
                 _finish(tid, thinking=_thinking[:8000])
-            _step(tid, "模型返回", "ok", f"{len(content)} 字")
+            else:
+                _step(
+                    tid,
+                    "模型思考",
+                    "warn",
+                    "本次没有返回推理内容。勾选左侧「深度思考」后，这里会显示模型的思考过程。",
+                )
+            _step(tid, "模型返回", "ok", _usage_text(len(content)))
         else:
             _step(tid, "模型不可用，使用规则版", "warn", "内容仍可直接复制")
 

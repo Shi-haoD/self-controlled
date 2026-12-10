@@ -11,6 +11,7 @@ import csv
 import io
 import json
 import re
+import time
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
@@ -392,6 +393,7 @@ LAST_AI_ERROR = ""
 LAST_AI_THINKING = ""
 LAST_AI_PROVIDER = ""
 LAST_AI_MODEL = ""
+LAST_AI_USAGE: Dict[str, Any] = {}
 
 
 def _chat_url(base: str) -> str:
@@ -409,7 +411,7 @@ def _chat_url(base: str) -> str:
 
 async def _ai_call(provider, model: str, payload: Dict[str, Any]) -> tuple:
     """调用单个服务商，返回 (文本, 错误信息)"""
-    global LAST_AI_THINKING
+    global LAST_AI_THINKING, LAST_AI_USAGE
     base = (provider.base_url or "").rstrip("/")
     urls = [_chat_url(base), base + "/chat/completions"]
     if "ark.cn-beijing" in base:
@@ -420,6 +422,7 @@ async def _ai_call(provider, model: str, payload: Dict[str, Any]) -> tuple:
     }
     last_msg = ""
     for url in urls:
+        _t0 = time.time()
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=8.0)) as client:
                 resp = await client.post(url, headers=headers, json=payload)
@@ -429,11 +432,22 @@ async def _ai_call(provider, model: str, payload: Dict[str, Any]) -> tuple:
                         continue
                     return None, last_msg
                 data = resp.json()
-                msg = (data.get("choices") or [{}])[0].get("message", {}) or {}
+                _usage = data.get("usage") or {}
+                _ch = (data.get("choices") or [{}])[0] or {}
+                LAST_AI_USAGE = {
+                    "promptTokens": _usage.get("prompt_tokens") or 0,
+                    "completionTokens": _usage.get("completion_tokens") or 0,
+                    "totalTokens": _usage.get("total_tokens") or 0,
+                    "seconds": round(time.time() - _t0, 1),
+                    "finish": _ch.get("finish_reason") or "",
+                    "url": url,
+                }
+                msg = _ch.get("message", {}) or {}
                 text = msg.get("content") or ""
                 thinking = msg.get("reasoning_content") or msg.get("reasoning") or ""
                 if thinking:
                     LAST_AI_THINKING = str(thinking)
+                    LAST_AI_USAGE["thinkingChars"] = len(str(thinking))
                 if text.strip():
                     return text, ""
                 last_msg = f"{provider.name} 返回空内容（finish_reason 可能是 length，可调大 max_tokens）"
@@ -452,11 +466,12 @@ async def _ai_write(
     think: bool = False,
 ) -> Optional[str]:
     """按 指定 → 默认 → 其它启用中 的顺序依次尝试，任一成功即返回"""
-    global LAST_AI_ERROR, LAST_AI_THINKING, LAST_AI_PROVIDER, LAST_AI_MODEL
+    global LAST_AI_ERROR, LAST_AI_THINKING, LAST_AI_PROVIDER, LAST_AI_MODEL, LAST_AI_USAGE
     LAST_AI_ERROR = ""
     LAST_AI_THINKING = ""
     LAST_AI_PROVIDER = ""
     LAST_AI_MODEL = ""
+    LAST_AI_USAGE = {}
 
     enabled = db.query(AiProvider).filter(AiProvider.enabled == 1).all()
     if not enabled:
