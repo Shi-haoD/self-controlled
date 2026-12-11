@@ -854,6 +854,35 @@ const pptExpert = ref('drcnet-report');
 const pptExperts = ref<any[]>([]);
 const pptExtra = ref('');
 const pptRunning = ref(false);
+const pptStartAt = ref(0);
+const nowTick = ref(Date.now());
+let nowTimer: any = null;
+const pptElapsedText = computed(() => {
+  if (!pptStartAt.value) return '';
+  const sec = Math.max(0, Math.floor((nowTick.value - pptStartAt.value * 1000) / 1000));
+  return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+});
+const pptPhaseText = computed(() => {
+  if (!pptRunning.value) return '';
+  const sec = pptStartAt.value ? (nowTick.value - pptStartAt.value * 1000) / 1000 : 0;
+  if (sec < 60) return '专家正在读模板…';
+  if (sec < 300) return '专家正在逐页改写内容…';
+  return '专家仍在工作（20 页通常 10-20 分钟），可以先去看别的';
+});
+watch(pptRunning, (v) => {
+  if (nowTimer) {
+    clearInterval(nowTimer);
+    nowTimer = null;
+  }
+  if (v) {
+    nowTimer = setInterval(() => {
+      nowTick.value = Date.now();
+    }, 1000);
+  }
+}, { immediate: true });
+onBeforeUnmount(() => {
+  if (nowTimer) clearInterval(nowTimer);
+});
 const pptSteps = ref<any[]>([]);
 const pptTaskId = ref('');
 const pptDocId = ref<number | null>(null);
@@ -918,6 +947,7 @@ async function pollPpt() {
   if (!pptTaskId.value) return;
   try {
     const d = await pptApi.octopTask(pptTaskId.value);
+    if (!pptStartAt.value && d?.startedAt) pptStartAt.value = Number(d.startedAt);
     pptSteps.value = d?.steps || [];
     if (d?.status === 'done' || d?.status === 'failed') {
       clearInterval(pptTimer);
@@ -993,6 +1023,7 @@ async function startPpt() {
       extra: pptExtra.value,
     });
     pptTaskId.value = r?.taskId || r?.id || (r as any)?.data?.taskId;
+    pptStartAt.value = Math.floor(Date.now() / 1000);
     if (!pptTaskId.value) throw new Error('任务创建失败');
     localStorage.setItem('sc_ppt_task', pptTaskId.value);
     localStorage.setItem('sc_ppt_task_at', String(Date.now()));
@@ -1237,14 +1268,30 @@ onMounted(() => {
                   <span>专家</span>
                   <span class="cursor-pointer text-emerald-600 hover:underline" @click="loadPptOptions(true)">刷新</span>
                 </div>
-                <el-select v-model="pptExpert" size="small" filterable placeholder="选专家" class="w-full">
-                  <el-option v-for="e in pptExperts" :key="e.id" :label="e.name" :value="e.id">
+                <el-select
+                  v-model="pptExpert"
+                  size="small"
+                  filterable
+                  placeholder="选专家"
+                  class="w-full"
+                  @visible-change="(v: boolean) => v && loadPptOptions(true)"
+                >
+                  <el-option
+                    v-for="e in pptExperts"
+                    :key="e.id"
+                    :label="e.name"
+                    :value="e.id"
+                    :disabled="e.usable === false"
+                  >
                     <div class="flex items-center gap-1.5">
                       <span class="text-xs">{{ e.name }}</span>
                       <span
                         class="rounded px-1 text-[10px]"
                         :class="e.kind === 'agent' ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-100 text-gray-500'"
                       >{{ e.kind === 'agent' ? '已建' : '预设' }}</span>
+                      <span v-if="e.usable === false" class="rounded bg-amber-100 px-1 text-[10px] text-amber-700">
+                        需在 octop 内用
+                      </span>
                     </div>
                     <div class="truncate text-[10px] text-gray-400">{{ e.desc }}</div>
                   </el-option>
@@ -1436,8 +1483,12 @@ onMounted(() => {
         >
           <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
             <span class="text-xs font-medium text-gray-600 dark:text-gray-300">PPT 生成过程（octop 专家）</span>
-            <span v-if="pptRunning" class="animate-pulse text-[11px] text-blue-600">进行中…</span>
+            <span v-if="pptRunning" class="animate-pulse text-[11px] font-medium text-blue-600">进行中…</span>
+            <span v-if="pptRunning && pptElapsedText" class="rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700">
+              已等待 {{ pptElapsedText }}
+            </span>
             <span class="text-[11px] text-gray-400">共 {{ pptSteps.length }} 步</span>
+            <span v-if="pptRunning && pptPhaseText" class="truncate text-[11px] text-gray-400">· {{ pptPhaseText }}</span>
             <div class="ml-auto text-[11px] text-gray-400">
               {{ pptTaskId ? '任务 ' + pptTaskId : '尚未开始' }}
             </div>
@@ -1450,6 +1501,10 @@ onMounted(() => {
             </div>
             <div v-if="!pptSteps.length" class="px-2 py-6 text-center text-[11px] text-gray-400">
               选好模板点「开始生成 PPT」，这里会实时显示专家在做什么
+            </div>
+            <div v-else-if="pptRunning" class="mt-1 flex items-center gap-2 rounded-lg bg-gray-50 px-2.5 py-2 text-[11px] text-gray-500">
+              <span class="h-1.5 w-1.5 animate-ping rounded-full bg-blue-500"></span>
+              专家还在工作，进度每 20 秒自动刷新；页数多会久一些（20 页约 10-20 分钟）
             </div>
           </div>
         </div>

@@ -178,7 +178,13 @@ def _step(tid: str, title: str, status: str = "ok", detail: str = "") -> None:
             "at": time.strftime("%H:%M:%S"),
         }
     )
+    t["updated"] = time.strftime("%H:%M:%S")
     _save_task(tid)
+
+
+def _agent_mode(agent: Dict[str, Any]) -> str:
+    cfg = agent.get("config") or {}
+    return str(cfg.get("conversation_mode") or "")
 
 
 def _agents() -> List[Dict[str, Any]]:
@@ -242,11 +248,53 @@ async def _chat(agent_id: str, text: str, tid: str, on_frame=None) -> List[Dict[
     return frames
 
 
+def _progress(tid: str, note: str = "") -> None:
+    """每 20 秒刷新一次「进度」步骤：已用时长 + 帧数 + outbox 状态，保证界面一直有正向反馈"""
+    t = TASKS.get(tid)
+    if not t:
+        return
+    started = float(t.get("start") or time.time())
+    el = int(time.time() - started)
+    frames = int(t.get("frames") or 0)
+    steps = t["steps"]
+    box = t.get("outbox") or ""
+    files = 0
+    if box and os.path.isdir(box):
+        files = len([x for x in os.listdir(box) if x.lower().endswith((".pptx", ".ppt"))])
+    title = f"进度 · 已 {el // 60} 分 {el % 60:02d} 秒"
+    detail = f"收到 {frames} 帧 · outbox {files} 个文件" + (f" · {note}" if note else "")
+    if steps and steps[-1]["title"].startswith("进度"):
+        steps[-1].update(title=title, at=time.strftime("%H:%M:%S"), detail=detail, status="ok")
+    else:
+        _step(tid, title, "ok", detail)
+    else_note = None
+    _ = else_note
+
+
+def _start_ticker(tid: str) -> None:
+    """后台线程：不管 WS 有没有帧，都每 20 秒推进一次进度步骤"""
+    import threading
+
+    def _loop() -> None:
+        while True:
+            t = TASKS.get(tid)
+            if not t or t.get("finished"):
+                return
+            try:
+                _progress(tid)
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(20)
+
+    threading.Thread(target=_loop, daemon=True).start()
+
+
 def _heartbeat(tid: str, frames: int) -> None:
     """长任务给个「还在跑」的活口：同一条步骤原地更新，不刷屏"""
     t = TASKS.get(tid)
     if not t:
         return
+    t["frames"] = int(frames)
     started = float(t.get("start") or time.time())
     mins = max(1, int((time.time() - started) / 60))
     title = f"octop 处理中 · 已 {mins} 分钟 · {frames} 帧"
@@ -348,13 +396,24 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
     try:
         expert = body.get("expertId") or DEFAULT_EXPERT
         t["start"] = time.time()
+        _start_ticker(tid)
         _step(tid, "连接 octop", "ok", f"{OCTOP_URL} · {mint_token()[:12]}…")
         agent = ensure_agent(expert)
+        if _agent_mode(agent) == "craft":
+            _step(
+                tid,
+                "该专家模式不支持",
+                "fail",
+                f"{agent.get('name')} 是 craft / local_shell 模式，只能在 octop 自带界面里用；请换成 研究报告主笔 / 投研报告专家 / 国研助手",
+            )
+            _finish(tid, False, "该专家为 craft 模式，无法通过 API 驱动")
+            return
         aid = agent.get("agent_id")
         t["agent"] = aid
         _step(tid, "准备专家 agent", "ok", f"{agent.get('name')} · {aid} · expert={agent.get('expert_id')}")
 
         inbox, outbox = _inbox(aid), _outbox(aid)
+        t["outbox"] = outbox
         for old in glob.glob(os.path.join(outbox, "*.pptx")):
             try:
                 os.remove(old)
@@ -646,6 +705,8 @@ async def octop_experts():
                     "name": nm,
                     "desc": (a.get("description") or a.get("goal") or "已实例化的专家（可直接调用）")[:80],
                     "kind": "agent",
+            "mode": _agent_mode(a),
+            "usable": _agent_mode(a) != "craft",
                 }
             )
     except Exception:  # noqa: BLE001
@@ -740,4 +801,8 @@ async def octop_task(tid: str):
     if not t:
         return fail_response(message="任务不存在或已过期", code=4004)
     TASKS.setdefault(tid, t)
-    return success_response(t)
+    data = dict(t)
+    data["startedAt"] = int(float(t.get("start") or 0))
+    data["frames"] = int(t.get("frames") or 0)
+    data["finished"] = bool(t.get("finished"))
+    return success_response(data)
