@@ -1150,6 +1150,51 @@ def _chart_into_slide(slide, box, chart: Dict[str, Any]) -> bool:
         return False
 
 
+def _bullet_rows(slide, left: int, top: int, width: int, bullets: List[str], pt: int, row_h: int, gap: int) -> int:
+    """要点行卡片：浅底 + 左侧色条 + 文本（都用 textbox 拼，避免形状默认阴影）"""
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import MSO_ANCHOR
+    from pptx.util import Emu, Pt
+
+    emu_pt = int(Emu(12700).emu)
+    written = 0
+    y = top
+    chars_per_line = max(8, int(width / (emu_pt * pt * 1.16)))
+    for i, text in enumerate(bullets):
+        txt = str(text)
+        lines = max(1, -(-len(txt) // chars_per_line))
+        h = int(max(row_h, emu_pt * pt * (lines * 1.55 + 0.9)))
+        try:
+            card = slide.shapes.add_textbox(Emu(left), Emu(y), Emu(width), Emu(h))
+            card.fill.solid()
+            card.fill.fore_color.rgb = RGBColor(0xF8, 0xFA, 0xFC)
+            card.line.color.rgb = RGBColor(0xE2, 0xE8, 0xF0)
+            card.line.width = Pt(0.75)
+            bar = slide.shapes.add_textbox(Emu(left), Emu(y), Emu(emu_pt * 22), Emu(h))
+            bar.fill.solid()
+            bar.fill.fore_color.rgb = RGBColor(*_CHART_COLORS[i % len(_CHART_COLORS)])
+            bar.line.fill.background()
+            tb = slide.shapes.add_textbox(
+                Emu(left + emu_pt * 40), Emu(y), Emu(width - emu_pt * 52), Emu(h)
+            )
+            tf = tb.text_frame
+            tf.word_wrap = True
+            tf.margin_top = 0
+            tf.margin_bottom = 0
+            tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+            tf.text = txt
+            for para in tf.paragraphs:
+                para.line_spacing = 1.2
+                for run in para.runs:
+                    run.font.size = Pt(pt)
+                    run.font.color.rgb = RGBColor(0x1E, 0x29, 0x3B)
+            written += len(txt)
+        except Exception:  # noqa: BLE001
+            continue
+        y += h + gap
+    return written
+
+
 def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]], slide_w: int = 0, slide_h: int = 0, chart_dir: str = "") -> Dict[str, int]:
     """一页新内容：标题沿用模板标题框（或自建），正文自建文本框，旧文字全清，大图换原生图表"""
     from pptx.util import Emu, Pt
@@ -1261,47 +1306,25 @@ def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]]
         need = int(Emu(12700).emu * line_pt * (per_col * 1.75 + 0.8))
         if need > 0:
             bh = min(bh, max(need, int(SH * 0.16)))
-        box = slide.shapes.add_textbox(Emu(left), Emu(by), Emu(avail), Emu(bh))
-        # 只有压在模板照片/深色底上时才铺白底，纯白页面保持干净
-        over_pic = bg_pic or any(
-            int(p.left or 0) < left + avail and int(p.top or 0) < by + bh and int(p.top or 0) + int(p.height or 0) > by
-            for p in keep_pics
-        )
-        if over_pic or int(page.get("index") or 0) == 1:
-            try:
-                from pptx.dml.color import RGBColor
-
-                box.fill.solid()
-                box.fill.fore_color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
-            except Exception:  # noqa: BLE001
-                pass
-        tf = box.text_frame
-        tf.word_wrap = True
-        if len(bullets) >= 5 and avail >= SW * 0.6:
-            half = (len(bullets) + 1) // 2
-            left_bullets, right_bullets = bullets[:half], bullets[half:]
-            _drop_shape(box)
-            col_w = int(avail * 0.47)
-            gaps = int(avail * 0.06)
-            for idx, chunk in enumerate((left_bullets, right_bullets)):
-                if not chunk:
-                    continue
-                cb = slide.shapes.add_textbox(
-                    Emu(left + idx * (col_w + gaps)), Emu(by), Emu(col_w), Emu(bh)
-                )
-                if over_pic or int(page.get("index") or 0) == 1:
-                    try:
-                        from pptx.dml.color import RGBColor
-
-                        cb.fill.solid()
-                        cb.fill.fore_color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
-                    except Exception:  # noqa: BLE001
-                        pass
-                ctf = cb.text_frame
-                ctf.word_wrap = True
-                stat["written"] += _set_text_keep_style(ctf, chunk, 15)
-        else:
-            stat["written"] += _set_text_keep_style(tf, bullets, 16)
+        pt = 15 if len(bullets) >= 5 else 17
+        cols = 2 if len(bullets) >= 5 and avail >= SW * 0.6 else 1
+        per_col = (len(bullets) + cols - 1) // cols
+        row_h = int(Emu(12700).emu * pt * 2.0)
+        gap = int(SH * 0.018)
+        col_w = int(avail * 0.47) if cols == 2 else avail
+        col_gap = int(avail * 0.06) if cols == 2 else 0
+        top = by
+        if cols == 1:
+            need = per_col * row_h + (per_col - 1) * gap
+            if need < bh:
+                top = by + int((bh - need) * 0.25)
+        for ci in range(cols):
+            chunk = bullets[ci * per_col: (ci + 1) * per_col]
+            if not chunk:
+                continue
+            stat["written"] += _bullet_rows(
+                slide, left + ci * (col_w + col_gap), top, col_w, chunk, pt, row_h, gap
+            )
 
     return stat
 
