@@ -18,6 +18,7 @@ import base64
 import glob
 import hashlib
 import hmac
+import io
 import json
 import os
 import shutil
@@ -28,6 +29,8 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 from fastapi import APIRouter, Body, Depends
+
+from app.core.deps import get_current_user
 
 from app.core.database import SessionLocal
 from app.core.perms import require_perm
@@ -44,6 +47,17 @@ AGENTS_DIR = os.getenv("OCTOP_AGENTS_DIR", "/octop-agents")
 OCTOP_DB = os.getenv("OCTOP_DB", "/octop-data/octop.db")
 DEFAULT_EXPERT = os.getenv("OCTOP_EXPERT", "drcnet-report")
 TASKS: Dict[str, Dict[str, Any]] = {}
+
+
+def _finish(tid: str, ok: bool = True, error: Optional[str] = None) -> None:
+    """收尾：状态置 done/failed，供前端轮询"""
+    t = TASKS.get(tid)
+    if not t:
+        return
+    t["status"] = "done" if ok else "failed"
+    t["error"] = error
+    t["end"] = time.time()
+    t["cost"] = round(t["end"] - t.get("start", t["end"]), 1)
 
 
 def _b64u(raw: bytes) -> bytes:
@@ -436,6 +450,129 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
     except Exception as exc:  # noqa: BLE001
         t.update(status="failed", error=str(exc)[:300])
         _step(tid, "失败", "fail", str(exc)[:200])
+
+
+async def _wait_text(outbox: str, timeout: int = 1500) -> Optional[str]:
+    """等 outbox 里出现 .md/.txt 且体积稳定，返回内容（文字报告用）"""
+    deadline = time.time() + timeout
+    last, stable = -1, 0
+    while time.time() < deadline:
+        try:
+            files = [f for f in os.listdir(outbox) if f.lower().endswith((".md", ".txt", ".markdown"))]
+        except OSError:
+            files = []
+        if files:
+            files.sort(key=lambda f: os.path.getmtime(os.path.join(outbox, f)), reverse=True)
+            path = os.path.join(outbox, files[0])
+            size = os.path.getsize(path)
+            if size > 200 and size == last:
+                stable += 1
+                if stable >= 2:
+                    return io.open(path, encoding="utf-8", errors="replace").read()
+            else:
+                stable = 0
+            last = size
+        await asyncio.sleep(1.5)
+    return None
+
+
+def _run_report(tid: str, body: Dict[str, Any]) -> None:
+    """octop 专家写文字报告（Markdown），与 PPT 走同一套 inbox/outbox 机制"""
+    t = TASKS[tid]
+    try:
+        expert = body.get("expertId") or DEFAULT_EXPERT
+        t["start"] = time.time()
+        _step(tid, "连接 octop", "ok", OCTOP_URL)
+        agent = ensure_agent(expert)
+        aid = agent.get("agent_id")
+        t["agent"] = aid
+        _step(tid, "准备专家 agent", "ok", f"{aid} · expert={expert}")
+
+        inbox, outbox = _inbox(aid), _outbox(aid)
+        os.makedirs(inbox, exist_ok=True)
+        os.makedirs(outbox, exist_ok=True)
+        for f in os.listdir(outbox):
+            if f.lower().endswith((".md", ".txt", ".markdown")):
+                try:
+                    os.remove(os.path.join(outbox, f))
+                except OSError:
+                    pass
+
+        year = int(body.get("year") or time.localtime().tm_year)
+        codes = [str(c) for c in (body.get("datasets") or ["daily_by_project", "daily_by_month", "ledger"])]
+        from app.core.database import SessionLocal
+
+        db = SessionLocal()
+        try:
+            data_md = _build_digest(db, None, codes, year)
+        finally:
+            db.close()
+        io.open(os.path.join(inbox, "data.md"), "w", encoding="utf-8").write(data_md)
+        _step(tid, "投放数据", "ok", f"{len(data_md)} 字 · {len(codes)} 个数据集")
+
+        kind = str(body.get("reportKind") or "monthly")
+        extra = str(body.get("extra") or "").strip()
+        prompt = (
+            f"请以「{expert}」的专业身份，基于 inbox/data.md 里的真实工作数据，"
+            f"写一份 {year} 年 {('月度' if kind == 'monthly' else '周度' if kind == 'weekly' else '年度')}工作总结报告。\n"
+            "要求：Markdown 输出；结构 4-6 段（本月/本周期概览、项目进展、关键问题、数据洞察、下阶段计划）；"
+            "所有数字必须来自 data.md，不要编造；每段先用一句话给结论再给依据；总长 800-1500 字。\n"
+            f"写完后把全文保存到 outbox/report.md。{('补充要求：' + extra) if extra else ''}"
+        )
+        io.open(os.path.join(inbox, "task.md"), "w", encoding="utf-8").write(prompt)
+
+        frames = asyncio.run(_drive_text(aid, prompt, tid, outbox))
+        _step(tid, "专家已产出", "ok", f"{frames} 帧")
+        text = _wait_text_sync(outbox)
+        if not text:
+            _finish(tid, ok=False, error="专家没有产出报告文件（可再试一次）")
+            return
+        t["output"] = {"markdown": text}
+        _step(tid, "完成", "ok", f"{len(text)} 字")
+        _finish(tid, ok=True)
+    except Exception as exc:  # noqa: BLE001
+        _finish(tid, ok=False, error=f"{type(exc).__name__}: {exc}"[:300])
+
+
+async def _drive_text(agent_id: str, prompt: str, tid: str, outbox: str) -> int:
+    chat = asyncio.create_task(_chat(agent_id, prompt, tid, None))
+    poll = asyncio.create_task(_wait_text(outbox))
+    frames: List[Dict[str, Any]] = []
+    try:
+        done, _pending = await asyncio.wait({chat, poll}, return_when=asyncio.FIRST_COMPLETED)
+        if poll in done and poll.result():
+            _step(tid, "报告已落盘", "ok", "outbox/report.md")
+        if chat.done():
+            try:
+                frames = chat.result()
+            except Exception:  # noqa: BLE001
+                frames = []
+    finally:
+        for task in (chat, poll):
+            if not task.done():
+                task.cancel()
+        await asyncio.sleep(0.2)
+    return len(frames)
+
+
+def _wait_text_sync(outbox: str) -> Optional[str]:
+    try:
+        files = [f for f in os.listdir(outbox) if f.lower().endswith((".md", ".txt", ".markdown"))]
+    except OSError:
+        return None
+    if not files:
+        return None
+    files.sort(key=lambda f: os.path.getmtime(os.path.join(outbox, f)), reverse=True)
+    return io.open(os.path.join(outbox, files[0]), encoding="utf-8", errors="replace").read()
+
+
+@router.post("/ppt/octop/report", summary="用 octop 专家写文字报告", dependencies=[Depends(require_perm("report.ai.view"))])
+async def octop_report(body: Dict[str, Any] = Body(default_factory=dict), user=Depends(get_current_user)):
+    tid = hashlib.md5(f"{time.time()}{body.get('title','')}".encode()).hexdigest()[:12]
+    TASKS[tid] = {"status": "running", "steps": [], "output": None, "error": None, "start": time.time()}
+    body["username"] = getattr(user, "username", "admin")
+    threading.Thread(target=_run_report, args=(tid, body), daemon=True).start()
+    return success_response({"taskId": tid, "id": tid})
 
 
 @router.get("/ppt/octop/experts", summary="octop 专家模板列表", dependencies=[Depends(require_perm("report.ai.view"))])

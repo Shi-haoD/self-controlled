@@ -67,6 +67,61 @@ const uploading = ref(false);
 const uploadForm = reactive({ name: '', category: '通用', desc: '' });
 const pickedFile = ref<File | null>(null);
 
+const searchText = ref('');
+const sourceFilter = ref<'all' | 'local' | 'octop' | 'manual'>('all');
+const sortBy = ref<'new' | 'pages'>('new');
+const selecting = ref(false);
+const selectedIds = ref<number[]>([]);
+
+const shownDocs = computed(() => {
+  let list = docs.value.slice();
+  const q = searchText.value.trim().toLowerCase();
+  if (q) list = list.filter((d: any) => String(d.name || '').toLowerCase().includes(q));
+  if (sourceFilter.value !== 'all') {
+    list = list.filter((d: any) => {
+      const src = String(d.source || '');
+      if (sourceFilter.value === 'manual') return src !== 'ai' && src !== 'octop';
+      return src === sourceFilter.value;
+    });
+  }
+  list.sort((a: any, b: any) =>
+    sortBy.value === 'pages'
+      ? slideCount(b) - slideCount(a)
+      : String(b.update_time || '').localeCompare(String(a.update_time || '')),
+  );
+  return list;
+});
+
+function thumbUrl(d: any) {
+  return `/uploads/ppt-preview/doc-${d.id}/1.png`;
+}
+function goAi(t: any) {
+  router.push({ path: '/report/ai', query: { pptTemplate: String(t.id) } });
+}
+function togglePick(id: number) {
+  const i = selectedIds.value.indexOf(id);
+  if (i >= 0) selectedIds.value.splice(i, 1);
+  else selectedIds.value.push(id);
+}
+async function deleteSelected() {
+  if (!selectedIds.value.length) return;
+  try {
+    await ElMessageBox.confirm(`确定删除选中的 ${selectedIds.value.length} 份 PPT？`, '批量删除', {
+      type: 'warning',
+    });
+    for (const id of [...selectedIds.value]) {
+      const d = docs.value.find((x: any) => x.id === id);
+      if (d) await pptApi.removeDoc(d.id);
+    }
+    selectedIds.value = [];
+    selecting.value = false;
+    await load();
+    ElMessage.success('已删除');
+  } catch (e: any) {
+    if (e !== 'cancel') ElMessage.error(e.message || '删除失败');
+  }
+}
+
 const COLOR_PRESETS = ['#3B82F6', '#6366F1', '#8B5CF6', '#EC4899', '#EF4444', '#F59E0B', '#10B981', '#0EA5E9'];
 
 async function load() {
@@ -251,6 +306,31 @@ onMounted(load);
         <el-radio-button value="template">我的模板（{{ myTemplates.length }}）</el-radio-button>
         <el-radio-button value="public">公共模板（{{ publicTemplates.length }}）</el-radio-button>
       </el-radio-group>
+      <template v-if="tab === 'mine'">
+        <el-input
+          v-model="searchText"
+          size="small"
+          placeholder="搜索标题"
+          clearable
+          style="width: 150px"
+        />
+        <el-select v-model="sourceFilter" size="small" style="width: 120px">
+          <el-option label="全部来源" value="all" />
+          <el-option label="AI · 本地" value="local" />
+          <el-option label="AI · octop" value="octop" />
+          <el-option label="手写" value="manual" />
+        </el-select>
+        <el-select v-model="sortBy" size="small" style="width: 110px">
+          <el-option label="最新在前" value="new" />
+          <el-option label="页数多在前" value="pages" />
+        </el-select>
+        <el-button size="small" :type="selecting ? 'warning' : 'default'" @click="selecting = !selecting; selectedIds = []">
+          {{ selecting ? '退出多选' : '多选' }}
+        </el-button>
+        <el-button v-if="selecting" size="small" type="danger" :disabled="!selectedIds.length" @click="deleteSelected">
+          删除所选（{{ selectedIds.length }}）
+        </el-button>
+      </template>
       <div class="ml-auto flex gap-2">
         <el-button size="small" @click="openGen">生成记录</el-button>
         <el-button size="small" @click="load">刷新</el-button>
@@ -267,19 +347,30 @@ onMounted(load);
       <!-- 我的 PPT -->
       <div v-if="tab === 'mine'" class="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
         <div
-          v-for="d in docs"
+          v-for="d in shownDocs"
           :key="d.id"
           class="group flex cursor-pointer flex-col overflow-hidden rounded-lg border bg-white shadow-sm transition hover:shadow-md dark:border-gray-700 dark:bg-gray-900"
-          @click="openItem(d)"
+          @click="selecting ? togglePick(d.id) : openItem(d)"
         >
-          <!-- 首页缩略图 -->
+          <!-- 首页缩略图（真实渲染图，加载失败回落到色块） -->
           <div class="relative aspect-[16/9] w-full overflow-hidden" :style="{ background: thumbOf(d).bg }">
-            <div class="flex h-full flex-col justify-center px-3 text-white">
+            <img
+              :src="thumbUrl(d)"
+              class="h-full w-full object-cover"
+              loading="lazy"
+              alt=""
+              @error="(e) => ((e.target as HTMLImageElement).style.display = 'none')"
+            />
+            <div class="pointer-events-none absolute inset-0 flex flex-col justify-center px-3 text-white opacity-0">
               <div class="line-clamp-2 text-sm font-semibold drop-shadow">{{ thumbOf(d).title }}</div>
-              <div v-for="(l, i) in thumbOf(d).lines" :key="i" class="mt-1 truncate text-[10px] opacity-80">
-                {{ l }}
-              </div>
             </div>
+            <input
+              v-if="selecting"
+              type="checkbox"
+              class="absolute left-2 top-2 h-4 w-4"
+              :checked="selectedIds.includes(d.id)"
+              @click.stop="togglePick(d.id)"
+            />
             <div class="absolute bottom-1 right-2 rounded bg-black/40 px-1 text-[10px] text-white">
               {{ slideCount(d) }} 页
             </div>
@@ -337,8 +428,7 @@ onMounted(load);
               {{ thumbOf(t).count || '?' }} 页
             </div>
             <div class="absolute inset-0 hidden items-center justify-center gap-2 bg-black/45 group-hover:flex">
-              <el-button size="small" type="primary" @click.stop="openEditor(undefined, t)">用这套</el-button>
-              <el-button size="small" type="success" @click.stop="openAi(t)">AI 生成</el-button>
+              <el-button size="small" type="success" @click.stop="goAi(t)">AI 生成</el-button>
               <el-button size="small" @click.stop="previewTemplate(t)">预览</el-button>
               <el-button v-if="t.file_url" size="small" @click.stop="downloadTemplate(t)">下载</el-button>
             </div>

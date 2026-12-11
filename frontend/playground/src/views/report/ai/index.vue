@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { useAccessStore } from '@vben/stores';
+import { useRoute } from 'vue-router';
 
 import { message } from 'ant-design-vue';
 
@@ -807,9 +808,136 @@ async function copyMd() {
   message.success('已复制到剪贴板');
 }
 
+// ── 用模板生成 PPT（在 AI 报告页内执行，过程/结果都在右栏）────────────────
+const route = useRoute();
+const pptOpen = ref(false);
+const pptYear = ref<number>(new Date().getFullYear());
+const pptDatasets = ref<string[]>(['daily_by_project', 'daily_by_month', 'ledger']);
+const pptExpert = ref('drcnet-report');
+const pptExperts = ref<any[]>([]);
+const pptExtra = ref('');
+const pptRunning = ref(false);
+const pptSteps = ref<any[]>([]);
+const pptTaskId = ref('');
+const pptDocId = ref<number | null>(null);
+const pptPages = ref<string[]>([]);
+const pptPageCount = ref(0);
+const pptTitle = ref('');
+let pptTimer: any = null;
+const pptDatasetOptions = [
+  { value: 'daily_by_project', label: '项目工时' },
+  { value: 'daily_by_month', label: '月度趋势' },
+  { value: 'ledger', label: '工作台账' },
+  { value: 'plan', label: '年度计划' },
+  { value: 'issue', label: '问题记录' },
+];
+
+async function loadPptOptions() {
+  try {
+    const [tpls, exps] = await Promise.all([
+      requestClient.get<any>('/biz/pptTemplates', { params: { page: 1, pageSize: 100 } }),
+      pptApi.octopExperts(),
+    ]);
+    pptTemplates.value = (tpls?.items || tpls?.rows || []).filter((t: any) => t.file_url);
+    pptExperts.value = exps || [];
+    if (!pptExperts.value.some((e: any) => e.id === pptExpert.value)) {
+      pptExpert.value = pptExperts.value[0]?.id || 'drcnet-report';
+    }
+  } catch {
+    /* 忽略 */
+  }
+}
+
+function openPptMode(templateId?: number | string | null) {
+  pptOpen.value = true;
+  if (templateId != null) pptTemplateId.value = Number(templateId);
+  pptTitle.value = '';
+  rightTab.value = 'steps';
+  if (!pptTemplates.value.length) void loadPptOptions();
+}
+
+async function pollPpt() {
+  if (!pptTaskId.value) return;
+  try {
+    const d = await pptApi.octopTask(pptTaskId.value);
+    pptSteps.value = d?.steps || [];
+    if (d?.status === 'done' || d?.status === 'failed') {
+      clearInterval(pptTimer);
+      pptTimer = null;
+      pptRunning.value = false;
+      if (d?.status === 'failed') {
+        message.error(d?.error || '生成失败');
+        return;
+      }
+      const out = d?.output || {};
+      pptDocId.value = Number(out.docId || 0) || null;
+      pptTitle.value = out.title || pptTitle.value;
+      if (pptDocId.value) {
+        try {
+          const r = await pptApi.docSlides(pptDocId.value);
+          pptPages.value = r?.images || (r?.slides || []).map((x: any) => x.url || x);
+          pptPageCount.value = r?.count || pptPages.value.length;
+        } catch {
+          pptPages.value = [];
+        }
+      }
+      rightTab.value = 'result';
+      message.success('PPT 已生成，可在「我的 PPT」里继续编辑');
+    }
+  } catch {
+    /* 继续轮询 */
+  }
+}
+
+function downloadPpt() {
+  if (!pptDocId.value) return;
+  void pptApi.docDownload(pptDocId.value, `${pptTitle.value || 'ppt'}.pptx`);
+}
+
+async function startPpt() {
+  if (!pptTemplateId.value) {
+    message.warning('先生成一个模板');
+    return;
+  }
+  pptOpen.value = true;
+  pptRunning.value = true;
+  pptSteps.value = [];
+  pptPages.value = [];
+  pptDocId.value = null;
+  pptTaskId.value = '';
+  rightTab.value = 'steps';
+  try {
+    const r = await pptApi.octopStart({
+      templateId: pptTemplateId.value,
+      title: pptTitle.value || `${pptYear.value} 年度工作汇报`,
+      year: pptYear.value,
+      datasets: pptDatasets.value,
+      expertId: pptExpert.value,
+      extra: pptExtra.value,
+    });
+    pptTaskId.value = r?.taskId || r?.id || (r as any)?.data?.taskId;
+    if (!pptTaskId.value) throw new Error('任务创建失败');
+    clearInterval(pptTimer);
+    pptTimer = setInterval(pollPpt, 2000);
+    void pollPpt();
+  } catch (e: any) {
+    pptRunning.value = false;
+    message.error(e?.message || '启动失败');
+  }
+}
+
+onBeforeUnmount(() => {
+  if (pptTimer) clearInterval(pptTimer);
+});
+
 onMounted(() => {
   applyTypeRange(type.value);
   void loadPptMeta();
+  const tpl = route.query.pptTemplate;
+  if (tpl) {
+    void loadPptOptions();
+    openPptMode(Number(tpl));
+  }
 });
 </script>
 
@@ -982,6 +1110,67 @@ onMounted(() => {
         </button>
 
         <button
+          class="mb-2 flex w-full items-center justify-center gap-1 rounded-lg border border-emerald-500/60 px-4 py-2 text-xs text-emerald-600 transition hover:bg-emerald-50 dark:border-emerald-500"
+          @click="openPptMode()"
+        >
+          🖼 用模板生成 PPT
+        </button>
+
+        <div
+          v-if="pptOpen"
+          class="mb-3 rounded-lg border border-emerald-200 bg-emerald-50/50 p-3 dark:border-emerald-800 dark:bg-emerald-900/10"
+        >
+          <div class="mb-2 flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+            <span>🖼 用模板生成 PPT</span>
+            <span class="ml-auto cursor-pointer text-[11px] text-gray-400" @click="pptOpen = false">收起</span>
+          </div>
+
+          <label class="mb-1 block text-[11px] text-gray-500">模板</label>
+          <select v-model="pptTemplateId" class="mb-2 w-full rounded border bg-white p-1.5 text-xs dark:border-gray-600 dark:bg-gray-900">
+            <option :value="null">请选择模板</option>
+            <option v-for="t in pptTemplates" :key="t.id" :value="t.id">{{ t.name }}</option>
+          </select>
+
+          <div class="mb-2 grid grid-cols-2 gap-2">
+            <div>
+              <label class="mb-1 block text-[11px] text-gray-500">年份</label>
+              <input v-model.number="pptYear" type="number" class="w-full rounded border bg-transparent p-1.5 text-xs dark:border-gray-600" />
+            </div>
+            <div>
+              <label class="mb-1 block text-[11px] text-gray-500">专家</label>
+              <select v-model="pptExpert" class="w-full rounded border bg-white p-1.5 text-xs dark:border-gray-600 dark:bg-gray-900">
+                <option v-for="e in pptExperts" :key="e.id" :value="e.id">{{ e.name }}</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="mb-1 block text-[11px] text-gray-500">数据</label>
+          <div class="mb-2 flex flex-wrap gap-2 text-[11px]">
+            <label v-for="d in pptDatasetOptions" :key="d.value" class="flex items-center gap-1">
+              <input v-model="pptDatasets" type="checkbox" :value="d.value" />{{ d.label }}
+            </label>
+          </div>
+
+          <input
+            v-model="pptExtra"
+            placeholder="额外要求（如：必须 20 页 / 突出 AI 能力）"
+            class="mb-2 w-full rounded border bg-transparent p-1.5 text-xs dark:border-gray-600"
+          />
+
+          <button
+            class="flex w-full items-center justify-center gap-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-medium text-white disabled:opacity-60"
+            :disabled="pptRunning"
+            @click="startPpt"
+          >
+            <span v-if="pptRunning" class="h-3 w-3 animate-spin rounded-full border-2 border-white/40 border-t-white"></span>
+            {{ pptRunning ? '专家生成中（约 8-15 分钟）' : '开始生成 PPT' }}
+          </button>
+          <div class="mt-1 text-[10px] leading-4 text-gray-500">
+            由 octop 专家真实读模板重排；生成后可到「我的 PPT」继续编辑或下载。
+          </div>
+        </div>
+
+        <button
           class="mt-4 flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm shadow-blue-600/20 transition hover:from-blue-700 hover:to-indigo-700 disabled:opacity-60"
           :disabled="loading"
           @click="generate"
@@ -1087,7 +1276,7 @@ onMounted(() => {
         <span v-if="rightTab === 'result' && activeMode === 'report' && result" class="text-xs text-gray-400">{{ result.period }}</span>
         <span v-if="rightTab === 'result' && activeMode === 'wecom' && wecomText" class="text-xs text-gray-400">{{ weeklyPeriod }}</span>
         <div class="ml-auto flex flex-wrap gap-2">
-          <template v-if="rightTab === 'result' && activeMode === 'wecom'">
+          <template v-if="rightTab === 'result' && activeMode === 'wecom' && !pptOpen">
             <button class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600" :disabled="!wecomText" @click="copyWeekly">
               复制
             </button>
@@ -1098,7 +1287,7 @@ onMounted(() => {
               打印 / 导出 PDF
             </button>
           </template>
-          <template v-else-if="rightTab === 'result'">
+          <template v-else-if="rightTab === 'result' && !pptOpen">
             <button class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600" :disabled="!result" @click="copyMd">
               复制
             </button>
@@ -1124,8 +1313,50 @@ onMounted(() => {
 
       <div class="min-h-0 flex-1 overflow-auto p-5">
         <!-- 执行过程 -->
+        <!-- PPT 执行过程 -->
         <div
-          v-if="rightTab === 'steps'"
+          v-if="rightTab === 'steps' && pptOpen"
+          class="mb-3 rounded-xl border bg-gray-50/70 dark:border-gray-700 dark:bg-gray-800/40"
+        >
+          <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
+            <span class="text-xs font-medium text-gray-600 dark:text-gray-300">PPT 生成过程（octop 专家）</span>
+            <span v-if="pptRunning" class="animate-pulse text-[11px] text-blue-600">进行中…</span>
+            <span class="text-[11px] text-gray-400">共 {{ pptSteps.length }} 步</span>
+            <div class="ml-auto text-[11px] text-gray-400">
+              {{ pptTaskId ? '任务 ' + pptTaskId : '尚未开始' }}
+            </div>
+          </div>
+          <div class="space-y-1 p-2">
+            <div v-for="(s, i) in pptSteps" :key="i" class="flex items-start gap-2 rounded px-1.5 py-1 text-[11px] leading-5">
+              <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full" :class="s.status === 'failed' ? 'bg-rose-500' : s.status === 'run' ? 'animate-pulse bg-blue-500' : 'bg-emerald-500'"></span>
+              <span class="text-gray-700 dark:text-gray-200">{{ s.title }}</span>
+              <span v-if="s.detail" class="ml-auto max-w-[55%] truncate text-[10px] text-gray-400">{{ s.detail }}</span>
+            </div>
+            <div v-if="!pptSteps.length" class="px-2 py-6 text-center text-[11px] text-gray-400">
+              选好模板点「开始生成 PPT」，这里会实时显示专家在做什么
+            </div>
+          </div>
+        </div>
+
+        <!-- PPT 结果 -->
+        <div v-if="rightTab === 'result' && pptOpen" class="space-y-3">
+          <div v-if="pptPages.length" class="rounded-xl border bg-white p-3 dark:border-gray-700 dark:bg-gray-900">
+            <div class="mb-2 flex items-center gap-2">
+              <span class="text-sm font-medium">{{ pptTitle || '生成的 PPT' }}</span>
+              <span class="rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] text-emerald-600">{{ pptPageCount }} 页</span>
+              <el-button v-if="pptDocId" size="small" type="success" class="ml-auto" @click="downloadPpt">下载 PPT</el-button>
+            </div>
+            <div class="grid gap-2 md:grid-cols-2">
+              <img v-for="(u, i) in pptPages" :key="i" :src="u" class="w-full rounded border dark:border-gray-700" loading="lazy" alt="" />
+            </div>
+          </div>
+          <div v-else class="rounded-xl border bg-white py-16 text-center text-xs text-gray-400 dark:border-gray-700 dark:bg-gray-900">
+            PPT 还没生成，先在左侧「用模板生成 PPT」里开始
+          </div>
+        </div>
+
+        <div
+          v-if="rightTab === 'steps' && !pptOpen"
           class="rounded-xl border bg-gray-50/70 dark:border-gray-700 dark:bg-gray-800/40"
         >
           <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
@@ -1189,7 +1420,7 @@ onMounted(() => {
         </div>
 
         <div
-          v-if="rightTab === 'result' && activeMode === 'wecom'"
+          v-if="rightTab === 'result' && activeMode === 'wecom' && !pptOpen"
           class="flex h-full flex-col"
         >
           <div v-if="!wecomText" class="py-20 text-center text-sm text-gray-400">
@@ -1216,7 +1447,7 @@ onMounted(() => {
         </div>
 
         <div
-          v-else-if="rightTab === 'result' && !result"
+          v-else-if="rightTab === 'result' && !result && !pptOpen"
           class="py-20 text-center text-sm text-gray-400"
         >
           <template v-if="loading">AI 正在撰写，切到「AI 执行过程」看进度</template>
@@ -1225,7 +1456,7 @@ onMounted(() => {
             <span class="text-xs">AI 会读取工作数据，写成周报/月报/述职，可直接打印成 PDF</span>
           </template>
         </div>
-        <template v-else-if="rightTab === 'result' && result">
+        <template v-else-if="rightTab === 'result' && result && !pptOpen">
           <!-- 格式切换 + 编辑/预览 -->
           <div class="mb-3 flex flex-wrap items-center gap-2">
             <div class="flex overflow-hidden rounded border text-xs dark:border-gray-600">
