@@ -262,6 +262,7 @@ async function pollTask(
 
 async function genWeekly() {
   activeMode.value = 'wecom';
+  pptOpen.value = false; // 切到企微周报时收起 PPT 面板，避免覆盖不掉
   rightTab.value = 'steps';
   weeklyLoading.value = true;
   weeklySteps.value = [];
@@ -671,6 +672,7 @@ async function doExport(format: 'docx' | 'pdf' | 'pptx') {
 
 async function generate() {
   activeMode.value = 'report';
+  pptOpen.value = false; // 走文字报告时收起 PPT 面板
   rightTab.value = 'steps';
   loading.value = true;
   steps.value = [];
