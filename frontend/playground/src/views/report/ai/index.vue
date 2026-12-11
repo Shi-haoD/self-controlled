@@ -846,14 +846,21 @@ function togglePptDataset(v: string) {
   }
 }
 
-async function loadPptOptions() {
+async function loadPptOptions(force = false) {
   try {
     const [tpls, exps] = await Promise.all([
       requestClient.get<any>('/biz/pptTemplates', { params: { page: 1, pageSize: 100 } }),
       pptApi.octopExperts(),
     ]);
     pptTemplates.value = (tpls?.items || tpls?.rows || []).filter((t: any) => t.file_url);
-    pptExperts.value = exps || [];
+    const list = Array.isArray(exps) ? exps : (exps as any)?.items || [];
+    pptExperts.value = [...list].sort((a: any, b: any) => (a.kind === 'agent' ? 0 : 1) - (b.kind === 'agent' ? 0 : 1));
+    // 默认优先「报告」类专家（研究报告主笔），否则取第一个
+    const keep = pptExperts.value.some((e: any) => e.id === pptExpert.value);
+    if (!keep) {
+      const pref = pptExperts.value.find((e: any) => /报告|主笔|投研/.test(e.name)) || pptExperts.value[0];
+      if (pref) pptExpert.value = pref.id;
+    }
     if (!pptExperts.value.some((e: any) => e.id === pptExpert.value)) {
       pptExpert.value = pptExperts.value[0]?.id || 'drcnet-report';
     }
@@ -1188,11 +1195,20 @@ onMounted(() => {
                 </el-select>
               </div>
               <div>
-                <div class="mb-1 text-[11px] text-gray-500">专家</div>
+                <div class="mb-1 flex items-center gap-1 text-[11px] text-gray-500">
+                  <span>专家</span>
+                  <span class="cursor-pointer text-emerald-600 hover:underline" @click="loadPptOptions(true)">刷新</span>
+                </div>
                 <el-select v-model="pptExpert" size="small" filterable placeholder="选专家" class="w-full">
                   <el-option v-for="e in pptExperts" :key="e.id" :label="e.name" :value="e.id">
-                    <span class="text-xs">{{ e.name }}</span>
-                    <span class="ml-2 text-[10px] text-gray-400">{{ e.desc }}</span>
+                    <div class="flex items-center gap-1.5">
+                      <span class="text-xs">{{ e.name }}</span>
+                      <span
+                        class="rounded px-1 text-[10px]"
+                        :class="e.kind === 'agent' ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-100 text-gray-500'"
+                      >{{ e.kind === 'agent' ? '已建' : '预设' }}</span>
+                    </div>
+                    <div class="truncate text-[10px] text-gray-400">{{ e.desc }}</div>
                   </el-option>
                 </el-select>
               </div>

@@ -181,10 +181,20 @@ def _step(tid: str, title: str, status: str = "ok", detail: str = "") -> None:
     _save_task(tid)
 
 
+def _agents() -> List[Dict[str, Any]]:
+    data = octop_get("/api/agents?limit=200")
+    return data if isinstance(data, list) else (data.get("items") or [])
+
+
 def ensure_agent(expert_id: str) -> Dict[str, Any]:
-    """找一个属于该专家的常驻 agent，没有就建一个。"""
-    data = octop_get("/api/agents")
-    agents = data if isinstance(data, list) else data.get("items", [])
+    """expertId 可以是 octop 专家预设 id，也可以是 "agent:<id>"（用户自己新建的专家）。"""
+    agents = _agents()
+    if str(expert_id).startswith("agent:"):
+        want = str(expert_id).split(":", 1)[1]
+        for a in agents:
+            if str(a.get("id")) == want:
+                return a
+        raise RuntimeError(f"octop 里找不到 agent {want}")
     cand = [a for a in agents if a.get("expert_id") == expert_id]
     if cand:
         cand.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
@@ -607,26 +617,45 @@ async def octop_report(body: Dict[str, Any] = Body(default_factory=dict), user=D
     return success_response({"taskId": tid, "id": tid})
 
 
-@router.get("/ppt/octop/experts", summary="octop 专家模板列表", dependencies=[Depends(require_perm("report.ai.view"))])
+@router.get("/ppt/octop/experts", summary="octop 专家（实际 agent + 预设）", dependencies=[Depends(require_perm("report.ai.view"))])
 async def octop_experts():
+    """以 octop 里真实存在的 agent 为主（含用户新建的专家），再补上还没建 agent 的预设。"""
+    items: List[Dict[str, Any]] = []
+    try:
+        names = set()
+        for a in _agents():
+            nm = a.get("name") or a.get("display_name") or str(a.get("id"))
+            names.add(nm)
+            items.append(
+                {
+                    "id": f"agent:{a.get('id')}",
+                    "agentId": a.get("id"),
+                    "name": nm,
+                    "desc": (a.get("description") or a.get("goal") or "已实例化的专家（可直接调用）")[:80],
+                    "kind": "agent",
+                }
+            )
+    except Exception:  # noqa: BLE001
+        names = set()
     try:
         data = octop_get("/api/experts")
-        items = data if isinstance(data, list) else data.get("items", [])
-        return success_response(
-            [
+        presets = data if isinstance(data, list) else data.get("items", [])
+        for e in presets:
+            nm = (e.get("label") or {}).get("zh") or e.get("id")
+            if nm in names:
+                continue
+            items.append(
                 {
                     "id": e.get("id"),
-                    "name": (e.get("label") or {}).get("zh") or e.get("id"),
+                    "agentId": None,
+                    "name": nm,
                     "desc": ((e.get("description") or {}).get("zh") or "")[:80],
+                    "kind": "preset",
                 }
-                for e in items
-            ]
-        )
-    except Exception as exc:  # noqa: BLE001
-        msg = str(exc)
-        if "401" in msg:
-            msg = "octop 令牌被拒（可能是 octop 改过密码，password_version 变了）"
-        return fail_response(message=f"连不上 octop：{msg[:120]}", code=5000)
+            )
+    except Exception:  # noqa: BLE001
+        pass
+    return success_response(items)
 
 
 @router.get("/ppt/octop/health", summary="octop 连通性", dependencies=[Depends(require_perm("report.ai.view"))])
