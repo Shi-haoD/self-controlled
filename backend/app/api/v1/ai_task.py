@@ -1150,6 +1150,51 @@ def _chart_into_slide(slide, box, chart: Dict[str, Any]) -> bool:
         return False
 
 
+_STAT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(小时|个|条|次|天|项|%|页)")
+
+
+def _stat_cards(slide, left: int, top: int, width: int, items: List[Dict[str, str]], h: int) -> int:
+    """大数字卡（stat callout）：数字大、标签小，一页最多 4 张"""
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+    from pptx.util import Emu, Pt
+
+    n = max(1, min(4, len(items)))
+    gap = int(width * 0.03)
+    cw = int((width - gap * (n - 1)) / n)
+    for i, it in enumerate(items[:n]):
+        x = left + i * (cw + gap)
+        try:
+            card = slide.shapes.add_textbox(Emu(x), Emu(top), Emu(cw), Emu(h))
+            card.fill.solid()
+            card.fill.fore_color.rgb = RGBColor(0xF8, 0xFA, 0xFC)
+            card.line.color.rgb = RGBColor(0xE2, 0xE8, 0xF0)
+            card.line.width = Pt(0.75)
+            num = slide.shapes.add_textbox(Emu(x), Emu(top + int(h * 0.10)), Emu(cw), Emu(int(h * 0.52)))
+            ntf = num.text_frame
+            ntf.vertical_anchor = MSO_ANCHOR.MIDDLE
+            ntf.text = it["value"]
+            for para in ntf.paragraphs:
+                para.alignment = PP_ALIGN.CENTER
+                for run in para.runs:
+                    run.font.size = Pt(40)
+                    run.font.bold = True
+                    run.font.color.rgb = RGBColor(*_CHART_COLORS[i % len(_CHART_COLORS)])
+            lab = slide.shapes.add_textbox(Emu(x), Emu(top + int(h * 0.62)), Emu(cw), Emu(int(h * 0.34)))
+            ltf = lab.text_frame
+            ltf.word_wrap = True
+            ltf.vertical_anchor = MSO_ANCHOR.TOP
+            ltf.text = it["label"]
+            for para in ltf.paragraphs:
+                para.alignment = PP_ALIGN.CENTER
+                for run in para.runs:
+                    run.font.size = Pt(12)
+                    run.font.color.rgb = RGBColor(0x47, 0x55, 0x69)
+        except Exception:  # noqa: BLE001
+            continue
+    return len(items[:n])
+
+
 def _bullet_rows(slide, left: int, top: int, width: int, bullets: List[str], pt: int, row_h: int, gap: int) -> int:
     """要点行卡片：浅底 + 左侧色条 + 文本（都用 textbox 拼，避免形状默认阴影）"""
     from pptx.dml.color import RGBColor
@@ -1306,6 +1351,32 @@ def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]]
         need = int(Emu(12700).emu * line_pt * (per_col * 1.75 + 0.8))
         if need > 0:
             bh = min(bh, max(need, int(SH * 0.16)))
+        # 版式多样：能抽出数字要点时，先铺一排大数字卡（stat callout）
+        stat_items: List[Dict[str, str]] = []
+        used_idx: List[int] = []
+        for st in (page.get("stats") or [])[:3]:
+            try:
+                v = str(st.get("value") or "").strip()
+                lb = str(st.get("label") or "").strip()
+                if v and lb:
+                    stat_items.append({"value": v[:12], "label": lb[:14]})
+            except Exception:  # noqa: BLE001
+                continue
+        for idx, b in enumerate(bullets if not stat_items else []):
+            m = _STAT_RE.search(b)
+            if not m:
+                continue
+            label = re.sub(r"^[^，,。；;：:]*[，,。；;：:]\s*", "", b).strip()
+            stat_items.append({"value": m.group(1) + m.group(2), "label": (label or b)[:16]})
+            used_idx.append(idx)
+            if len(stat_items) >= 3:
+                break
+        if len(stat_items) >= 2:
+            card_h = int(SH * 0.22)
+            _stat_cards(slide, left, by, avail, stat_items, card_h)
+            bullets = [b for i, b in enumerate(bullets) if i not in used_idx]
+            by = by + card_h + int(SH * 0.03)
+            bh = max(int(SH * 0.28), int(SH * 0.92) - by)
         pt = 15 if len(bullets) >= 5 else 17
         cols = 2 if len(bullets) >= 5 and avail >= SW * 0.6 else 1
         per_col = (len(bullets) + cols - 1) // cols
@@ -1337,14 +1408,15 @@ def _page_prompt(page: Dict[str, Any], ds_brief: Dict[str, Any], label: str, tot
         f"这一页模板结构：文字框 {page.get('text_count', 0)} 个，图片 {page.get('pic', 0)} 张，表格 {page.get('table', 0)} 个。"
         f"原页文字（旧的，必须被替换）：{olds or '（无）'}\n"
         f"可用数据（JSON，取自本项目真实工时/台账/计划）：\n{data}\n\n"
-        "要求：只输出 JSON，形如 {\"title\":\"本页标题\",\"bullets\":[\"要点1\",\"要点2\"]}。\n"
+        "要求：只输出 JSON，形如 {\"title\":\"本页标题\",\"stats\":[{\"value\":\"524 小时\",\"label\":\"统计数据库前台\"}],\"bullets\":[\"要点1\",\"要点2\"]}。\n"
         "硬约束：\n"
         "1) title 不超过 18 字，不要带「第X页」「本节」这类编号；\n"
         "2) bullets 3-5 条，每条不超过 26 字，一条只讲一件事，句尾不加句号；\n"
         "3) 先给结论/口径，再给数字（例：「统计数据库前台工时最高」+「524 小时」写成一条）；\n"
         "4) 必须用上面数据里的真实项目名与数字，不确定的不要编；\n"
         "5) 不要写「2025 年」「去年」这类旧年份，不要复述模板原文；\n"
-        "6) 不同页不要用同一句式开头（禁止每页都以「本月」「年度」开头）。"
+        "6) 不同页不要用同一句式开头（禁止每页都以「本月」「年度」开头）；\n"
+        "7) stats 是可选的大数字卡：只有当页上真有 2-3 个关键数字时才给，value 写成「524 小时」「37 个」这样带单位，label 不超过 12 字，且不要在 bullets 里重复这些数字。"
     )
 
 
