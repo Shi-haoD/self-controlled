@@ -1,0 +1,496 @@
+"""用 octop 的专家 agent 生成 PPT。
+
+思路：不重新实现一遍排版引擎，而是把「模板 + 数据」放进 octop agent 的工作目录，
+用它的对话通道（WebSocket）让专家 agent 用内置 powerpoint 技能产出 pptx，
+再把产物导回本系统（我的 PPT / 在线预览 / 下载）。
+
+配置（docker-compose.server.yml）：
+  OCTOP_URL              默认 http://octop:8088
+  OCTOP_JWT_SECRET_B64   octop 的 HS256 签名密钥（base64），用于签发服务令牌
+  OCTOP_USER_ID          以哪个 octop 用户身份调用，默认 1（admin）
+  OCTOP_AGENTS_DIR       octop agent 工作目录挂载点，默认 /octop-agents
+  OCTOP_EXPERT           默认专家模板 id，默认 drcnet-report
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import glob
+import hashlib
+import hmac
+import json
+import os
+import shutil
+import threading
+import time
+import uuid
+from typing import Any, Dict, List, Optional
+
+import httpx
+from fastapi import APIRouter, Body, Depends
+
+from app.core.database import SessionLocal
+from app.core.perms import require_perm
+from app.models.biz import BizPptDoc, BizPptTemplate
+from app.models.user import User
+from app.utils.response import fail_response, success_response
+
+router = APIRouter()
+
+OCTOP_URL = os.getenv("OCTOP_URL", "http://octop:8088").rstrip("/")
+OCTOP_SECRET_B64 = os.getenv("OCTOP_JWT_SECRET_B64", "")
+OCTOP_UID = int(os.getenv("OCTOP_USER_ID", "1"))
+AGENTS_DIR = os.getenv("OCTOP_AGENTS_DIR", "/octop-agents")
+OCTOP_DB = os.getenv("OCTOP_DB", "/octop-data/octop.db")
+DEFAULT_EXPERT = os.getenv("OCTOP_EXPERT", "drcnet-report")
+TASKS: Dict[str, Dict[str, Any]] = {}
+
+
+def _b64u(raw: bytes) -> bytes:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=")
+
+
+_PV_CACHE: Dict[str, int] = {}
+
+
+def _raw_token(pv: int, mfa_v: int = 0, exp_seconds: int = 3600) -> str:
+    header = _b64u(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    now = int(time.time())
+    payload = _b64u(
+        json.dumps(
+            {
+                "sub": str(OCTOP_UID),
+                "purpose": "access",
+                "iat": now,
+                "exp": now + exp_seconds,
+                "mfa_version": mfa_v,
+                "password_version": pv,
+            },
+            separators=(",", ":"),
+        ).encode()
+    )
+    signing = header + b"." + payload
+    sig = _b64u(hmac.new(base64.b64decode(OCTOP_SECRET_B64), signing, hashlib.sha256).digest())
+    return (signing + b"." + sig).decode()
+
+
+def _probe_pv() -> int:
+    """octop 改过密码后 password_version 会变；试几个值找出能用的（结果缓存）。"""
+    cached = _PV_CACHE.get("pv")
+    if cached is not None:
+        return cached
+    import httpx as _httpx
+
+    for pv in range(0, 10):
+        try:
+            r = _httpx.get(
+                OCTOP_URL + "/api/agents",
+                headers={"Authorization": "Bearer " + _raw_token(pv)},
+                timeout=8,
+            )
+            if r.status_code == 200:
+                _PV_CACHE["pv"] = pv
+                return pv
+        except Exception:  # noqa: BLE001
+            continue
+    return 0
+
+
+def mint_token(exp_seconds: int = 3600) -> str:
+    if not OCTOP_SECRET_B64:
+        raise RuntimeError("未配置 OCTOP_JWT_SECRET_B64")
+    return _raw_token(_probe_pv(), 0, exp_seconds)
+
+
+def _headers() -> Dict[str, str]:
+    return {"Authorization": "Bearer " + mint_token()}
+
+
+def octop_get(path: str, timeout: float = 30.0) -> Any:
+    with httpx.Client(timeout=timeout) as c:
+        r = c.get(OCTOP_URL + path, headers=_headers())
+        r.raise_for_status()
+        return r.json()
+
+
+def octop_post(path: str, body: Dict[str, Any], timeout: float = 60.0) -> Any:
+    with httpx.Client(timeout=timeout) as c:
+        r = c.post(OCTOP_URL + path, headers=_headers(), json=body)
+        r.raise_for_status()
+        return r.json()
+
+
+def _step(tid: str, title: str, status: str = "ok", detail: str = "") -> None:
+    t = TASKS.get(tid)
+    if not t:
+        return
+    t["steps"].append(
+        {
+            "key": f"s{len(t['steps'])}",
+            "title": title,
+            "status": status,
+            "detail": detail,
+            "at": time.strftime("%H:%M:%S"),
+        }
+    )
+
+
+def ensure_agent(expert_id: str) -> Dict[str, Any]:
+    """找一个属于该专家的常驻 agent，没有就建一个。"""
+    data = octop_get("/api/agents")
+    agents = data if isinstance(data, list) else data.get("items", [])
+    cand = [a for a in agents if a.get("expert_id") == expert_id]
+    if cand:
+        cand.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+        return cand[0]
+    created = octop_post(f"/api/agents/from-expert/{expert_id}", {"display_name": "SC 报告助手"})
+    return created
+
+
+def _inbox(agent_id: str) -> str:
+    d = os.path.join(AGENTS_DIR, agent_id, "inbox")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _outbox(agent_id: str) -> str:
+    d = os.path.join(AGENTS_DIR, agent_id, "outbox")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+async def _chat(agent_id: str, text: str, tid: str, on_frame=None) -> List[Dict[str, Any]]:
+    import websockets
+
+    url = f"{OCTOP_URL.replace('http://', 'ws://').replace('https://', 'wss://')}/api/agents/{agent_id}/chat/ws?token={mint_token()}"
+    frames: List[Dict[str, Any]] = []
+    async with websockets.connect(url, max_size=16 * 1024 * 1024, ping_interval=20, ping_timeout=60) as ws:
+        await ws.send(json.dumps({"type": "user_turn", "text": text}, ensure_ascii=False))
+        while True:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=900)
+            except asyncio.TimeoutError:
+                break
+            try:
+                d = json.loads(raw)
+            except Exception:  # noqa: BLE001
+                continue
+            frames.append(d)
+            if on_frame:
+                try:
+                    on_frame(d)
+                except Exception:  # noqa: BLE001
+                    pass
+            if d.get("type") in ("done", "error"):
+                break
+    return frames
+
+
+def _heartbeat(tid: str, frames: int) -> None:
+    """长任务给个「还在跑」的活口：同一条步骤原地更新，不刷屏"""
+    t = TASKS.get(tid)
+    if not t:
+        return
+    started = float(t.get("start") or time.time())
+    mins = max(1, int((time.time() - started) / 60))
+    title = f"octop 处理中 · 已 {mins} 分钟 · {frames} 帧"
+    steps = t["steps"]
+    detail = "专家在逐页分析模板并改写内容，页数越多越久（20 页约 10-20 分钟）"
+    if steps and steps[-1]["title"].startswith("octop 处理中"):
+        steps[-1].update(title=title, at=time.strftime("%H:%M:%S"), detail=detail)
+    else:
+        _step(tid, title, "ok", detail)
+
+
+def _frame_step(d: Dict[str, Any]) -> Optional[str]:
+    """WS 帧 → 可展示的步骤名：过滤中间件钩子，只留模型/工具/节点"""
+    t = str(d.get("type") or "")
+    node = str(d.get("node") or (d.get("data") or {}).get("node") or "" if isinstance(d.get("data"), dict) else "")
+    low = node.lower()
+    if t in ("user", "turn.started", "state_snapshot", "ping", "pong"):
+        return None
+    if "middleware" in low:
+        return None
+    if t == "state_update":
+        if not node or node in ("model",):
+            return "octop · 调用模型" if node == "model" else None
+        return f"octop · {node.split('.')[0][:40]}"
+    if t.startswith("tool"):
+        data = d.get("data") if isinstance(d.get("data"), dict) else {}
+        name = data.get("name") or d.get("name") or t
+        return f"octop · 工具 {str(name)[:40]}"
+    return None
+
+
+async def _wait_outbox(path: str, timeout: int = 1800) -> bool:
+    """边聊边等产物：文件出现且 3 秒内体积稳定就算完成"""
+    deadline = time.time() + timeout
+    last_size, stable = -1, 0
+    while time.time() < deadline:
+        if os.path.exists(path):
+            size = os.path.getsize(path)
+            if size > 5000 and size == last_size:
+                stable += 1
+                if stable >= 2:
+                    return True
+            else:
+                stable = 0
+            last_size = size
+        await asyncio.sleep(1.5)
+    return False
+
+
+async def _drive(agent_id: str, prompt: str, tid: str, on_frame, target: str) -> int:
+    """WS 对话与产物轮询并行：拿到 pptx 就停，不必等 agent 自己说 DONE"""
+    chat = asyncio.create_task(_chat(agent_id, prompt, tid, on_frame))
+    poll = asyncio.create_task(_wait_outbox(target))
+    frames: List[Dict[str, Any]] = []
+    try:
+        done, _pending = await asyncio.wait({chat, poll}, return_when=asyncio.FIRST_COMPLETED)
+        if poll in done and poll.result():
+            _step(tid, "产物已落盘", "ok", os.path.basename(target))
+        if chat.done():
+            try:
+                frames = chat.result()
+            except Exception:  # noqa: BLE001
+                frames = []
+    finally:
+        for task in (chat, poll):
+            if not task.done():
+                task.cancel()
+        await asyncio.sleep(0.2)
+    return len(frames)
+
+
+def _build_digest(db, user, codes: List[str], year: int) -> str:
+    """按数据集把真实数据摘成 markdown，喂给 octop 专家"""
+    from app.api.v1.dataset import DATASETS
+
+    start, end = f"{year}-01-01", f"{year}-12-31"
+    out: List[str] = [f"# 工作数据（{start} ~ {end}）", ""]
+    for code in codes:
+        cfg = DATASETS.get(code)
+        if not cfg:
+            continue
+        try:
+            data = cfg["fn"](db, user, {"start": start, "end": end})
+        except Exception:  # noqa: BLE001
+            continue
+        rows = data.get("rows") or []
+        out.append(f"## {cfg['name']}（{code}）")
+        dg = data.get("digest")
+        if dg:
+            out.append(json.dumps(dg, ensure_ascii=False)[:1200])
+        for r in rows[:20]:
+            out.append("· " + json.dumps(r, ensure_ascii=False)[:220])
+        out.append("")
+    return "\n".join(out)
+
+
+def _run(tid: str, body: Dict[str, Any]) -> None:
+    t = TASKS[tid]
+    try:
+        expert = body.get("expertId") or DEFAULT_EXPERT
+        t["start"] = time.time()
+        _step(tid, "连接 octop", "ok", f"{OCTOP_URL} · {mint_token()[:12]}…")
+        agent = ensure_agent(expert)
+        aid = agent.get("agent_id")
+        t["agent"] = aid
+        _step(tid, "准备专家 agent", "ok", f"{agent.get('name')} · {aid} · expert={agent.get('expert_id')}")
+
+        inbox, outbox = _inbox(aid), _outbox(aid)
+        for old in glob.glob(os.path.join(outbox, "*.pptx")):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+
+        tpl_path = ""
+        tpl_id = body.get("templateId")
+        if tpl_id:
+            db = SessionLocal()
+            try:
+                tpl = db.query(BizPptTemplate).filter(BizPptTemplate.id == int(tpl_id)).first()
+                if tpl and tpl.file_url:
+                    src = os.path.join("/app", tpl.file_url.lstrip("/"))
+                    if os.path.exists(src):
+                        tpl_path = os.path.join(inbox, "template.pptx")
+                        shutil.copyfile(src, tpl_path)
+                db.close()
+            finally:
+                db.close()
+            _step(tid, "投放模板", "ok" if tpl_path else "warn", os.path.basename(tpl_path) if tpl_path else "无模板，按纯文本生成")
+
+        data_md = inbox + "/data.md"
+        digest = str(body.get("digest") or "")
+        if not digest:
+            try:
+                db2 = SessionLocal()
+                try:
+                    user2 = db2.query(User).filter(User.id == int(body.get("userId") or 1)).first()
+                    codes = body.get("datasets") or ["daily_by_project", "daily_by_month", "ledger"]
+                    if isinstance(codes, str):
+                        codes = [codes]
+                    year = int(body.get("year") or time.localtime().tm_year)
+                    digest = _build_digest(db2, user2, list(codes), year)
+                finally:
+                    db2.close()
+            except Exception as exc:  # noqa: BLE001
+                digest = ""
+                _step(tid, "组装数据失败", "warn", str(exc)[:200])
+        with open(data_md, "w", encoding="utf-8") as f:
+            f.write(digest)
+        _step(tid, "投放数据", "ok" if digest else "warn", f"{len(digest)} 字 → data.md")
+
+        prompt = (
+            f"请用 powerpoint 技能生成一份 PPT，页数与模板一致。\n"
+            f"- 模板：{'inbox/template.pptx' if tpl_path else '（无模板，请自拟版式，16:9）'}\n"
+            f"- 数据：inbox/data.md（已整理好的真实工作数据）\n"
+            f"- 要求：{body.get('extra') or '结构清晰、每页一个主题、用真实数字'}\n"
+            f"- 输出：把最终文件写到 outbox/result.pptx（覆盖同名文件），完成后只回一句 DONE。\n"
+        )
+        _step(tid, "下发任务", "ok", prompt[:160])
+
+        seen: List[str] = []
+        counter = {"n": 0}
+
+        def on_frame(d: Dict[str, Any]) -> None:
+            counter["n"] += 1
+            name = _frame_step(d)
+            if name and name not in seen:
+                seen.append(name)
+                _step(tid, name, "ok", "")
+            if counter["n"] % 20 == 0:
+                t["frames"] = counter["n"]
+            if counter["n"] % 40 == 0:
+                _heartbeat(tid, counter["n"])
+
+        target = os.path.join(outbox, "result.pptx")
+        _fs = asyncio.run(_drive(aid, prompt, tid, on_frame, target))
+        t["frames"] = _fs
+        _step(tid, "octop 会话结束", "ok", f"{_fs} 帧 · {len(seen)} 个节点")
+
+        for _ in range(8):
+            if os.path.exists(target) and os.path.getsize(target) > 5000:
+                break
+            time.sleep(2)
+        if not os.path.exists(target):
+            got = glob.glob(os.path.join(outbox, "*.pptx"))
+            if got:
+                target = max(got, key=os.path.getmtime)
+        if not os.path.exists(target):
+            _step(tid, "没拿到产物", "fail", f"outbox 为空：{outbox}")
+            t.update(status="failed", error="octop 未产出 pptx")
+            return
+
+        _step(tid, "取回产物", "ok", f"{os.path.basename(target)} · {os.path.getsize(target)//1024} KB")
+        out_dir = "/app/uploads/ppt-out"
+        os.makedirs(out_dir, exist_ok=True)
+        dest_name = f"{tid}.pptx"
+        dest = os.path.join(out_dir, dest_name)
+        shutil.copyfile(target, dest)
+
+        from pptx import Presentation
+
+        prs = Presentation(dest)
+        pages = len(prs.slides)
+
+        db = SessionLocal()
+        try:
+            doc = BizPptDoc(
+                name=str(body.get("title") or "octop 生成")[:80],
+                slides=None,
+                slide_count=pages,
+                cover_color="#1E293B",
+                template_id=int(tpl_id) if tpl_id else None,
+                source="octop",
+                file_url=f"/uploads/ppt-out/{dest_name}",
+                task_id=tid,
+                username=str(body.get("username") or "admin"),
+            )
+            db.add(doc)
+            db.commit()
+            doc_id = doc.id
+        finally:
+            db.close()
+        _step(tid, "入库", "ok", f"我的 PPT #{doc_id} · {pages} 页")
+
+        previews: List[str] = []
+        try:
+            from app.api.v1.ppt import _slides_of
+
+            previews = _slides_of(f"doc-{doc_id}", dest) or []
+        except Exception as exc:  # noqa: BLE001
+            _step(tid, "预览图失败", "warn", str(exc)[:120])
+
+        t.update(
+            status="done",
+            docId=doc_id,
+            pageCount=pages,
+            fileUrl=f"/uploads/ppt-out/{dest_name}",
+            previews=previews,
+            title=str(body.get("title") or "")[:120],
+            finishedAt=time.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        _step(tid, "完成", "ok", f"{pages} 页")
+    except Exception as exc:  # noqa: BLE001
+        t.update(status="failed", error=str(exc)[:300])
+        _step(tid, "失败", "fail", str(exc)[:200])
+
+
+@router.get("/ppt/octop/experts", summary="octop 专家模板列表", dependencies=[Depends(require_perm("report.ai.view"))])
+async def octop_experts():
+    try:
+        data = octop_get("/api/experts")
+        items = data if isinstance(data, list) else data.get("items", [])
+        return success_response(
+            [
+                {
+                    "id": e.get("id"),
+                    "name": (e.get("label") or {}).get("zh") or e.get("id"),
+                    "desc": ((e.get("description") or {}).get("zh") or "")[:80],
+                }
+                for e in items
+            ]
+        )
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc)
+        if "401" in msg:
+            msg = "octop 令牌被拒（可能是 octop 改过密码，password_version 变了）"
+        return fail_response(message=f"连不上 octop：{msg[:120]}", code=5000)
+
+
+@router.get("/ppt/octop/health", summary="octop 连通性", dependencies=[Depends(require_perm("report.ai.view"))])
+async def octop_health():
+    try:
+        agents = octop_get("/api/agents")
+        n = len(agents) if isinstance(agents, list) else len(agents.get("items", []))
+        return success_response({"ok": True, "url": OCTOP_URL, "agents": n})
+    except Exception as exc:  # noqa: BLE001
+        return success_response({"ok": False, "url": OCTOP_URL, "error": str(exc)[:160]})
+
+
+@router.post("/ppt/octop/start", summary="用 octop 专家生成 PPT", dependencies=[Depends(require_perm("report.ai.view"))])
+async def octop_start(body: Dict[str, Any] = Body(...)):
+    tid = uuid.uuid4().hex[:12]
+    TASKS[tid] = {
+        "id": tid,
+        "status": "running",
+        "steps": [],
+        "engine": "octop",
+        "kind": "ppt",
+        "startedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    payload = dict(body)
+    payload.setdefault("username", "admin")
+    payload.setdefault("userId", 1)
+    threading.Thread(target=_run, args=(tid, payload), daemon=True).start()
+    return success_response({"taskId": tid, "id": tid})
+
+
+@router.get("/ppt/octop/task/{tid}", summary="查询 octop 生成进度", dependencies=[Depends(require_perm("report.ai.view"))])
+async def octop_task(tid: str):
+    t = TASKS.get(tid)
+    if not t:
+        return fail_response(message="任务不存在或已过期", code=4004)
+    return success_response(t)

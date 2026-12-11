@@ -8,7 +8,7 @@ import logging
 import sys
 from app.core.database import init_db, engine
 from app.models.base import Base as ModelBase
-from app.api.v1 import ai, ai_task, ai_tools, apikey, auth, automation, biz, bug, calendar, connmeta, custom, dataset, export, menu, mindmap, plan, ppt, project_info, projlink, prompt as prompt_api, report, screen, system, timezone, user, worklog
+from app.api.v1 import ai, ai_task, ai_tools, octop_ppt, apikey, auth, automation, biz, bug, calendar, connmeta, custom, dataset, export, menu, mindmap, plan, ppt, project_info, projlink, prompt as prompt_api, report, screen, system, timezone, user, worklog
 from app.utils.response import fail_response
 
 # 上传文件（PPT 模板 / 封面）走静态目录
@@ -169,4 +169,5 @@ app.include_router(project_info.router, prefix="/api/v1/project", tags=["Project
 app.include_router(screen.router, prefix="/api/v1", tags=["Screen"])
 app.include_router(dataset.router, prefix="/api/v1/dataset", tags=["Dataset"])
 app.include_router(ai_tools.router, prefix="/api/v1/report", tags=["AiTools"])
+app.include_router(octop_ppt.router, prefix="/api/v1/report", tags=["OctopPpt"])
 app.include_router(prompt_api.router, prefix="/api/v1/prompt", tags=["Prompt"])

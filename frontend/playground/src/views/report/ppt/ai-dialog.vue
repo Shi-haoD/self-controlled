@@ -37,6 +37,13 @@ const model = ref<any>(null);
 const dsList = ref<any[]>([]);
 const dsSel = ref<string[]>(['daily_by_project', 'daily_by_month', 'ledger']);
 
+const engine = ref<'local' | 'octop'>('local');
+const experts = ref<any[]>([]);
+const expertId = ref<string>('drcnet-report');
+const expertDesc = computed(
+  () => experts.value.find((e: any) => e.id === expertId.value)?.description || '',
+);
+
 const running = ref(false);
 const stepText = ref('');
 const steps = ref<any[]>([]);
@@ -75,6 +82,14 @@ watch(
     steps.value = [];
     openStep.value = {};
     title.value = `${props.templateName || '工作汇报'} · ${year.value} 年度汇报`;
+    if (!experts.value.length) {
+      try {
+        const r: any = await pptApi.octopExperts();
+        experts.value = Array.isArray(r) ? r : (r?.data?.items ?? r?.data ?? []);
+      } catch {
+        experts.value = [];
+      }
+    }
     if (!dsList.value.length) {
       try {
         const r: any = await pptApi.datasets();
@@ -128,6 +143,10 @@ async function generate() {
   steps.value = [];
   openStep.value = {};
   stepText.value = '准备中…';
+  if (engine.value === 'octop') {
+    await generateOctop();
+    return;
+  }
   try {
     const r: any = await pptApi.genStart({
       title: title.value || `${props.templateName || '汇报'}`,
@@ -145,6 +164,55 @@ async function generate() {
     stop();
     ElMessage.error(e?.response?.data?.message || e?.message || '生成失败');
   }
+}
+
+async function generateOctop() {
+  try {
+    const r: any = await pptApi.octopStart({
+      title: title.value || `${props.templateName || '汇报'}`,
+      templateId: props.templateId,
+      expertId: expertId.value,
+      year: year.value,
+      datasets: dsSel.value,
+      extra: extra.value || undefined,
+    });
+    const tid = r?.taskId ?? r?.id ?? r?.data?.taskId ?? r?.data?.id;
+    if (!tid) throw new Error('任务创建失败');
+    pollOctop(tid);
+  } catch (e: any) {
+    stop();
+    ElMessage.error(e?.response?.data?.message || e?.message || 'octop 生成失败');
+  }
+}
+
+function pollOctop(tid: string) {
+  timer = setInterval(async () => {
+    try {
+      const r: any = await pptApi.octopTask(tid);
+      const t = r?.data ?? r;
+      const list = t?.steps ?? [];
+      steps.value = list;
+      const last = list[list.length - 1];
+      if (last) {
+        stepText.value = `${last.text || last.title || ''}${last.detail ? ' · ' + String(last.detail).slice(0, 40) : ''}`;
+      }
+      if (t?.status === 'done') {
+        stop();
+        out.value = {
+          ...(t.output ?? t),
+          fileName: `${title.value || 'AI 生成'}.pptx`,
+          downloadUrl: (t.output ?? t)?.fileUrl || (t.output ?? t)?.downloadUrl,
+        };
+        ElMessage.success('octop 专家生成完成');
+        emit('done', out.value);
+      } else if (t?.status === 'error') {
+        stop();
+        ElMessage.error(t?.error || '生成失败');
+      }
+    } catch {
+      // 轮询失败忽略
+    }
+  }, 1500);
 }
 
 async function download() {
@@ -186,13 +254,42 @@ function close() {
         <el-input v-model="title" size="small" placeholder="生成的 PPT 标题" />
       </div>
       <div class="flex items-center gap-2">
+        <span class="w-16 shrink-0 text-right text-gray-500">引擎</span>
+        <el-radio-group v-model="engine" size="small">
+          <el-radio-button value="local">本地模型</el-radio-button>
+          <el-radio-button value="octop">octop 专家</el-radio-button>
+        </el-radio-group>
+        <span class="text-[11px] text-gray-400">
+          {{ engine === 'octop' ? '交给 octop 的专家 agent 做（会读模板、自己排版）' : '用本站 AI 直接生成' }}
+        </span>
+      </div>
+      <div v-if="engine === 'octop'" class="flex items-start gap-2">
+        <span class="w-16 shrink-0 pt-1 text-right text-gray-500">专家</span>
+        <div class="flex-1">
+          <el-select v-model="expertId" size="small" filterable class="w-full">
+            <el-option
+              v-for="e in experts"
+              :key="e.id"
+              :label="e.name"
+              :value="e.id"
+            >
+              <span>{{ e.name }}</span>
+              <span class="ml-2 text-[11px] text-gray-400">{{ e.id }}</span>
+            </el-option>
+          </el-select>
+          <div v-if="expertDesc" class="mt-1 text-[11px] leading-4 text-gray-400">
+            {{ expertDesc }}
+          </div>
+        </div>
+      </div>
+      <div class="flex items-center gap-2">
         <span class="w-16 shrink-0 text-right text-gray-500">年份</span>
         <el-select v-model="year" size="small" style="width: 140px">
           <el-option v-for="y in years" :key="y" :label="`${y} 年`" :value="y" />
         </el-select>
         <span class="text-[11px] text-gray-400">数据按这一年统计；模板页数不变</span>
       </div>
-      <div class="flex items-start gap-2">
+      <div v-if="engine === 'local'" class="flex items-start gap-2">
         <span class="w-16 shrink-0 pt-1 text-right text-gray-500">模型</span>
         <div class="flex-1">
           <ModelPicker

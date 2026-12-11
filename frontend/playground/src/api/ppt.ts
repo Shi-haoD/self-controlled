@@ -123,6 +123,18 @@ export const pptApi = {
   genDownload: async (url: string, filename: string) =>
     blobDownload(url, filename),
 
+  /** octop 专家：专家列表 */
+  octopExperts: () =>
+    requestClient.get<any>('/report/ppt/octop/experts', { timeout: 30_000 }),
+
+  /** octop 专家：启动生成（异步任务） */
+  octopStart: (body: any) =>
+    requestClient.post<{ id: string }>('/report/ppt/octop/start', body, { timeout: 60_000 }),
+
+  /** octop 专家：查询进度 */
+  octopTask: (id: string) =>
+    requestClient.get<any>(`/report/ppt/octop/task/${id}`, { timeout: 30_000 }),
+
   /** 我的 PPT（AI 生成）逐页图片 */
   docSlides: (id: number, refresh = 0) =>
     requestClient.get<any>(`/ppt/doc/${id}/slides`, {
