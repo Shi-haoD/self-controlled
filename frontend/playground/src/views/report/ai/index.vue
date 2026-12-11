@@ -417,6 +417,12 @@ onMounted(() => {
   void loadDefaultModel();
 });
 
+const START_TIPS = [
+  { icon: '📅', title: '先选区间', desc: '本周 / 本月 / 本年快速切换' },
+  { icon: '🎛️', title: '再调格式', desc: 'Markdown 看，Word/PPT/PDF 导出' },
+  { icon: '🤖', title: 'PPT 走专家', desc: '「用模板生成 PPT」交给 octop 专家' },
+];
+
 const typeLabel = computed(() => types.find((t) => t.key === type.value)?.label || '');
 
 const RIGHT_TABS = computed(() => [
@@ -995,23 +1001,23 @@ onMounted(() => {
 </script>
 
 <template>
-  <div ref="rootRef" class="flex gap-3 p-3" :style="{ height: rootH ? rootH + 'px' : 'calc(100vh - 96px)' }">
+  <div ref="rootRef" class="flex gap-4 p-4" :style="{ height: rootH ? rootH + 'px' : 'calc(100vh - 96px)' }">
     <!-- 左侧配置 -->
-    <div class="flex h-full w-[360px] shrink-0 flex-col gap-3">
+    <div class="flex h-full w-[380px] shrink-0 flex-col gap-4">
       <div class="min-h-0 flex-1 overflow-y-auto pr-1">
-      <div class="rounded-lg border bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
+      <div class="rounded-2xl bg-white p-5 shadow-sm ring-1 ring-gray-200/60 dark:bg-gray-900 dark:ring-gray-700/60">
         <div class="mb-4 flex items-center gap-2">
           <span class="flex h-6 w-6 items-center justify-center rounded-md bg-primary/10 text-[13px] text-primary">✦</span>
           <h3 class="text-sm font-semibold">生成设置</h3>
           <span class="ml-auto rounded-full bg-primary/10 px-2 py-0.5 text-[11px] text-primary">{{ typeLabel }}</span>
         </div>
 
-        <label class="mb-1 block text-xs text-gray-500">报告类型</label>
-        <div class="mb-3 grid grid-cols-4 gap-1 rounded-lg bg-gray-100 p-1 dark:bg-gray-800">
+        <label class="mb-1.5 block text-[11px] font-medium text-gray-400">报告类型</label>
+        <div class="mb-4 grid grid-cols-4 gap-1 rounded-xl bg-gray-100/80 p-1 dark:bg-gray-800">
           <button
             v-for="t in types"
             :key="t.key"
-            class="rounded-md px-1 py-1.5 text-xs transition"
+            class="rounded-lg px-1 py-2 text-xs transition"
             :class="
               type === t.key
                 ? 'bg-white font-medium text-primary shadow-sm dark:bg-gray-700 dark:text-blue-300'
@@ -1025,7 +1031,7 @@ onMounted(() => {
 
         <div class="grid grid-cols-2 gap-2">
           <div>
-            <label class="mb-1 block text-xs text-gray-500">开始</label>
+            <label class="mb-1.5 block text-[11px] font-medium text-gray-400">开始</label>
             <input
               v-model="start"
               type="date"
@@ -1033,7 +1039,7 @@ onMounted(() => {
             />
           </div>
           <div>
-            <label class="mb-1 block text-xs text-gray-500">结束</label>
+            <label class="mb-1.5 block text-[11px] font-medium text-gray-400">结束</label>
             <input
               v-model="end"
               type="date"
@@ -1128,12 +1134,13 @@ onMounted(() => {
           </div>
         </template>
 
-        <label class="mb-1 mt-3 block text-xs text-gray-500">生成格式</label>
+        <div class="my-4 border-t border-dashed border-gray-200 dark:border-gray-700"></div>
+        <label class="mb-1.5 block text-[11px] font-medium text-gray-400">生成格式</label>
         <div class="grid grid-cols-4 gap-1 rounded-lg bg-gray-100 p-1 dark:bg-gray-800">
           <button
             v-for="f in FORMATS"
             :key="f.value"
-            class="rounded-md px-1 py-1.5 text-xs transition"
+            class="rounded-lg px-1 py-2 text-xs transition"
             :class="
               format === f.value
                 ? 'bg-white font-medium text-primary shadow-sm dark:bg-gray-700 dark:text-blue-300'
@@ -1181,7 +1188,7 @@ onMounted(() => {
 
           <div class="space-y-2.5 p-3">
             <div>
-              <div class="mb-1 text-[11px] text-gray-500">模板</div>
+              <div class="mb-1.5 text-[11px] font-medium text-gray-400">模板</div>
               <el-select v-model="pptTemplateId" size="small" filterable placeholder="选一个模板" class="w-full">
                 <el-option v-for="t in pptTemplates" :key="t.id" :label="t.name" :value="t.id" />
               </el-select>
@@ -1189,13 +1196,13 @@ onMounted(() => {
 
             <div class="grid grid-cols-2 gap-2">
               <div>
-                <div class="mb-1 text-[11px] text-gray-500">年份</div>
+                <div class="mb-1.5 text-[11px] font-medium text-gray-400">年份</div>
                 <el-select v-model="pptYear" size="small" class="w-full">
                   <el-option v-for="y in pptYearOptions" :key="y" :label="String(y) + ' 年'" :value="y" />
                 </el-select>
               </div>
               <div>
-                <div class="mb-1 flex items-center gap-1 text-[11px] text-gray-500">
+                <div class="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-gray-400">
                   <span>专家</span>
                   <span class="cursor-pointer text-emerald-600 hover:underline" @click="loadPptOptions(true)">刷新</span>
                 </div>
@@ -1215,7 +1222,7 @@ onMounted(() => {
             </div>
 
             <div>
-              <div class="mb-1 text-[11px] text-gray-500">数据</div>
+              <div class="mb-1.5 text-[11px] font-medium text-gray-400">数据</div>
               <div class="flex flex-wrap gap-1.5">
                 <button
                   v-for="d in pptDatasetOptions"
@@ -1230,7 +1237,7 @@ onMounted(() => {
             </div>
 
             <div>
-              <div class="mb-1 text-[11px] text-gray-500">额外要求（可选）</div>
+              <div class="mb-1.5 text-[11px] font-medium text-gray-400">额外要求（可选）</div>
               <el-input v-model="pptExtra" size="small" type="textarea" :rows="2" placeholder="如：必须 20 页 / 突出 AI 能力 / 面向部门领导" />
             </div>
 
@@ -1332,13 +1339,13 @@ onMounted(() => {
 
 
     <!-- 右侧预览 -->
-    <div class="flex h-full min-w-0 flex-1 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
-      <div class="flex flex-wrap items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
-        <div class="flex items-center gap-1 rounded-lg bg-gray-100 p-1 text-xs dark:bg-gray-800">
+    <div class="flex h-full min-w-0 flex-1 flex-col overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-gray-200/60 dark:bg-gray-900 dark:ring-gray-700/60">
+      <div class="flex flex-wrap items-center gap-2 border-b border-gray-100 px-4 py-3 dark:border-gray-700">
+        <div class="flex items-center gap-1 rounded-xl bg-gray-100/80 p-1 text-xs dark:bg-gray-800">
           <button
             v-for="tab in RIGHT_TABS"
             :key="tab.key"
-            class="flex items-center gap-1 rounded-md px-3 py-1.5 transition"
+            class="flex items-center gap-1 rounded-lg px-3.5 py-1.5 transition"
             :class="
               rightTab === tab.key
                 ? 'bg-white font-medium text-primary shadow-sm dark:bg-gray-700 dark:text-blue-300'
@@ -1355,27 +1362,27 @@ onMounted(() => {
         <span v-if="rightTab === 'result' && activeMode === 'wecom' && wecomText" class="text-xs text-gray-400">{{ weeklyPeriod }}</span>
         <div class="ml-auto flex flex-wrap gap-2">
           <template v-if="rightTab === 'result' && activeMode === 'wecom' && !pptOpen">
-            <button class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600" :disabled="!wecomText" @click="copyWeekly">
+            <button class="rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50 disabled:opacity-40 dark:border-gray-600 dark:text-gray-300" :disabled="!wecomText" @click="copyWeekly">
               复制
             </button>
-            <button class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600" :disabled="!wecomText" @click="downloadWeekly">
+            <button class="rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50 disabled:opacity-40 dark:border-gray-600 dark:text-gray-300" :disabled="!wecomText" @click="downloadWeekly">
               下载 .md
             </button>
-            <button class="rounded bg-primary px-3 py-1 text-xs text-white disabled:opacity-40" :disabled="!wecomText" @click="printWeekly">
+            <button class="rounded-lg bg-primary px-3 py-1.5 text-xs text-white shadow-sm transition hover:opacity-90 disabled:opacity-40" :disabled="!wecomText" @click="printWeekly">
               打印 / 导出 PDF
             </button>
           </template>
           <template v-else-if="rightTab === 'result' && !pptOpen">
-            <button class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600" :disabled="!result" @click="copyMd">
+            <button class="rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50 disabled:opacity-40 dark:border-gray-600 dark:text-gray-300" :disabled="!result" @click="copyMd">
               复制
             </button>
-            <button class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600" :disabled="!result" @click="saveToPpt">
+            <button class="rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50 disabled:opacity-40 dark:border-gray-600 dark:text-gray-300" :disabled="!result" @click="saveToPpt">
               保存到我的 PPT
             </button>
-            <button class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600" :disabled="!result" @click="downloadMd">
+            <button class="rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50 disabled:opacity-40 dark:border-gray-600 dark:text-gray-300" :disabled="!result" @click="downloadMd">
               下载 .md
             </button>
-            <button class="rounded bg-primary px-3 py-1 text-xs text-white disabled:opacity-40" :disabled="!result" @click="printPdf">
+            <button class="rounded-lg bg-primary px-3 py-1.5 text-xs text-white shadow-sm transition hover:opacity-90 disabled:opacity-40" :disabled="!result" @click="printPdf">
               打印 / 导出 PDF
             </button>
             <button
@@ -1394,7 +1401,7 @@ onMounted(() => {
         <!-- PPT 执行过程 -->
         <div
           v-if="rightTab === 'steps' && pptOpen"
-          class="mb-3 rounded-xl border bg-gray-50/70 dark:border-gray-700 dark:bg-gray-800/40"
+          class="mb-3 rounded-xl bg-white ring-1 ring-gray-200/70 dark:bg-gray-900 dark:ring-gray-700/60"
         >
           <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
             <span class="text-xs font-medium text-gray-600 dark:text-gray-300">PPT 生成过程（octop 专家）</span>
@@ -1435,7 +1442,7 @@ onMounted(() => {
 
         <div
           v-if="rightTab === 'steps' && !pptOpen"
-          class="rounded-xl border bg-gray-50/70 dark:border-gray-700 dark:bg-gray-800/40"
+          class="rounded-xl bg-white ring-1 ring-gray-200/70 dark:bg-gray-900 dark:ring-gray-700/60"
         >
           <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
             <span class="text-xs font-medium text-gray-600 dark:text-gray-300">
@@ -1487,12 +1494,25 @@ onMounted(() => {
               </div>
             </div>
 
-            <div v-if="!stepsShown.length" class="flex flex-col items-center gap-2 py-14 text-center">
-              <div class="flex h-10 w-10 items-center justify-center rounded-full bg-gray-100 text-lg dark:bg-gray-700">⚡</div>
-              <div class="text-xs text-gray-500">
-                {{ activeMode === 'wecom' ? '点左侧「企微周报」开始生成' : '选好类型和时间范围，点「生成报告」' }}
+            <div v-if="!stepsShown.length" class="flex flex-col items-center gap-4 px-6 py-12 text-center">
+              <div class="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-50 to-indigo-50 text-2xl shadow-sm dark:from-gray-700 dark:to-gray-800">⚡</div>
+              <div>
+                <div class="text-sm font-medium text-gray-700 dark:text-gray-200">
+                  {{ activeMode === 'wecom' ? '点左侧「企微周报」开始生成' : '选好类型和时间范围，点「生成报告」' }}
+                </div>
+                <div class="mt-1 text-[11px] text-gray-400">每步都会实时展开：提示词全文 · 投喂数据 · 模型思考 · token 用量</div>
               </div>
-              <div class="text-[11px] text-gray-400">生成过程中，这里会实时显示每一步：提示词全文、数据、模型思考、用量</div>
+              <div class="grid w-full max-w-md grid-cols-3 gap-2 text-left">
+                <div
+                  v-for="tip in START_TIPS"
+                  :key="tip.title"
+                  class="rounded-xl bg-gray-50 px-3 py-2.5 ring-1 ring-gray-100 transition hover:bg-white hover:shadow-sm dark:bg-gray-800 dark:ring-gray-700"
+                >
+                  <div class="text-[13px]">{{ tip.icon }}</div>
+                  <div class="mt-1 text-[11px] font-medium text-gray-600 dark:text-gray-300">{{ tip.title }}</div>
+                  <div class="mt-0.5 text-[10px] leading-4 text-gray-400">{{ tip.desc }}</div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -1654,7 +1674,7 @@ onMounted(() => {
 
           <div v-if="histTotal > histPageSize" class="flex items-center justify-center gap-2 pt-2">
             <button
-              class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600"
+              class="rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50 disabled:opacity-40 dark:border-gray-600 dark:text-gray-300"
               :disabled="histPage <= 1"
               @click="histPage--; loadHistory()"
             >
@@ -1662,7 +1682,7 @@ onMounted(() => {
             </button>
             <span class="text-[11px] text-gray-400">{{ histPage }} / {{ Math.max(1, Math.ceil(histTotal / histPageSize)) }}</span>
             <button
-              class="rounded border px-2 py-1 text-xs disabled:opacity-40 dark:border-gray-600"
+              class="rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50 disabled:opacity-40 dark:border-gray-600 dark:text-gray-300"
               :disabled="histPage * histPageSize >= histTotal"
               @click="histPage++; loadHistory()"
             >
