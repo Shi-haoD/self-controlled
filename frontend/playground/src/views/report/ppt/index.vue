@@ -367,7 +367,7 @@ onMounted(load);
             <input
               v-if="selecting"
               type="checkbox"
-              class="absolute left-2 top-2 h-4 w-4"
+              class="absolute right-2 top-2 z-20 h-4 w-4"
               :checked="selectedIds.includes(d.id)"
               @click.stop="togglePick(d.id)"
             />
