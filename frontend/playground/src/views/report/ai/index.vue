@@ -832,6 +832,20 @@ const pptDatasetOptions = [
   { value: 'issue', label: '问题记录' },
 ];
 
+const pptYearOptions = computed(() => {
+  const now = new Date().getFullYear();
+  return Array.from(new Set([now, now - 1, now + 1])).sort((a, b) => b - a);
+});
+
+function togglePptDataset(v: string) {
+  const i = pptDatasets.value.indexOf(v);
+  if (i >= 0) {
+    if (pptDatasets.value.length > 1) pptDatasets.value.splice(i, 1);
+  } else {
+    pptDatasets.value.push(v);
+  }
+}
+
 async function loadPptOptions() {
   try {
     const [tpls, exps] = await Promise.all([
@@ -1150,55 +1164,71 @@ onMounted(() => {
 
         <div
           v-if="pptOpen"
-          class="mb-3 rounded-lg border border-emerald-200 bg-emerald-50/50 p-3 dark:border-emerald-800 dark:bg-emerald-900/10"
+          class="mb-3 overflow-hidden rounded-xl border border-emerald-200 bg-white shadow-sm dark:border-emerald-800 dark:bg-emerald-900/10"
         >
-          <div class="mb-2 flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-400">
-            <span>🖼 用模板生成 PPT</span>
-            <span class="ml-auto cursor-pointer text-[11px] text-gray-400" @click="pptOpen = false">收起</span>
+          <div class="flex items-center gap-2 border-b border-emerald-100 bg-emerald-50/70 px-3 py-2 dark:border-emerald-900 dark:bg-emerald-900/20">
+            <span class="text-sm">🖼</span>
+            <span class="text-xs font-semibold text-emerald-700 dark:text-emerald-300">用模板生成 PPT</span>
+            <span class="ml-auto cursor-pointer text-[11px] text-gray-400 hover:text-gray-600" @click="pptOpen = false">收起</span>
           </div>
 
-          <label class="mb-1 block text-[11px] text-gray-500">模板</label>
-          <select v-model="pptTemplateId" class="mb-2 w-full rounded border bg-white p-1.5 text-xs dark:border-gray-600 dark:bg-gray-900">
-            <option :value="null">请选择模板</option>
-            <option v-for="t in pptTemplates" :key="t.id" :value="t.id">{{ t.name }}</option>
-          </select>
-
-          <div class="mb-2 grid grid-cols-2 gap-2">
+          <div class="space-y-2.5 p-3">
             <div>
-              <label class="mb-1 block text-[11px] text-gray-500">年份</label>
-              <input v-model.number="pptYear" type="number" class="w-full rounded border bg-transparent p-1.5 text-xs dark:border-gray-600" />
+              <div class="mb-1 text-[11px] text-gray-500">模板</div>
+              <el-select v-model="pptTemplateId" size="small" filterable placeholder="选一个模板" class="w-full">
+                <el-option v-for="t in pptTemplates" :key="t.id" :label="t.name" :value="t.id" />
+              </el-select>
             </div>
+
+            <div class="grid grid-cols-2 gap-2">
+              <div>
+                <div class="mb-1 text-[11px] text-gray-500">年份</div>
+                <el-select v-model="pptYear" size="small" class="w-full">
+                  <el-option v-for="y in pptYearOptions" :key="y" :label="String(y) + ' 年'" :value="y" />
+                </el-select>
+              </div>
+              <div>
+                <div class="mb-1 text-[11px] text-gray-500">专家</div>
+                <el-select v-model="pptExpert" size="small" filterable placeholder="选专家" class="w-full">
+                  <el-option v-for="e in pptExperts" :key="e.id" :label="e.name" :value="e.id">
+                    <span class="text-xs">{{ e.name }}</span>
+                    <span class="ml-2 text-[10px] text-gray-400">{{ e.desc }}</span>
+                  </el-option>
+                </el-select>
+              </div>
+            </div>
+
             <div>
-              <label class="mb-1 block text-[11px] text-gray-500">专家</label>
-              <select v-model="pptExpert" class="w-full rounded border bg-white p-1.5 text-xs dark:border-gray-600 dark:bg-gray-900">
-                <option v-for="e in pptExperts" :key="e.id" :value="e.id">{{ e.name }}</option>
-              </select>
+              <div class="mb-1 text-[11px] text-gray-500">数据</div>
+              <div class="flex flex-wrap gap-1.5">
+                <button
+                  v-for="d in pptDatasetOptions"
+                  :key="d.value"
+                  class="rounded-full border px-2 py-0.5 text-[11px] transition"
+                  :class="pptDatasets.includes(d.value) ? 'border-emerald-500 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'border-gray-200 text-gray-500 dark:border-gray-600'"
+                  @click="togglePptDataset(d.value)"
+                >
+                  {{ d.label }}
+                </button>
+              </div>
             </div>
-          </div>
 
-          <label class="mb-1 block text-[11px] text-gray-500">数据</label>
-          <div class="mb-2 flex flex-wrap gap-2 text-[11px]">
-            <label v-for="d in pptDatasetOptions" :key="d.value" class="flex items-center gap-1">
-              <input v-model="pptDatasets" type="checkbox" :value="d.value" />{{ d.label }}
-            </label>
-          </div>
+            <div>
+              <div class="mb-1 text-[11px] text-gray-500">额外要求（可选）</div>
+              <el-input v-model="pptExtra" size="small" type="textarea" :rows="2" placeholder="如：必须 20 页 / 突出 AI 能力 / 面向部门领导" />
+            </div>
 
-          <input
-            v-model="pptExtra"
-            placeholder="额外要求（如：必须 20 页 / 突出 AI 能力）"
-            class="mb-2 w-full rounded border bg-transparent p-1.5 text-xs dark:border-gray-600"
-          />
-
-          <button
-            class="flex w-full items-center justify-center gap-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-medium text-white disabled:opacity-60"
-            :disabled="pptRunning"
-            @click="startPpt"
-          >
-            <span v-if="pptRunning" class="h-3 w-3 animate-spin rounded-full border-2 border-white/40 border-t-white"></span>
-            {{ pptRunning ? '专家生成中（约 8-15 分钟）' : '开始生成 PPT' }}
-          </button>
-          <div class="mt-1 text-[10px] leading-4 text-gray-500">
-            由 octop 专家真实读模板重排；生成后可到「我的 PPT」继续编辑或下载。
+            <button
+              class="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-medium text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-60"
+              :disabled="pptRunning || !pptTemplateId"
+              @click="startPpt"
+            >
+              <span v-if="pptRunning" class="h-3 w-3 animate-spin rounded-full border-2 border-white/40 border-t-white"></span>
+              {{ pptRunning ? '专家生成中（约 8-15 分钟）' : '开始生成 PPT' }}
+            </button>
+            <div class="text-[10px] leading-4 text-gray-400">
+              由 octop 专家真实读模板重排；生成后可到「我的 PPT」继续编辑或下载。
+            </div>
           </div>
         </div>
 

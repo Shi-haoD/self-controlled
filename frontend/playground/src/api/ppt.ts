@@ -123,6 +123,13 @@ export const pptApi = {
   genDownload: async (url: string, filename: string) =>
     blobDownload(url, filename),
 
+  /** 我的 PPT：删除 */
+  removeDoc: (id: number) => requestClient.delete(`/biz/pptDocs/${id}`),
+
+  /** 我的 PPT：列表（生成记录用） */
+  docList: (params?: any) =>
+    requestClient.get<any>('/biz/pptDocs', { params: { page: 1, pageSize: 100, ...(params || {}) } }),
+
   /** octop 专家：专家列表 */
   octopExperts: () =>
     requestClient.get<any>('/report/ppt/octop/experts', { timeout: 30_000 }),

@@ -33,8 +33,17 @@ async function openGen() {
   genOpen.value = true;
   genLoading.value = true;
   try {
-    const r: any = await reportApi.taskHistory({ mode: 'ppt', page: 1, pageSize: 50 });
-    genList.value = r?.items || (r as any)?.data?.items || [];
+    const r: any = await pptApi.docList({ page: 1, pageSize: 100 });
+    const items = r?.items || (r as any)?.data?.items || [];
+    genList.value = items
+      .filter((d: any) => !!d.file_url)
+      .map((d: any) => ({
+        id: d.id,
+        title: d.name,
+        pageCount: d.slide_count,
+        createdAt: (d.create_time || '').replace('T', ' ').slice(0, 16),
+        source: (d.name || '').includes('·') ? 'octop 专家' : 'AI 生成',
+      }));
   } catch {
     genList.value = [];
   } finally {
@@ -478,26 +487,26 @@ onMounted(load);
     <!-- 生成记录 -->
     <el-drawer v-model="genOpen" title="PPT 生成记录" size="620px" append-to-body>
       <div v-loading="genLoading" class="space-y-2 text-xs">
-        <div v-for="g in genList" :key="g.taskId" class="rounded-lg border p-2.5 dark:border-gray-700">
-          <div class="flex items-center gap-2">
-            <span class="font-medium">{{ g.title || (g.mode === 'ppt' ? '模板生成（旧记录）' : '报告生成（旧记录）') }}</span>
-            <span
-              class="rounded px-1.5 py-0.5 text-[10px]"
-              :class="g.status === 'done' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-600'"
-            >
-              {{ g.status === 'done' ? '已完成' : g.status }}
-            </span>
-            <span v-if="g.pageCount" class="text-[10px] text-gray-400">{{ g.pageCount }} 页</span>
-            <span class="ml-auto text-[10px] text-gray-400">{{ g.createdAt }}</span>
+        <div
+          v-for="g in genList"
+          :key="g.id"
+          class="group flex cursor-pointer items-center gap-3 rounded-xl border p-2 transition hover:border-primary/50 hover:bg-primary/5 dark:border-gray-700"
+          @click="previewDoc({ id: g.id })"
+        >
+          <img
+            :src="thumbUrl({ id: g.id })"
+            class="h-12 w-20 shrink-0 rounded border border-gray-200 object-cover dark:border-gray-600"
+            @error="($event.target as any).style.display = 'none'"
+          />
+          <div class="min-w-0 flex-1">
+            <div class="truncate text-xs font-medium">{{ g.title }}</div>
+            <div class="mt-0.5 flex items-center gap-2 text-[10px] text-gray-400">
+              <span>{{ g.source }}</span>
+              <span v-if="g.pageCount">{{ g.pageCount }} 页</span>
+              <span>{{ g.createdAt }}</span>
+            </div>
           </div>
-          <div class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-gray-500">
-            <span>{{ g.period }}</span>
-            <span v-if="g.aiModel" class="text-gray-400">{{ g.aiModel }}</span>
-            <span v-if="g.durationMs" class="text-gray-400">{{ Math.round(g.durationMs / 1000) }}s</span>
-            <el-button v-if="g.hasFile" size="small" link type="primary" @click="openTaskFile(g)">
-              下载 pptx
-            </el-button>
-          </div>
+          <el-button size="small" link type="primary" @click.stop="downloadGenerated({ ...g, file_url: 1 })">下载</el-button>
         </div>
         <div v-if="!genLoading && !genList.length" class="py-16 text-center text-gray-400">
           还没有生成记录，去「我的模板」点「AI 生成」
