@@ -80,6 +80,34 @@ const dsSel = ref<string[]>(['daily_work', 'daily_by_project']);
 const pptUploading = ref(false);
 const pptOut = ref<any>(null);
 
+const pptHistory = ref<any[]>([]);
+
+function fmtTs(ts?: number) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+async function loadPptHistory() {
+  try {
+    const r: any = await pptApi.octopTasks(50);
+    const body = r?.data ?? r;
+    pptHistory.value = Array.isArray(body) ? body : body?.items || [];
+  } catch {
+    pptHistory.value = [];
+  }
+}
+
+function openPptTask(h: any) {
+  pptOpen.value = true;
+  pptTaskId.value = h.id;
+  pptRunning.value = h.status !== 'done' && h.status !== 'error';
+  pptDocId.value = h.docId || null;
+  localStorage.setItem('sc_ppt_task', h.id);
+  rightTab.value = 'steps';
+  void pollPpt();
+}
+
 async function loadPptMeta() {
   try {
     const r: any = await requestClient.get('/biz/pptTemplates', { params: { page: 1, pageSize: 100 } });
@@ -585,6 +613,7 @@ async function openHistory(it: any) {
 }
 
 watch(rightTab, (v) => {
+  if (v === 'history' && pptOpen.value) void loadPptHistory();
   if (v === 'history' && !histList.value.length) void loadHistory(true);
 });
 const previewFmt = ref<'docx' | 'md' | 'pdf' | 'pptx'>('md');
@@ -1602,6 +1631,42 @@ onMounted(() => {
 
         <!-- 历史记录 -->
         <div v-if="rightTab === 'history'" class="space-y-3">
+          <div v-if="pptOpen" class="rounded-xl bg-white ring-1 ring-gray-200/70 dark:bg-gray-900 dark:ring-gray-700/60">
+            <div class="flex items-center gap-2 border-b border-gray-100 px-3 py-2 dark:border-gray-700">
+              <span class="text-xs font-semibold">PPT 生成记录（octop 专家）</span>
+              <span class="text-[11px] text-gray-400">点任意一条可在右栏重新打开执行过程</span>
+              <button class="ml-auto rounded-lg border border-gray-200 px-2 py-1 text-[11px] text-gray-600" @click="loadPptHistory()">
+                刷新
+              </button>
+            </div>
+            <div v-if="!pptHistory.length" class="px-3 py-6 text-center text-xs text-gray-400">
+              还没有用专家生成过 PPT
+            </div>
+            <div v-else class="max-h-[42vh] divide-y divide-gray-100 overflow-y-auto dark:divide-gray-800">
+              <div
+                v-for="h in pptHistory"
+                :key="h.id"
+                class="flex cursor-pointer items-center gap-3 px-3 py-2.5 hover:bg-gray-50 dark:hover:bg-gray-800/60"
+                @click="openPptTask(h)"
+              >
+                <span
+                  class="rounded px-1.5 py-0.5 text-[10px]"
+                  :class="
+                    h.status === 'done'
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : h.status === 'error'
+                        ? 'bg-rose-100 text-rose-700'
+                        : 'bg-amber-100 text-amber-700'
+                  "
+                >{{ h.status === 'done' ? '已完成' : h.status === 'error' ? '失败' : '进行中' }}</span>
+                <span class="min-w-0 flex-1 truncate text-xs">{{ h.title }}</span>
+                <span class="text-[11px] text-gray-400">{{ h.pages ? h.pages + ' 页' : '' }}</span>
+                <span class="text-[11px] text-gray-400">{{ h.steps }} 步</span>
+                <span class="text-[11px] text-gray-400">{{ fmtTs(h.createdAt) }}</span>
+              </div>
+            </div>
+          </div>
+
           <div class="flex flex-wrap items-center gap-2">
             <div class="flex items-center gap-1 rounded-lg bg-gray-100 p-1 text-xs dark:bg-gray-800">
               <button

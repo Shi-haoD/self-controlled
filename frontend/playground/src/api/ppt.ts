@@ -139,6 +139,8 @@ export const pptApi = {
     requestClient.post<{ id: string }>('/report/ppt/octop/start', body, { timeout: 60_000 }),
 
   /** octop 专家：查询进度 */
+  octopTasks: (limit = 50) =>
+    requestClient.get('/report/ppt/octop/tasks', { params: { limit } }),
   octopTask: (id: string) =>
     requestClient.get<any>(`/report/ppt/octop/task/${id}`, { timeout: 30_000 }),
 

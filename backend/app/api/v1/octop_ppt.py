@@ -28,7 +28,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 import httpx
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, Query
 
 from app.core.deps import get_current_user
 
@@ -398,12 +398,16 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             f.write(digest)
         _step(tid, "投放数据", "ok" if digest else "warn", f"{len(digest)} 字 → data.md")
 
+        work = f"/data/.octop/agents/{aid}"
         prompt = (
-            f"请用 powerpoint 技能生成一份 PPT，页数与模板一致。\n"
-            f"- 模板：{'inbox/template.pptx' if tpl_path else '（无模板，请自拟版式，16:9）'}\n"
-            f"- 数据：inbox/data.md（已整理好的真实工作数据）\n"
+            f"用 powerpoint 技能生成一份 .pptx（必须是真正的 pptx 文件，不要只在对话里贴 Markdown）。\n"
+            f"- 你的工作目录：{work}\n"
+            f"- 模板：{'inbox/template.pptx（请打开它，保留版式与配色，只替换内容）' if tpl_path else '（无模板，自拟 16:9 版式）'}\n"
+            f"- 数据：inbox/data.md（真实工作数据，必须用里面的数字）\n"
             f"- 要求：{body.get('extra') or '结构清晰、每页一个主题、用真实数字'}\n"
-            f"- 输出：把最终文件写到 outbox/result.pptx（覆盖同名文件），完成后只回一句 DONE。\n"
+            f"- 输出：把文件保存为 {work}/outbox/result.pptx（文件名必须是 result.pptx）\n"
+            f"- 若没有写文件的工具，请改用 python-pptx 脚本把文件写到上面的 outbox 路径。\n"
+            f"- 完成后只回一句 DONE。\n"
         )
         _step(tid, "下发任务", "ok", prompt[:160])
 
@@ -611,7 +615,16 @@ def _wait_text_sync(outbox: str) -> Optional[str]:
 @router.post("/ppt/octop/report", summary="用 octop 专家写文字报告", dependencies=[Depends(require_perm("report.ai.view"))])
 async def octop_report(body: Dict[str, Any] = Body(default_factory=dict), user=Depends(get_current_user)):
     tid = hashlib.md5(f"{time.time()}{body.get('title','')}".encode()).hexdigest()[:12]
-    TASKS[tid] = {"status": "running", "steps": [], "output": None, "error": None, "start": time.time()}
+    TASKS[tid] = {
+        "status": "running",
+        "steps": [],
+        "output": None,
+        "error": None,
+        "start": time.time(),
+        "createdAt": int(time.time()),
+        "title": body.get("title") or "octop 生成 PPT",
+        "expertId": body.get("expertId"),
+    }
     body["username"] = getattr(user, "username", "admin")
     threading.Thread(target=_run_report, args=(tid, body), daemon=True).start()
     return success_response({"taskId": tid, "id": tid})
@@ -655,6 +668,41 @@ async def octop_experts():
             )
     except Exception:  # noqa: BLE001
         pass
+    return success_response(items)
+
+
+@router.get("/ppt/octop/tasks", summary="octop PPT 任务列表（含失败）", dependencies=[Depends(require_perm("report.ai.view"))])
+async def octop_tasks(limit: int = Query(50, ge=1, le=200)):
+    items: List[Dict[str, Any]] = []
+    try:
+        files = sorted(
+            (f for f in os.listdir(TASK_DIR) if f.endswith(".json")),
+            key=lambda n: os.path.getmtime(os.path.join(TASK_DIR, n)),
+            reverse=True,
+        )[:limit]
+    except Exception:  # noqa: BLE001
+        files = []
+    for name in files:
+        tid = name[:-5]
+        d = _load_task(tid) or {}
+        st = d.get("status")
+        if not st:
+            steps_txt = " ".join(str(x.get("title") or "") for x in (d.get("steps") or []))
+            bad = "没拿到产物" in steps_txt or "失败" in steps_txt or "会话结束" in steps_txt and "没拿到" in steps_txt
+            st = "error" if (d.get("error") or bad) else ("done" if d.get("docId") else "running")
+        items.append(
+            {
+                "id": tid,
+                "title": d.get("title") or d.get("expertName") or "octop PPT",
+                "status": st,
+                "pages": d.get("pageCount") or 0,
+                "docId": d.get("docId"),
+                "expert": d.get("expertName") or d.get("expertId"),
+                "error": d.get("error"),
+                "createdAt": d.get("createdAt"),
+                "steps": len(d.get("steps") or []),
+            }
+        )
     return success_response(items)
 
 
