@@ -581,7 +581,22 @@ def _slides_of(tid, src: str, expect=None) -> list:
         m = re.search(r"(\d+)$", stem)
         return int(m.group(1)) if m else 9999
 
-    existing = sorted([f for f in os.listdir(out_dir) if f.lower().endswith(".png")], key=_num)
+    existing = sorted(
+        [
+            f
+            for f in os.listdir(out_dir)
+            if f.lower().endswith(".png") and os.path.getsize(os.path.join(out_dir, f)) > 1000
+        ],
+        key=_num,
+    )
+    # 上次转换失败留下的空文件先清掉，否则会被当成"已缓存"
+    for f in os.listdir(out_dir):
+        full = os.path.join(out_dir, f)
+        if f.lower().endswith(".png") and os.path.getsize(full) <= 1000:
+            try:
+                os.remove(full)
+            except OSError:
+                pass
     if existing and (expect is None or len(existing) == expect):
         return [f"/uploads/ppt-preview/{tid}/{f}" for f in existing]
 
@@ -596,11 +611,24 @@ def _slides_of(tid, src: str, expect=None) -> list:
         if src.lower().endswith(".pdf"):
             pdf = src
         else:
-            subprocess.run(
-                [soffice, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", tmp, src],
-                check=True, timeout=300, env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
+            def _conv(path: str):
+                subprocess.run(
+                    [soffice, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", tmp, path],
+                    check=True, timeout=300, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+
+            try:
+                _conv(src)
+            except subprocess.CalledProcessError:
+                # pptxgenjs 之类生成的包 LibreOffice 读不了：用 python-pptx 重存一遍再转
+                fixed = os.path.join(tmp, "fixed" + os.path.splitext(src)[1])
+                try:
+                    from pptx import Presentation as _Prs
+                    _Prs(src).save(fixed)
+                    _conv(fixed)
+                except Exception as exc:  # noqa: BLE001
+                    raise RuntimeError(f"转换成 PDF 失败：{str(exc)[:120]}") from exc
             pdfs = [os.path.join(tmp, f) for f in os.listdir(tmp) if f.lower().endswith(".pdf")]
             if not pdfs:
                 raise RuntimeError("转换成 PDF 失败")
