@@ -49,6 +49,36 @@ DEFAULT_EXPERT = os.getenv("OCTOP_EXPERT", "drcnet-report")
 TASKS: Dict[str, Dict[str, Any]] = {}
 
 
+TASK_DIR = os.environ.get("OCTOP_TASK_DIR") or "/app/uploads/ppt-tasks"
+
+
+def _save_task(tid: str) -> None:
+    """任务落盘：后端重启后历史步骤仍然可看"""
+    t = TASKS.get(tid)
+    if not t:
+        return
+    try:
+        os.makedirs(TASK_DIR, exist_ok=True)
+        path = os.path.join(TASK_DIR, f"{tid}.json")
+        tmp = path + ".tmp"
+        with io.open(tmp, "w", encoding="utf-8") as fp:
+            json.dump(t, fp, ensure_ascii=False, default=str)
+        os.replace(tmp, path)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _load_task(tid: str) -> Optional[Dict[str, Any]]:
+    path = os.path.join(TASK_DIR, f"{tid}.json")
+    if not os.path.exists(path):
+        return None
+    try:
+        with io.open(path, encoding="utf-8") as fp:
+            return json.load(fp)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _finish(tid: str, ok: bool = True, error: Optional[str] = None) -> None:
     """收尾：状态置 done/failed，供前端轮询"""
     t = TASKS.get(tid)
@@ -58,6 +88,7 @@ def _finish(tid: str, ok: bool = True, error: Optional[str] = None) -> None:
     t["error"] = error
     t["end"] = time.time()
     t["cost"] = round(t["end"] - t.get("start", t["end"]), 1)
+    _save_task(tid)
 
 
 def _b64u(raw: bytes) -> bytes:
@@ -147,6 +178,7 @@ def _step(tid: str, title: str, status: str = "ok", detail: str = "") -> None:
             "at": time.strftime("%H:%M:%S"),
         }
     )
+    _save_task(tid)
 
 
 def ensure_agent(expert_id: str) -> Dict[str, Any]:
@@ -627,7 +659,8 @@ async def octop_start(body: Dict[str, Any] = Body(...)):
 
 @router.get("/ppt/octop/task/{tid}", summary="查询 octop 生成进度", dependencies=[Depends(require_perm("report.ai.view"))])
 async def octop_task(tid: str):
-    t = TASKS.get(tid)
+    t = TASKS.get(tid) or _load_task(tid)
     if not t:
         return fail_response(message="任务不存在或已过期", code=4004)
+    TASKS.setdefault(tid, t)
     return success_response(t)

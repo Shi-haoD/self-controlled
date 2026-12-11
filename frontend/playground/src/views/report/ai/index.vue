@@ -865,27 +865,46 @@ async function pollPpt() {
       clearInterval(pptTimer);
       pptTimer = null;
       pptRunning.value = false;
+      localStorage.removeItem('sc_ppt_task');
       if (d?.status === 'failed') {
         message.error(d?.error || '生成失败');
         return;
       }
       const out = d?.output || {};
-      pptDocId.value = Number(out.docId || 0) || null;
-      pptTitle.value = out.title || pptTitle.value;
-      if (pptDocId.value) {
-        try {
-          const r = await pptApi.docSlides(pptDocId.value);
-          pptPages.value = r?.images || (r?.slides || []).map((x: any) => x.url || x);
-          pptPageCount.value = r?.count || pptPages.value.length;
-        } catch {
-          pptPages.value = [];
-        }
+      const docId = d?.docId ?? out.docId ?? 0;
+      pptDocId.value = Number(docId) || null;
+      pptTitle.value = d?.title || out.title || pptTitle.value;
+      if (Array.isArray(d?.previews) && d.previews.length) {
+        pptPages.value = d.previews;
+        pptPageCount.value = d?.pageCount || d.previews.length;
       }
       rightTab.value = 'result';
+      // 预览图要现场转换，给几次重试
+      for (let i = 0; i < 4 && pptDocId.value; i++) {
+        try {
+          const r = await pptApi.docSlides(pptDocId.value);
+          const pages = r?.images || (r?.slides || []).map((x: any) => x.url || x);
+          if (pages?.length) {
+            pptPages.value = pages;
+            pptPageCount.value = r?.count || pages.length;
+            break;
+          }
+        } catch {
+          /* 继续重试 */
+        }
+        await new Promise((res) => setTimeout(res, 6000));
+      }
       message.success('PPT 已生成，可在「我的 PPT」里继续编辑');
     }
-  } catch {
-    /* 继续轮询 */
+  } catch (e: any) {
+    const msg = String(e?.message || '');
+    if (/不存在|过期|4004/.test(msg)) {
+      clearInterval(pptTimer);
+      pptTimer = null;
+      pptRunning.value = false;
+      localStorage.removeItem('sc_ppt_task');
+      message.warning('任务已失效（后端重启会中断），请重新点「开始生成 PPT」');
+    }
   }
 }
 
@@ -917,6 +936,8 @@ async function startPpt() {
     });
     pptTaskId.value = r?.taskId || r?.id || (r as any)?.data?.taskId;
     if (!pptTaskId.value) throw new Error('任务创建失败');
+    localStorage.setItem('sc_ppt_task', pptTaskId.value);
+    localStorage.setItem('sc_ppt_task_at', String(Date.now()));
     clearInterval(pptTimer);
     pptTimer = setInterval(pollPpt, 2000);
     void pollPpt();
@@ -937,6 +958,17 @@ onMounted(() => {
   if (tpl) {
     void loadPptOptions();
     openPptMode(Number(tpl));
+  }
+  // 上次没跑完的 PPT 任务：回到页面继续看过程
+  const last = localStorage.getItem('sc_ppt_task');
+  if (last) {
+    pptOpen.value = true;
+    pptTaskId.value = last;
+    pptRunning.value = true;
+    rightTab.value = 'steps';
+    void loadPptOptions();
+    pptTimer = setInterval(pollPpt, 2000);
+    void pollPpt();
   }
 });
 </script>
@@ -1351,7 +1383,7 @@ onMounted(() => {
             </div>
           </div>
           <div v-else class="rounded-xl border bg-white py-16 text-center text-xs text-gray-400 dark:border-gray-700 dark:bg-gray-900">
-            PPT 还没生成，先在左侧「用模板生成 PPT」里开始
+            {{ pptDocId ? '预览图生成中，请稍候（首次约 10-30 秒）' : 'PPT 还没生成，先在左侧「用模板生成 PPT」里开始' }}
           </div>
         </div>
 
