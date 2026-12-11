@@ -1026,6 +1026,99 @@ def _page_chart(title: str, ds_rows: Dict[str, Any]) -> Optional[Dict[str, Any]]
     return None
 
 
+_CHART_COLORS = [
+    (37, 99, 235), (16, 185, 129), (245, 158, 11), (239, 68, 68),
+    (139, 92, 246), (6, 182, 212), (132, 204, 22), (236, 72, 153),
+]
+
+
+def _png_font(size: int):
+    from PIL import ImageFont
+
+    for path in (
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ):
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:  # noqa: BLE001
+                continue
+    return ImageFont.load_default()
+
+
+def _chart_png(chart: Dict[str, Any], out_path: str, title: str = "") -> bool:
+    """PIL 画图：名字长的类目用横向条形（中文项目名不会被挤成一坨），短的用竖向柱"""
+    try:
+        from PIL import Image, ImageDraw
+
+        cats = [str(c) for c in (chart.get("categories") or [])]
+        vals = [float(v or 0) for v in (chart.get("values") or [])]
+        pairs = sorted(zip(cats, vals), key=lambda x: -x[1])[:8]
+        if not pairs:
+            return False
+        cats = [c for c, _ in pairs]
+        vals = [v for _, v in pairs]
+        W, H = 1600, 900
+        img = Image.new("RGB", (W, H), (255, 255, 255))
+        d = ImageDraw.Draw(img)
+        f_t, f_l, f_v = _png_font(30), _png_font(26), _png_font(26)
+        mx = max(vals) or 1.0
+        horizontal = any(len(c) > 6 for c in cats)
+        if title:
+            d.text((70, 44), str(title)[:24], font=f_t, fill=(15, 23, 42))
+        if horizontal:
+            left_w, right_pad, top, bottom = 430, 190, 130, 70
+            plot_h = H - top - bottom
+            slot = plot_h / len(cats)
+            bh = min(slot * 0.58, 74)
+            for i, (cat, val) in enumerate(zip(cats, vals)):
+                cy = top + slot * i + slot / 2
+                label = cat if len(cat) <= 16 else cat[:15] + "…"
+                d.text((left_w - 18, cy), label, font=f_l, fill=(51, 65, 85), anchor="rm")
+                bw = (W - left_w - right_pad) * (val / mx if mx else 0)
+                d.rounded_rectangle([left_w, cy - bh / 2, left_w + max(bw, 6), cy + bh / 2], radius=10, fill=_CHART_COLORS[i % len(_CHART_COLORS)])
+                d.text((left_w + max(bw, 6) + 14, cy), "%g" % val, font=f_v, fill=(30, 41, 59), anchor="lm")
+        else:
+            pad_l, pad_r, pad_t, pad_b = 150, 90, 150, 170
+            plot_w, plot_h = W - pad_l - pad_r, H - pad_t - pad_b
+            for i in range(5):
+                y = pad_t + plot_h * i / 4
+                d.line([(pad_l, y), (W - pad_r, y)], fill=(229, 231, 235), width=2)
+                d.text((46, y), "%d" % round(mx * (4 - i) / 4), font=f_l, fill=(148, 163, 184), anchor="lm")
+            slot = plot_w / len(cats)
+            bw = slot * 0.46
+            for i, (cat, val) in enumerate(zip(cats, vals)):
+                x = pad_l + slot * i + (slot - bw) / 2
+                h = plot_h * (val / mx if mx else 0)
+                y0 = pad_t + plot_h - h
+                d.rounded_rectangle([x, y0, x + bw, pad_t + plot_h], radius=12, fill=_CHART_COLORS[i % len(_CHART_COLORS)])
+                d.text((x + bw / 2, y0 - 32), "%g" % val, font=f_v, fill=(30, 41, 59), anchor="mm")
+                label = cat[:8] + ("…" if len(cat) > 8 else "")
+                d.text((x + bw / 2, pad_t + plot_h + 28), label, font=f_l, fill=(71, 85, 105), anchor="ma")
+        img.save(out_path, "PNG")
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _insert_chart_picture(slide, box, chart: Dict[str, Any], out_dir: str, title: str = "") -> bool:
+    try:
+        if not out_dir:
+            return False
+        key = "|".join(str(x) for x in (chart.get("categories") or [])) + "#" + "|".join(str(x) for x in (chart.get("values") or []))
+        fn = os.path.join(out_dir, "chart-%08d.png" % (abs(hash(key)) % 10 ** 8))
+        if not os.path.exists(fn) and not _chart_png(chart, fn, title):
+            return False
+        slide.shapes.add_picture(fn, *box)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _chart_into_slide(slide, box, chart: Dict[str, Any]) -> bool:
     try:
         from pptx.chart.data import CategoryChartData
@@ -1057,7 +1150,7 @@ def _chart_into_slide(slide, box, chart: Dict[str, Any]) -> bool:
         return False
 
 
-def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]], slide_w: int = 0, slide_h: int = 0) -> Dict[str, int]:
+def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]], slide_w: int = 0, slide_h: int = 0, chart_dir: str = "") -> Dict[str, int]:
     """一页新内容：标题沿用模板标题框（或自建），正文自建文本框，旧文字全清，大图换原生图表"""
     from pptx.util import Emu, Pt
 
@@ -1121,7 +1214,10 @@ def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]]
         if w * h > SW * SH * 0.6:
             x, y = int(SW * 0.03), int(SH * 0.16)
             w, h = int(SW * 0.94), int(SH * 0.80)
-        if _chart_into_slide(slide, (x, y, w, h), chart):
+        ok = _insert_chart_picture(slide, (x, y, w, h), chart, chart_dir, "") or _chart_into_slide(
+            slide, (x, y, w, h), chart
+        )
+        if ok:
             for p in big:
                 _drop_shape(p)
                 stat["pic_removed"] += 1
@@ -1159,18 +1255,53 @@ def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]]
         avail = int(SW * 0.94) - left
         if avail < SW * 0.4:
             left, avail = int(SW * 0.07), int(SW * 0.86)
+        # 高度按内容估（别留一大块空白板），并整体略上移贴近标题
+        line_pt = 15 if len(bullets) >= 5 else 17
+        per_col = (len(bullets) + 1) // 2 if len(bullets) >= 5 else len(bullets)
+        need = int(Emu(12700).emu * line_pt * (per_col * 1.75 + 0.8))
+        if need > 0:
+            bh = min(bh, max(need, int(SH * 0.16)))
         box = slide.shapes.add_textbox(Emu(left), Emu(by), Emu(avail), Emu(bh))
-        # 白底，避免压在模板照片/深色背景上看不清
-        try:
-            from pptx.dml.color import RGBColor
+        # 只有压在模板照片/深色底上时才铺白底，纯白页面保持干净
+        over_pic = bg_pic or any(
+            int(p.left or 0) < left + avail and int(p.top or 0) < by + bh and int(p.top or 0) + int(p.height or 0) > by
+            for p in keep_pics
+        )
+        if over_pic or int(page.get("index") or 0) == 1:
+            try:
+                from pptx.dml.color import RGBColor
 
-            box.fill.solid()
-            box.fill.fore_color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
-        except Exception:  # noqa: BLE001
-            pass
+                box.fill.solid()
+                box.fill.fore_color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+            except Exception:  # noqa: BLE001
+                pass
         tf = box.text_frame
         tf.word_wrap = True
-        stat["written"] += _set_text_keep_style(tf, bullets, 16)
+        if len(bullets) >= 5 and avail >= SW * 0.6:
+            half = (len(bullets) + 1) // 2
+            left_bullets, right_bullets = bullets[:half], bullets[half:]
+            _drop_shape(box)
+            col_w = int(avail * 0.47)
+            gaps = int(avail * 0.06)
+            for idx, chunk in enumerate((left_bullets, right_bullets)):
+                if not chunk:
+                    continue
+                cb = slide.shapes.add_textbox(
+                    Emu(left + idx * (col_w + gaps)), Emu(by), Emu(col_w), Emu(bh)
+                )
+                if over_pic or int(page.get("index") or 0) == 1:
+                    try:
+                        from pptx.dml.color import RGBColor
+
+                        cb.fill.solid()
+                        cb.fill.fore_color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+                    except Exception:  # noqa: BLE001
+                        pass
+                ctf = cb.text_frame
+                ctf.word_wrap = True
+                stat["written"] += _set_text_keep_style(ctf, chunk, 15)
+        else:
+            stat["written"] += _set_text_keep_style(tf, bullets, 16)
 
     return stat
 
@@ -1183,9 +1314,14 @@ def _page_prompt(page: Dict[str, Any], ds_brief: Dict[str, Any], label: str, tot
         f"这一页模板结构：文字框 {page.get('text_count', 0)} 个，图片 {page.get('pic', 0)} 张，表格 {page.get('table', 0)} 个。"
         f"原页文字（旧的，必须被替换）：{olds or '（无）'}\n"
         f"可用数据（JSON，取自本项目真实工时/台账/计划）：\n{data}\n\n"
-        "要求：只输出 JSON，形如 {\"title\":\"本页标题\",\"bullets\":[\"要点1\",\"要点2\"]}。"
-        "title 不超过 20 字；bullets 3-5 条，每条不超过 40 字，必须用上面数据里的真实项目名/数字；"
-        "不要写「2025 年」「去年」这类旧年份，不要复述模板原文。"
+        "要求：只输出 JSON，形如 {\"title\":\"本页标题\",\"bullets\":[\"要点1\",\"要点2\"]}。\n"
+        "硬约束：\n"
+        "1) title 不超过 18 字，不要带「第X页」「本节」这类编号；\n"
+        "2) bullets 3-5 条，每条不超过 26 字，一条只讲一件事，句尾不加句号；\n"
+        "3) 先给结论/口径，再给数字（例：「统计数据库前台工时最高」+「524 小时」写成一条）；\n"
+        "4) 必须用上面数据里的真实项目名与数字，不确定的不要编；\n"
+        "5) 不要写「2025 年」「去年」这类旧年份，不要复述模板原文；\n"
+        "6) 不同页不要用同一句式开头（禁止每页都以「本月」「年度」开头）。"
     )
 
 
@@ -1243,6 +1379,7 @@ def _render_pptx(
                     _page_chart(pg.get("title") or "", ds_rows or {}),
                     int(prs.slide_width or 9144000),
                     int(prs.slide_height or 6858000),
+                    chart_dir=os.path.dirname(out_path),
                 )
             for ch in charts or []:
                 try:
