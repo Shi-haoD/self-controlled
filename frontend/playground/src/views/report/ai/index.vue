@@ -1154,7 +1154,7 @@ onMounted(() => {
         <div class="mt-1 text-[11px] text-gray-400">
           {{ format === 'md' ? '只在页面展示，不自动导出文件' : '生成完成后自动下载该格式文件' }}
         </div>
-        <button type="button" class="mt-3 flex w-full items-center gap-2 text-left" @click="think = !think">
+        <button type="button" class="mt-4 mb-5 flex w-full items-center gap-2 text-left" @click="think = !think">
           <span
             class="relative h-4 w-8 shrink-0 rounded-full transition-colors"
             :class="think ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'"
@@ -1170,7 +1170,7 @@ onMounted(() => {
         </button>
 
         <button
-          class="mb-2 flex w-full items-center justify-center gap-1 rounded-lg border border-emerald-500/60 px-4 py-2 text-xs text-emerald-600 transition hover:bg-emerald-50 dark:border-emerald-500"
+          class="mb-2 flex h-10 w-full items-center justify-center gap-1 rounded-xl border border-emerald-500/60 px-4 text-xs font-medium text-emerald-600 transition hover:bg-emerald-50 dark:border-emerald-500"
           @click="openPptMode()"
         >
           🖼 用模板生成 PPT
