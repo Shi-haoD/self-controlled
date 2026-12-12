@@ -739,6 +739,12 @@ async def _run_wecom_task(tid: str, body: Dict[str, Any], user_id: int, username
 PPT_OUT_DIR = os.path.join(os.environ.get("UPLOAD_DIR", "/app/uploads"), "ppt-out")
 
 
+
+DECK_PLAN_21: List[Dict[str, Any]] = json.loads(
+    r'''[{"page": 1, "type": "cover", "section": null, "visual": "kpi", "data": "close", "title_hint": "年度述职：一条价值主线"}, {"page": 2, "type": "toc", "section": null, "visual": "table", "data": "-", "title_hint": "五章，一次讲完"}, {"page": 3, "type": "section", "section": 1, "visual": "kpi", "data": "close", "title_hint": "日常工作：总量 + 一句话结论"}, {"page": 4, "type": "data", "section": 1, "visual": "kpi", "data": "close,daily_by_project", "title_hint": "记录、工时、项目数与集中度"}, {"page": 5, "type": "chart", "section": 1, "visual": "bar", "data": "daily_by_project.rows", "title_hint": "工时第一大户及其占比"}, {"page": 6, "type": "chart", "section": 1, "visual": "line", "data": "daily_by_month.rows", "title_hint": "峰值月份与原因"}, {"page": 7, "type": "section", "section": 2, "visual": "kpi", "data": "daily_by_month 首末月", "title_hint": "工作变化：一句话说清最大的变化"}, {"page": 8, "type": "chart", "section": 2, "visual": "compare", "data": "daily_by_month 首末月", "title_hint": "同口径前后对比 + 差值"}, {"page": 9, "type": "chart", "section": 2, "visual": "timeline", "data": "ledger,plan", "title_hint": "关键节点，把一年分成几段"}, {"page": 10, "type": "section", "section": 3, "visual": "kpi", "data": "plan,ledger", "title_hint": "能力提升：从能做什么到能独立做什么"}, {"page": 11, "type": "chart", "section": 3, "visual": "radar", "data": "项目,台账,问题", "title_hint": "高分项 + 短板项，各有一个"}, {"page": 12, "type": "mindmap", "section": 3, "visual": "mindmap", "data": "同上", "title_hint": "每个能力都能追到项目和数字"}, {"page": 13, "type": "chart", "section": 3, "visual": "bar", "data": "issue,ledger", "title_hint": "问题关闭与投入的关系"}, {"page": 14, "type": "section", "section": 4, "visual": "kpi", "data": "plan,ledger,issue", "title_hint": "工作亮点：三件事，都能被复用"}, {"page": 15, "type": "data", "section": 4, "visual": "kpi", "data": "全量", "title_hint": "三个亮点 + 三个结果数字"}, {"page": 16, "type": "chart", "section": 4, "visual": "compare", "data": "project,ledger", "title_hint": "改造前后对比 + 使用方数量"}, {"page": 17, "type": "mindmap", "section": 4, "visual": "mindmap", "data": "同上", "title_hint": "一个亮点，拆成可复制的四步"}, {"page": 18, "type": "section", "section": 5, "visual": "kpi", "data": "ledger,issue", "title_hint": "来年计划：一句话说明年主攻方向"}, {"page": 19, "type": "data", "section": 5, "visual": "table", "data": "plan,issue", "title_hint": "目标、KR、指标、时间四列"}, {"page": 20, "type": "chart", "section": 5, "visual": "timeline", "data": "-", "title_hint": "四个季度各一个里程碑"}, {"page": 21, "type": "end", "section": null, "visual": "kpi", "data": "全量", "title_hint": "三个数字 + 一个承诺"}]'''
+)
+
+
 def _ppt_outline_prompt(template_info: Dict[str, Any], ds_brief: Dict[str, Any], body: Dict[str, Any]) -> str:
     pages = template_info.get("slides") or []
     page_hint = "\n".join(
@@ -811,7 +817,20 @@ def _parse_outline(text: str, fallback_pages: int) -> List[Dict[str, Any]]:
         bullets = [str(b).strip() for b in bullets_raw if str(b).strip()]
         title = str(title).strip()
         if title or bullets:
-            out.append({"title": title or "内容", "bullets": bullets[:6]})
+            vis = s.get("visual")
+            if isinstance(vis, str):
+                vis = {"kind": vis}
+            out.append(
+                {
+                    "title": title or "内容",
+                    "bullets": bullets[:6],
+                    "visual": vis if isinstance(vis, dict) else None,
+                    "stats": s.get("stats") if isinstance(s.get("stats"), list) else [],
+                    "note": str(s.get("note") or "")[:140],
+                    "type": str(s.get("type") or ""),
+                    "section": s.get("section"),
+                }
+            )
     return out
 
 
@@ -1068,9 +1087,53 @@ def _chart_png(chart: Dict[str, Any], out_path: str, title: str = "") -> bool:
         f_t, f_l, f_v = _png_font(30), _png_font(26), _png_font(26)
         mx = max(vals) or 1.0
         horizontal = any(len(c) > 6 for c in cats)
+        kind = str(chart.get("kind") or "").lower()
         if title:
             d.text((70, 44), str(title)[:24], font=f_t, fill=(15, 23, 42))
-        if horizontal:
+        if kind == "pie":
+            total = sum(vals) or 1.0
+            cx, cy, r = 640, 500, 300
+            start = -90.0
+            legend_x = 1050
+            for i, (cat, val) in enumerate(zip(cats, vals)):
+                extent = 360.0 * (val / total)
+                d.pieslice([cx - r, cy - r, cx + r, cy + r], start, start + extent, fill=_CHART_COLORS[i % len(_CHART_COLORS)])
+                ly = 180 + i * 62
+                d.rectangle([legend_x, ly, legend_x + 26, ly + 26], fill=_CHART_COLORS[i % len(_CHART_COLORS)])
+                pct = 100.0 * val / total
+                d.text((legend_x + 40, ly + 13), f"{cat[:14]}  {val:g}（{pct:.0f}%）", font=f_l, fill=(51, 65, 85), anchor="lm")
+                start += extent
+            hole = 120
+            d.ellipse([cx - hole, cy - hole, cx + hole, cy + hole], fill=(255, 255, 255))
+            d.text((cx, cy), "合计\n%g" % total, font=f_t, fill=(30, 41, 59), anchor="mm", align="center")
+        elif kind == "radar":
+            import math
+
+            n = max(3, min(6, len(cats)))
+            cats, vals = cats[:n], vals[:n]
+            mxr = max(vals) or 5.0
+            cx, cy, r = 800, 500, 300
+            for ring in range(1, 5):
+                rr = r * ring / 4
+                pts = [
+                    (cx + rr * math.cos(-math.pi / 2 + 2 * math.pi * i / n), cy + rr * math.sin(-math.pi / 2 + 2 * math.pi * i / n))
+                    for i in range(n + 1)
+                ]
+                d.line(pts, fill=(226, 232, 240), width=3)
+            for i in range(n):
+                ang = -math.pi / 2 + 2 * math.pi * i / n
+                d.line([(cx, cy), (cx + r * math.cos(ang), cy + r * math.sin(ang))], fill=(226, 232, 240), width=3)
+                lx, ly = cx + (r + 70) * math.cos(ang), cy + (r + 70) * math.sin(ang)
+                d.text((lx, ly), cats[i][:8], font=f_l, fill=(51, 65, 85), anchor="mm")
+            poly = []
+            for i, val in enumerate(vals):
+                ang = -math.pi / 2 + 2 * math.pi * i / n
+                rr = r * (val / mxr if mxr else 0)
+                poly.append((cx + rr * math.cos(ang), cy + rr * math.sin(ang)))
+            d.polygon(poly, fill=(191, 219, 254), outline=(37, 99, 235))
+            for (x, y) in poly:
+                d.ellipse([x - 9, y - 9, x + 9, y + 9], fill=(37, 99, 235))
+        elif horizontal:
             left_w, right_pad, top, bottom = 430, 190, 130, 70
             plot_h = H - top - bottom
             slot = plot_h / len(cats)
@@ -1109,7 +1172,11 @@ def _insert_chart_picture(slide, box, chart: Dict[str, Any], out_dir: str, title
     try:
         if not out_dir:
             return False
-        key = "|".join(str(x) for x in (chart.get("categories") or [])) + "#" + "|".join(str(x) for x in (chart.get("values") or []))
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+        key = "|".join(str(x) for x in (chart.get("categories") or [])) + "#" + "|".join(str(x) for x in (chart.get("values") or [])) + "#" + str(chart.get("kind") or "")
         fn = os.path.join(out_dir, "chart-%08d.png" % (abs(hash(key)) % 10 ** 8))
         if not os.path.exists(fn) and not _chart_png(chart, fn, title):
             return False
@@ -1151,6 +1218,147 @@ def _chart_into_slide(slide, box, chart: Dict[str, Any]) -> bool:
 
 
 _STAT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(小时|个|条|次|天|项|%|页)")
+
+
+def _mindmap_into_slide(slide, box, mm: Dict[str, Any]) -> bool:
+    """脑图：根节点 + 3-6 个一级分支（左右交替），直角连线"""
+    try:
+        from pptx.dml.color import RGBColor
+        from pptx.enum.shapes import MSO_CONNECTOR
+        from pptx.util import Emu, Pt
+
+        root_txt = str(mm.get("root") or mm.get("title") or "能力树")[:12]
+        branches = [str(b) for b in (mm.get("branches") or mm.get("children") or [])][:6]
+        if not branches:
+            return False
+        x, y, w, h = box
+        cx, cy = x + w // 2, y + h // 2
+        root_w, root_h = int(w * 0.20), int(h * 0.13)
+        rb = slide.shapes.add_textbox(Emu(cx - root_w // 2), Emu(cy - root_h // 2), Emu(root_w), Emu(root_h))
+        rb.fill.solid()
+        rb.fill.fore_color.rgb = RGBColor(0x2F, 0x5B, 0xEA)
+        tf = rb.text_frame
+        tf.text = root_txt
+        for p_ in tf.paragraphs:
+            p_.alignment = 2
+            for r in p_.runs:
+                r.font.size = Pt(15)
+                r.font.bold = True
+                r.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+        lanes = (branches[0::2], branches[1::2])  # 左、右
+        for side, items in zip((0, 1), lanes):
+            mx = x + int(w * (0.20 if side == 0 else 0.80))
+            for i, text in enumerate(items):
+                total = max(1, len(items))
+                by = y + int(h * (i + 1) / (total + 1)) - int(h * 0.05)
+                bw, bh = int(w * 0.24), int(h * 0.11)
+                bx = mx - bw if side == 0 else mx
+                box_shape = slide.shapes.add_textbox(Emu(bx), Emu(by), Emu(bw), Emu(bh))
+                box_shape.fill.solid()
+                box_shape.fill.fore_color.rgb = RGBColor(0xF1, 0xF5, 0xF9)
+                box_shape.line.color.rgb = RGBColor(0xC9, 0xD2, 0xDE)
+                tf2 = box_shape.text_frame
+                tf2.word_wrap = True
+                tf2.text = text[:18]
+                for p_ in tf2.paragraphs:
+                    for r in p_.runs:
+                        r.font.size = Pt(12)
+                        r.font.color.rgb = RGBColor(0x16, 0x20, 0x2B)
+                try:
+                    ln = slide.shapes.add_connector(
+                        MSO_CONNECTOR.ELBOW,
+                        Emu(cx if side == 0 else cx),
+                        Emu(cy),
+                        Emu(bx + bw // 2 if side == 0 else bx),
+                        Emu(by + bh // 2),
+                    )
+                    ln.line.color.rgb = RGBColor(0xC9, 0xD2, 0xDE)
+                    ln.line.width = Emu(19050)
+                except Exception:  # noqa: BLE001
+                    pass
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _table_into_slide(slide, box, tb: Dict[str, Any]) -> bool:
+    """表格：columns + rows（≤6 行 4 列）"""
+    try:
+        from pptx.util import Emu, Pt
+
+        cols = [str(c) for c in (tb.get("columns") or [])][:4]
+        rows = tb.get("rows") or []
+        if not cols or not rows:
+            return False
+        rows = rows[:6]
+        x, y, w, h = box
+        shape = slide.shapes.add_table(len(rows) + 1, len(cols), Emu(x), Emu(y), Emu(w), Emu(h))
+        table = shape.table
+        for j, c in enumerate(cols):
+            cell = table.cell(0, j)
+            cell.text = c[:14]
+            for p_ in cell.text_frame.paragraphs:
+                for r in p_.runs:
+                    r.font.size = Pt(12)
+                    r.font.bold = True
+        for i, row in enumerate(rows, start=1):
+            for j in range(len(cols)):
+                val = row[j] if isinstance(row, (list, tuple)) and j < len(row) else ""
+                cell = table.cell(i, j)
+                cell.text = str(val)[:18]
+                for p_ in cell.text_frame.paragraphs:
+                    for r in p_.runs:
+                        r.font.size = Pt(11)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _timeline_into_slide(slide, box, tl: Dict[str, Any]) -> bool:
+    """时间轴：一条横线 + 3-6 个节点（上下来回）"""
+    try:
+        from pptx.dml.color import RGBColor
+        from pptx.enum.shapes import MSO_SHAPE
+        from pptx.util import Emu, Pt
+
+        nodes = tl.get("nodes") or tl.get("items") or []
+        if not nodes:
+            return False
+        nodes = nodes[:6]
+        x, y, w, h = box
+        ay = y + h // 2
+        bar = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Emu(x + int(w * 0.04)), Emu(ay - 4000), Emu(int(w * 0.92)), Emu(9000))
+        bar.fill.solid()
+        bar.fill.fore_color.rgb = RGBColor(0xC9, 0xD2, 0xDE)
+        bar.line.fill.background()
+        slot = int(w * 0.92) / len(nodes)
+        for i, nd in enumerate(nodes):
+            if isinstance(nd, dict):
+                when = str(nd.get("when") or nd.get("label") or "")[:10]
+                what = str(nd.get("what") or nd.get("text") or "")[:26]
+            else:
+                when, what = "", str(nd)[:26]
+            nx = x + int(w * 0.04) + int(slot * (i + 0.5))
+            up = i % 2 == 0
+            dot = slide.shapes.add_shape(MSO_SHAPE.OVAL, Emu(nx - 9000), Emu(ay - 9000), Emu(18000), Emu(18000))
+            dot.fill.solid()
+            dot.fill.fore_color.rgb = RGBColor(0x2F, 0x5B, 0xEA)
+            dot.line.fill.background()
+            tw, th = int(slot * 0.86), int(h * 0.26)
+            tx = nx - tw // 2
+            ty = ay - th - int(h * 0.06) if up else ay + int(h * 0.06)
+            tb_ = slide.shapes.add_textbox(Emu(tx), Emu(ty), Emu(tw), Emu(th))
+            tf = tb_.text_frame
+            tf.word_wrap = True
+            tf.text = (when + "\n" + what).strip()
+            for p_ in tf.paragraphs:
+                p_.alignment = 2
+                for r in p_.runs:
+                    r.font.size = Pt(11)
+                    r.font.color.rgb = RGBColor(0x16, 0x20, 0x2B)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _stat_cards(slide, left: int, top: int, width: int, items: List[Dict[str, str]], h: int) -> int:
@@ -1249,7 +1457,15 @@ def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]]
     shapes = list(slide.shapes)
     texts = [s for s in shapes if getattr(s, "has_text_frame", False)]
     pics = [s for s in shapes if getattr(s, "shape_type", None) == 13]
-    stat = {"cleared": 0, "written": 0, "chart": 0, "pic_removed": 0}
+    stat = {"cleared": 0, "written": 0, "chart": 0, "pic_removed": 0, "chart_removed": 0}
+    # 模板自带的原生图表/表格先清掉，否则会压在我们新画的可视化上
+    for shp in list(slide.shapes):
+        try:
+            if getattr(shp, "has_chart", False) or getattr(shp, "has_table", False):
+                _drop_shape(shp)
+                stat["chart_removed"] += 1
+        except Exception:  # noqa: BLE001
+            pass
 
     def _area(sh):
         return int(sh.width or 0) * int(sh.height or 0)
@@ -1260,6 +1476,8 @@ def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]]
 
     title = str(page.get("title") or "").strip()[:24]
     bullets = [str(b).strip()[:70] for b in (page.get("bullets") or []) if str(b).strip()]
+    vis = page.get("visual") if isinstance(page.get("visual"), dict) else {}
+    vkind = str(vis.get("kind") or "").lower()
 
     # 标题：挑一个够宽、位置靠上、字号最大的模板标题框
     tops = [
@@ -1304,8 +1522,16 @@ def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]]
         if w * h > SW * SH * 0.6:
             x, y = int(SW * 0.03), int(SH * 0.16)
             w, h = int(SW * 0.94), int(SH * 0.80)
-        ok = _insert_chart_picture(slide, (x, y, w, h), chart, chart_dir, "") or _chart_into_slide(
-            slide, (x, y, w, h), chart
+        use_chart = chart
+        if vkind in ("bar", "column", "col", "line", "pie", "radar") and (vis.get("categories") or vis.get("values")):
+            use_chart = {
+                "kind": vkind,
+                "categories": vis.get("categories") or [],
+                "values": vis.get("values") or [],
+                "series": vis.get("series") or [],
+            }
+        ok = _insert_chart_picture(slide, (x, y, w, h), use_chart, chart_dir, "") or _chart_into_slide(
+            slide, (x, y, w, h), use_chart
         )
         if ok:
             for p in big:
@@ -1315,6 +1541,41 @@ def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]]
             bullets = []
             break
         chart_left = x + w
+
+    # 没有可替换的大图时：按模型给的 visual 在内容区渲染一张可视化
+    if not stat["chart"] and vkind:
+        box_y = max(head_bottom + int(SH * 0.03), int(SH * 0.18))
+        box_x, box_w = int(SW * 0.06), int(SW * 0.88)
+        box_h = int(SH * 0.90) - box_y
+        box = (box_x, box_y, box_w, box_h)
+        drew = False
+        if vkind in ("bar", "column", "col", "line", "pie", "radar") and (vis.get("categories") or vis.get("values")):
+            ch = {
+                "kind": vkind,
+                "categories": vis.get("categories") or [],
+                "values": vis.get("values") or [],
+                "series": vis.get("series") or [],
+            }
+            drew = _insert_chart_picture(slide, box, ch, chart_dir, "")
+        elif vkind == "mindmap":
+            drew = _mindmap_into_slide(slide, box, vis)
+        elif vkind == "table":
+            drew = _table_into_slide(slide, box, vis)
+        elif vkind == "timeline":
+            drew = _timeline_into_slide(slide, box, vis)
+        elif vkind == "compare":
+            left = vis.get("left") or {}
+            right = vis.get("right") or {}
+            items = [
+                {"value": str(left.get("value") or "")[:12], "label": str(left.get("label") or "年初")[:12]},
+                {"value": str(right.get("value") or "")[:12], "label": str(right.get("label") or "年末")[:12]},
+            ]
+            if items[0]["value"] and items[1]["value"]:
+                _stat_cards(slide, box_x, box_y, box_w, items, int(SH * 0.20))
+                drew = True
+        if drew:
+            stat["chart"] = 1
+            bullets = []
 
     # 正文：自建文本框，放标题下方（左侧有大图时避开）
     if bullets:
@@ -1400,25 +1661,67 @@ def _fill_one_slide(slide, page: Dict[str, Any], chart: Optional[Dict[str, Any]]
     return stat
 
 
-def _page_prompt(page: Dict[str, Any], ds_brief: Dict[str, Any], label: str, total: int) -> str:
+def _slice_brief(ds_brief: Dict[str, Any], spec: str) -> Dict[str, Any]:
+    """只把这一页用得上的数据集喂给模型，避免整份 brief 被截断成非法 JSON"""
+    names = [x.strip() for x in str(spec or "").replace("，", ",").split(",") if x.strip()]
+    if not names or names == ["-"]:
+        return ds_brief
+    out: Dict[str, Any] = {}
+    for nm in names:
+        key = nm.split(".")[0]
+        if key in ds_brief:
+            out[key] = ds_brief[key]
+        elif nm in ds_brief:
+            out[nm] = ds_brief[nm]
+    if "close" not in out and "close" in ds_brief:
+        out["close"] = ds_brief["close"]
+    return out or ds_brief
+
+
+def _page_prompt(
+    page: Dict[str, Any],
+    ds_brief: Dict[str, Any],
+    label: str,
+    total: int,
+    plan_entry: Optional[Dict[str, Any]] = None,
+) -> str:
     olds = " / ".join(t["text"][:26] for t in page.get("texts", [])[:4])
-    data = _brief_json(ds_brief, 1500)
+    plan_entry = plan_entry or {}
+    spec = str(plan_entry.get("data") or "")
+    data = _brief_json(_slice_brief(ds_brief, spec), 4000)
+    vis = str(plan_entry.get("visual") or "")
+    goal = str(plan_entry.get("goal") or "")
+    hint = str(plan_entry.get("title_hint") or "")
     return (
-        f"你在做一份「{label}」的 PPT，共 {total} 页，现在只写第 {page['index']} 页。\n"
+        f"你在做一份「{label}」的述职型 PPT，共 {total} 页，现在只写第 {page['index']} 页。\n"
+        f"本页任务：{goal or '（按整体结构自行安排）'}\n"
+        f"建议主视觉：{vis or 'kpi'}；标题方向：{hint or '（自拟结论句）'}\n"
         f"这一页模板结构：文字框 {page.get('text_count', 0)} 个，图片 {page.get('pic', 0)} 张，表格 {page.get('table', 0)} 个。"
         f"原页文字（旧的，必须被替换）：{olds or '（无）'}\n"
-        f"可用数据（JSON，取自本项目真实工时/台账/计划）：\n{data}\n\n"
-        "要求：只输出 JSON，形如 {\"title\":\"本页标题\",\"stats\":[{\"value\":\"524 小时\",\"label\":\"统计数据库前台\"}],\"bullets\":[\"要点1\",\"要点2\"]}。\n"
-        "硬约束：\n"
-        "1) title 不超过 18 字，不要带「第X页」「本节」这类编号；\n"
-        "2) bullets 3-5 条，每条不超过 26 字，一条只讲一件事，句尾不加句号；\n"
-        "3) 先给结论/口径，再给数字（例：「统计数据库前台工时最高」+「524 小时」写成一条）；\n"
-        "4) 必须用上面数据里的真实项目名与数字，不确定的不要编；\n"
-        "5) 不要写「2025 年」「去年」这类旧年份，不要复述模板原文；\n"
-        "6) 不同页不要用同一句式开头（禁止每页都以「本月」「年度」开头）；\n"
-        "7) stats 是可选的大数字卡：只有当页上真有 2-3 个关键数字时才给，value 写成「524 小时」「37 个」这样带单位，label 不超过 12 字，且不要在 bullets 里重复这些数字。"
+        f"可用数据（JSON，取自本项目真实工时/台账/计划，只给这一页用得上的）：\n{data}\n\n"
+        "只输出 JSON，结构：\n"
+        '{"title":"本页结论句",'
+        '"type":"cover|toc|section|data|chart|end",'
+        '"stats":[{"value":"1710 小时","label":"累计投入"}],'
+        '"visual":{"kind":"bar|line|pie|radar|mindmap|table|timeline|compare|kpi",'
+        '"categories":["类目"],"values":[1],'
+        '"root":"脑图根","branches":["分支"],'
+        '"columns":["列"],"rows":[["值"]],'
+        '"nodes":[{"when":"05 月","what":"并行项目到 4 个"}],'
+        '"left":{"value":"92%","label":"5 月 Top1 占比"},"right":{"value":"36%","label":"11 月 Top1 占比"}},'
+        '"bullets":["要点"],"note":"口播稿 ≤60 字"}\n\n'
+        "硬约束（违反即扣分）：\n"
+        "1) title ≤22 字，是结论句不是名词短语，不要「第X页/本节」；\n"
+        "2) bullets 3-5 条，每条 ≤26 字，一条一件事，句尾不加句号；\n"
+        "3) 只用数据里出现的项目名/数字/日期；派生指标只允许：台账闭环率=(total-open)/total、Top3 占比、月均工时、问题关闭率；\n"
+        "4) 数字必须带单位；率必须写清分母（如 17/25=68%）；\n"
+        "5) 图表页：结论写进 title 和 visual 里，bullets 最多 2 条，口播放 note；\n"
+        "6) 饼图类目 2-5 个；折线 ≥6 个点；雷达固定 5 轴（交付/质量/协作/沉淀/工具化，1-5 分，必须有一项 ≤3）；\n"
+        "7) 脑图 ≤3 级、分支 ≤6 个、每项 ≤10 字；表格 ≤4 列 6 行；时间轴 4-6 个节点且按真实时间；\n"
+        "8) 不许出现「赋能/闭环/全面提升/持续推进」这类空话，也不许写「2025 年」「去年」；\n"
+        "9) 不同页不要用同一句式开头；\n"
+        "10) stats 只在真有 2-3 个关键数字时给，value 带单位，label ≤12 字，且不在 bullets 里重复。"
     )
-
 
 
 def _render_chart_slide(prs, title: str, categories: List[str], values: List[float], kind: str = "col"):
@@ -1785,8 +2088,20 @@ async def _run_ppt_task(tid: str, body: Dict[str, Any], user_id: int, username: 
         page_contents: List[Dict[str, Any]] = []
         if pages_meta:
             _step(tid, "准备逐页生成", "ok", f"{len(pages_meta)} 页 · 每页单独调模型，内容按本页结构写")
+            deck_plan: List[Dict[str, Any]] = []
+            if "述职" in str(label):
+                deck_plan = [dict(x) for x in DECK_PLAN_21]
+            _step(
+                tid,
+                "套用述职页面计划",
+                "ok",
+                f"{len(deck_plan) or len(pages_meta)} 页计划 · 五章结构"
+                if deck_plan
+                else f"未命中述职计划，按模板 {len(pages_meta)} 页逐页生成",
+            )
             for pm in pages_meta:
-                ptxt = _page_prompt(pm, ds_brief, label, len(pages_meta))
+                plan_entry = deck_plan[pm["index"] - 1] if pm["index"] - 1 < len(deck_plan) else None
+                ptxt = _page_prompt(pm, ds_brief, label, len(pages_meta), plan_entry)
                 _step(
                     tid,
                     f"第 {pm['index']} 页 · 组装提示词",
@@ -1814,6 +2129,8 @@ async def _run_ppt_task(tid: str, body: Dict[str, Any], user_id: int, username: 
                         "ok",
                         f"{content.get('title', '')[:24]} · {len(content.get('bullets') or [])} 条要点 · 耗时 {cost:.1f}s",
                     )
+                if not content.get("visual") and plan_entry and plan_entry.get("visual"):
+                    content["visual"] = {"kind": plan_entry.get("visual")}
                 content["title"] = str(content.get("title") or "")[:30]
                 content["bullets"] = [str(b)[:60] for b in (content.get("bullets") or [])][:6]
                 page_contents.append(content)

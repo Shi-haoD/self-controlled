@@ -306,6 +306,55 @@ def ds_project(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def ds_daily_by_type(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
+    """按工作类型汇总（新增需求 / bug修复 / 维护任务 …），用于「投入构成」饼图"""
+    q = db.query(
+        BizDaily.work_type,
+        func.count(BizDaily.id),
+        func.coalesce(func.sum(BizDaily.actual_hours), 0),
+    ).filter(BizDaily.rest_hours.is_(None))
+    q = _scope(q, user, BizDaily)
+    start, end = _range(body)
+    if start:
+        q = q.filter(BizDaily.work_date >= start)
+    if end:
+        q = q.filter(BizDaily.work_date <= end)
+    rows = q.group_by(BizDaily.work_type).order_by(func.coalesce(func.sum(BizDaily.actual_hours), 0).desc()).all()
+    data = [
+        {"类型": (r[0] or "未分类"), "记录数": int(r[1] or 0), "工时": _num(r[2])}
+        for r in rows
+        if (r[0] or "").strip() not in ("", "学习")
+    ]
+    return {"columns": ["类型", "记录数", "工时"], "rows": data, "total": len(data)}
+
+
+def ds_study(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
+    """学习投入（work_type 或 rest 之外的学习类记录），用于「能力提升」页"""
+    q = db.query(BizDaily).filter(
+        (BizDaily.work_type == "学习") | (BizDaily.content.like("%学习%"))
+    )
+    q = _scope(q, user, BizDaily)
+    start, end = _range(body)
+    if start:
+        q = q.filter(BizDaily.work_date >= start)
+    if end:
+        q = q.filter(BizDaily.work_date <= end)
+    rows = q.order_by(BizDaily.work_date.asc()).limit(200).all()
+    total_h = sum(float(r.actual_hours or 0) for r in rows)
+    by_month: Dict[str, float] = {}
+    for r in rows:
+        if r.work_date:
+            key = r.work_date.strftime("%Y-%m")
+            by_month[key] = by_month.get(key, 0.0) + float(r.actual_hours or 0)
+    return {
+        "columns": ["月份", "学习工时"],
+        "rows": [{"月份": k, "学习工时": round(v, 1)} for k, v in sorted(by_month.items())],
+        "total_hours": round(total_h, 1),
+        "days": len({r.work_date for r in rows if r.work_date}),
+        "samples": [{"日期": str(r.work_date), "内容": (r.content or "")[:40]} for r in rows[-12:]],
+    }
+
+
 DATASETS: Dict[str, Dict[str, Any]] = {
     "daily_work": {
         "name": "工作记录明细",
@@ -348,6 +397,20 @@ DATASETS: Dict[str, Dict[str, Any]] = {
         "fn": ds_issue,
         "fields": ["类别", "问题", "严重程度", "状态", "提出人"],
         "range": False,
+    },
+    "daily_by_type": {
+        "name": "按工作类型汇总",
+        "desc": "新增需求 / bug修复 / 维护任务等类型的工时占比，适合做构成饼图",
+        "fn": ds_daily_by_type,
+        "fields": ["类型", "记录数", "工时"],
+        "range": True,
+    },
+    "study": {
+        "name": "学习投入",
+        "desc": "学习类记录的月度工时与样例，适合做「能力提升」页",
+        "fn": ds_study,
+        "fields": ["月份", "学习工时"],
+        "range": True,
     },
     "project": {
         "name": "项目看板",

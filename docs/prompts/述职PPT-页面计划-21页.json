@@ -1,0 +1,191 @@
+[
+  {
+    "page": 1,
+    "type": "cover",
+    "section": null,
+    "goal": "封面：谁、什么周期、三个总量",
+    "visual": "kpi",
+    "data": "close",
+    "title_hint": "年度述职：一条价值主线"
+  },
+  {
+    "page": 2,
+    "type": "toc",
+    "section": null,
+    "goal": "5 章各讲什么、在第几页",
+    "visual": "table",
+    "data": "-",
+    "title_hint": "五章，一次讲完"
+  },
+  {
+    "page": 3,
+    "type": "section",
+    "section": 1,
+    "goal": "一句话总括 + 一个总量",
+    "visual": "kpi",
+    "data": "close",
+    "title_hint": "日常工作：总量 + 一句话结论"
+  },
+  {
+    "page": 4,
+    "type": "data",
+    "section": 1,
+    "goal": "全年总量与投入结构",
+    "visual": "kpi",
+    "data": "close,daily_by_project",
+    "title_hint": "记录、工时、项目数与集中度"
+  },
+  {
+    "page": 5,
+    "type": "chart",
+    "section": 1,
+    "goal": "工时花在哪些项目（Top8）",
+    "visual": "bar",
+    "data": "daily_by_project.rows",
+    "title_hint": "工时第一大户及其占比"
+  },
+  {
+    "page": 6,
+    "type": "chart",
+    "section": 1,
+    "goal": "投入节奏与峰值月份",
+    "visual": "line",
+    "data": "daily_by_month.rows",
+    "title_hint": "峰值月份与原因"
+  },
+  {
+    "page": 7,
+    "type": "section",
+    "section": 2,
+    "goal": "一句话说清最大的变化",
+    "visual": "kpi",
+    "data": "daily_by_month 首末月",
+    "title_hint": "工作变化：一句话说清最大的变化"
+  },
+  {
+    "page": 8,
+    "type": "chart",
+    "section": 2,
+    "goal": "年初 vs 年末，同口径对比",
+    "visual": "compare",
+    "data": "daily_by_month 首末月",
+    "title_hint": "同口径前后对比 + 差值"
+  },
+  {
+    "page": 9,
+    "type": "chart",
+    "section": 2,
+    "goal": "4–6 个关键节点",
+    "visual": "timeline",
+    "data": "ledger,plan",
+    "title_hint": "关键节点，把一年分成几段"
+  },
+  {
+    "page": 10,
+    "type": "section",
+    "section": 3,
+    "goal": "从能做什么到能独立做什么",
+    "visual": "kpi",
+    "data": "plan,ledger",
+    "title_hint": "能力提升：从能做什么到能独立做什么"
+  },
+  {
+    "page": 11,
+    "type": "chart",
+    "section": 3,
+    "goal": "5 项能力评分与证据",
+    "visual": "radar",
+    "data": "项目,台账,问题",
+    "title_hint": "高分项 + 短板项，各有一个"
+  },
+  {
+    "page": 12,
+    "type": "mindmap",
+    "section": 3,
+    "goal": "能力树：能力→证据→产出",
+    "visual": "mindmap",
+    "data": "同上",
+    "title_hint": "每个能力都能追到项目和数字"
+  },
+  {
+    "page": 13,
+    "type": "chart",
+    "section": 3,
+    "goal": "学习与问题解决投入",
+    "visual": "bar",
+    "data": "issue,ledger",
+    "title_hint": "问题关闭与投入的关系"
+  },
+  {
+    "page": 14,
+    "type": "section",
+    "section": 4,
+    "goal": "最值得记住的 3 件事",
+    "visual": "kpi",
+    "data": "plan,ledger,issue",
+    "title_hint": "工作亮点：三件事，都能被复用"
+  },
+  {
+    "page": 15,
+    "type": "data",
+    "section": 4,
+    "goal": "3 个亮点（CAR）+ 3 个结果数字",
+    "visual": "kpi",
+    "data": "全量",
+    "title_hint": "三个亮点 + 三个结果数字"
+  },
+  {
+    "page": 16,
+    "type": "chart",
+    "section": 4,
+    "goal": "单项目前后对比",
+    "visual": "compare",
+    "data": "project,ledger",
+    "title_hint": "改造前后对比 + 使用方数量"
+  },
+  {
+    "page": 17,
+    "type": "mindmap",
+    "section": 4,
+    "goal": "亮点价值链：问题→动作→结果→复用",
+    "visual": "mindmap",
+    "data": "同上",
+    "title_hint": "一个亮点，拆成可复制的四步"
+  },
+  {
+    "page": 18,
+    "type": "section",
+    "section": 5,
+    "goal": "明年主攻方向",
+    "visual": "kpi",
+    "data": "ledger,issue",
+    "title_hint": "来年计划：一句话说明年主攻方向"
+  },
+  {
+    "page": 19,
+    "type": "data",
+    "section": 5,
+    "goal": "3–4 个目标：目标/KR/指标/时间",
+    "visual": "table",
+    "data": "plan,issue",
+    "title_hint": "目标、KR、指标、时间四列"
+  },
+  {
+    "page": 20,
+    "type": "chart",
+    "section": 5,
+    "goal": "Q1–Q4 路线图",
+    "visual": "timeline",
+    "data": "-",
+    "title_hint": "四个季度各一个里程碑"
+  },
+  {
+    "page": 21,
+    "type": "end",
+    "section": null,
+    "goal": "3 个数字回顾 + 1 个可验证承诺",
+    "visual": "kpi",
+    "data": "全量",
+    "title_hint": "三个数字 + 一个承诺"
+  }
+]
