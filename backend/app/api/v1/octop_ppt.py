@@ -370,8 +370,63 @@ def _build_digest(db, user, codes: List[str], year: int) -> str:
     """按数据集把真实数据摘成 markdown，喂给 octop 专家"""
     from app.api.v1.dataset import DATASETS
 
+    if not codes:
+        codes = [
+            "daily_by_project",
+            "daily_by_type",
+            "daily_by_month",
+            "ledger",
+            "plan",
+            "study",
+        ]
     start, end = f"{year}-01-01", f"{year}-12-31"
     out: List[str] = [f"# 工作数据（{start} ~ {end}）", ""]
+
+    # ---- 先算几组结论型指标，专家直接可用，不用自己二次汇总 ----
+    try:
+        from app.models.biz import BizDaily
+
+        from datetime import date as _date
+
+        d0, d1 = _date(year, 1, 1), _date(year, 12, 31)
+        rows_all = (
+            db.query(BizDaily)
+            .filter(BizDaily.work_date >= d0, BizDaily.work_date <= d1)
+            .all()
+        )
+        work = [r for r in rows_all if not r.rest_hours]
+        total_h = sum(float(r.actual_hours or 0) for r in work)
+        pj: dict[str, float] = {}
+        ty: dict[str, float] = {}
+        mo: dict[str, float] = {}
+        for r in work:
+            h = float(r.actual_hours or 0)
+            pj[(r.project or "未分类").strip()] = pj.get((r.project or "未分类").strip(), 0.0) + h
+            ty[(r.work_type or "未分类").strip()] = ty.get((r.work_type or "未分类").strip(), 0.0) + h
+            if r.work_date:
+                mo[r.work_date.strftime("%Y-%m")] = mo.get(r.work_date.strftime("%Y-%m"), 0.0) + h
+        top = sorted(pj.items(), key=lambda x: -x[1])[:10]
+        out += [
+            "## 关键指标（已算好，直接用）",
+            f"- 记录条数：{len(rows_all)}（其中工作记录 {len(work)}）",
+            f"- 累计工时：{total_h:.1f} 小时",
+            f"- 覆盖项目数：{len(pj)}",
+            f"- 月均工时：{total_h / 12:.1f} 小时",
+            f"- 最高月：{max(mo.items(), key=lambda x: x[1])[0]}（{max(mo.values()):.1f} 小时）" if mo else "",
+            f"- Top3 占比：{(sum(v for _, v in top[:3]) / total_h * 100 if total_h else 0):.0f}%",
+            "",
+            "## Top10 项目工时",
+            *[f"- {n}：{v:.1f} 小时" for n, v in top],
+            "",
+            "## 工作类型构成",
+            *[f"- {n}：{v:.1f} 小时（{v / total_h * 100 if total_h else 0:.0f}%）" for n, v in sorted(ty.items(), key=lambda x: -x[1])[:8]],
+            "",
+            "## 月度工时",
+            *[f"- {k}：{v:.1f} 小时" for k, v in sorted(mo.items())],
+            "",
+        ]
+    except Exception as e:  # noqa: BLE001
+        out.append(f"（指标计算失败：{str(e)[:80]}）")
     for code in codes:
         cfg = DATASETS.get(code)
         if not cfg:
@@ -458,15 +513,31 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         _step(tid, "投放数据", "ok" if digest else "warn", f"{len(digest)} 字 → data.md")
 
         work = f"/data/.octop/agents/{aid}"
+        pages = int(body.get("pages") or 21)
+        extra = str(body.get("extra") or "").strip()
         prompt = (
-            f"用 powerpoint 技能生成一份 .pptx（必须是真正的 pptx 文件，不要只在对话里贴 Markdown）。\n"
-            f"- 你的工作目录：{work}\n"
-            f"- 模板：{'inbox/template.pptx（请打开它，保留版式与配色，只替换内容）' if tpl_path else '（无模板，自拟 16:9 版式）'}\n"
-            f"- 数据：inbox/data.md（真实工作数据，必须用里面的数字）\n"
-            f"- 要求：{body.get('extra') or '结构清晰、每页一个主题、用真实数字'}\n"
-            f"- 输出：把文件保存为 {work}/outbox/result.pptx（文件名必须是 result.pptx）\n"
-            f"- 若没有写文件的工具，请改用 python-pptx 脚本把文件写到上面的 outbox 路径。\n"
-            f"- 完成后只回一句 DONE。\n"
+            "请生成一份**中文年度述职 PPT**（.pptx 真文件，不要只在对话里贴 Markdown）。\n\n"
+            f"【工作目录】{work}\n"
+            f"【模板】{'inbox/template.pptx —— 打开它，保留它的配色/版式/装饰图，只替换文字与图表内容' if tpl_path else '无模板，自行设计 16:9 版式'}\n"
+            f"【数据】inbox/data.md —— 里面的数字全部是真实工作记录，必须原样使用，不许编造\n"
+            f"【页数】{pages} 页（上下浮动不超过 2 页），必须 16:9\n\n"
+            "【结构（固定 5 章，顺序不可变）】\n"
+            "1 日常工作：总量（工时/记录/项目数）+ 投入结构（按项目、按工作类型）+ 月度节奏\n"
+            "2 工作变化：年初 vs 年末同口径对比、并行度变化、从「单项目做深」到「多项目并行」的证据\n"
+            "3 能力提升：能力雷达（交付/质量/协作/沉淀/工具化，1-5 分，必须有一项 ≤3）+ 学习投入 + 一根能力树脑图\n"
+            "4 工作亮点：3-4 个亮点，每个用 CAR（挑战-动作-结果）结构，带真实数字；至少 1 个未达成+改进动作\n"
+            "5 来年计划：3-4 条可量化目标（含指标与时间）+ 风险与对策\n\n"
+            "【每页硬要求】\n"
+            "- 标题是结论句（≤22 字），不是名词短语；正文 3-5 条，每条 ≤26 字，一条一件事，句尾不加句号\n"
+            "- **每页必须有视觉**：大数字卡 / 横向条形 / 折线 / 饼图 / 雷达 / 脑图 / 时间轴 / 对比卡 / 表格，轮换使用，不要连续两页同一版式\n"
+            "- 图表用 python-pptx 原生图表或先生成 PNG 再贴图；图片/图标要用模板自带素材，不要拉伸变形\n"
+            "- 页脚统一写「2026 年度述职 · 刘世豪」，不要出现 2025 年或「去年」\n"
+            "- 禁用空话：赋能、闭环、全面提升、持续推进；每个结论至少 1 个数字\n\n"
+            f"【额外要求】{extra or '无'}\n\n"
+            f"【输出】保存为 {work}/outbox/result.pptx（文件名必须是 result.pptx）\n"
+            "如果写文件的工具不可用，就用 python-pptx 脚本把文件写到上面的 outbox 路径；"
+            "生成后用 python-pptx 打开自检页数与标题，确认无误再结束。\n"
+            "全部完成后只回一句 DONE。\n"
         )
         _step(tid, "下发任务", "ok", prompt[:160])
 
