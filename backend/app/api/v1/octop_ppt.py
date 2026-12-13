@@ -209,6 +209,71 @@ def ensure_agent(expert_id: str) -> Dict[str, Any]:
     return created
 
 
+def BUILD_FALLBACK_PROMPT(pages: int, work: str, has_tpl: bool, data_hint: str, output_hint: str, extra: str) -> str:
+    from app.api.v1.ai_task import DEFAULT_PROMPTS
+
+    tpl = DEFAULT_PROMPTS.get("ppt_octop") or ""
+    text = (
+        tpl.replace("{pages}", str(pages))
+        .replace("{data_hint}", data_hint)
+        .replace("{output_hint}", output_hint)
+        .replace("{extra}", extra or "无")
+    )
+    return (
+        text
+        + f"\n\n【工作目录】{work}"
+        + (
+            "\n【模板】inbox/template.pptx —— 打开它，保留配色/版式/装饰图，只替换文字与图表内容"
+            if has_tpl
+            else "\n【模板】无，自行设计 16:9 版式"
+        )
+        + f"\n【额外要求】{extra or '无'}"
+    )
+
+
+def _collect_artifact(agent_id: str, since: float) -> str:
+    """专家不一定写 outbox：把 agent 目录、/tmp、/root 下 5KB 以上、生成时间晚于任务开始的 pptx 兜回来"""
+    roots = [
+        os.path.join(AGENTS_DIR, agent_id),
+        "/tmp",
+        "/root",
+        "/data",
+    ]
+    cands: List[tuple] = []
+    for root in roots:
+        try:
+            for dirpath, _dirs, files in os.walk(root, topdown=True):
+                if dirpath.count(os.sep) - root.count(os.sep) > 3:
+                    _dirs[:] = []
+                    continue
+                for fn in files:
+                    if not fn.lower().endswith((".pptx", ".ppt")):
+                        continue
+                    fp = os.path.join(dirpath, fn)
+                    try:
+                        stt = os.stat(fp)
+                    except OSError:
+                        continue
+                    if stt.st_size < 5000 or stt.st_mtime < since - 5:
+                        continue
+                    cands.append((stt.st_mtime, stt.st_size, fp))
+        except Exception:  # noqa: BLE001
+            continue
+    if not cands:
+        return ""
+    cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    best = cands[0][2]
+    outbox = _outbox(agent_id)
+    try:
+        os.makedirs(outbox, exist_ok=True)
+        dest = os.path.join(outbox, "result.pptx")
+        if os.path.abspath(best) != os.path.abspath(dest):
+            shutil.copyfile(best, dest)
+        return dest
+    except Exception:  # noqa: BLE001
+        return best
+
+
 def _inbox(agent_id: str) -> str:
     d = os.path.join(AGENTS_DIR, agent_id, "inbox")
     os.makedirs(d, exist_ok=True)
@@ -457,12 +522,10 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         if _agent_mode(agent) == "craft":
             _step(
                 tid,
-                "该专家模式不支持",
-                "fail",
-                f"{agent.get('name')} 是 craft / local_shell 模式，只能在 octop 自带界面里用；请换成 研究报告主笔 / 投研报告专家 / 国研助手",
+                "专家是 craft 模式",
+                "warn",
+                f"{agent.get('name')} 用的是 local_shell，产物可能不落在 outbox；结束后会在 agent 目录与 /tmp 全量搜索 pptx",
             )
-            _finish(tid, False, "该专家为 craft 模式，无法通过 API 驱动")
-            return
         aid = agent.get("agent_id")
         t["agent"] = aid
         _step(tid, "准备专家 agent", "ok", f"{agent.get('name')} · {aid} · expert={agent.get('expert_id')}")
@@ -515,7 +578,32 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         work = f"/data/.octop/agents/{aid}"
         pages = int(body.get("pages") or 21)
         extra = str(body.get("extra") or "").strip()
-        prompt = (
+        try:
+            from app.api.v1.prompt import get_prompt_text
+
+            tpl_prompt = get_prompt_text(None, "ppt_octop") or ""
+        except Exception:  # noqa: BLE001
+            tpl_prompt = ""
+        data_hint = "inbox/data.md —— 里面的数字全部是真实工作记录，必须原样使用，不许编造"
+        output_hint = f"保存为 {work}/outbox/result.pptx（文件名必须是 result.pptx）"
+        if tpl_prompt:
+            prompt = (
+                tpl_prompt.replace("{pages}", str(pages))
+                .replace("{data_hint}", data_hint)
+                .replace("{output_hint}", output_hint)
+                .replace("{extra}", extra or "无")
+                + f"\n\n【工作目录】{work}"
+                + (
+                    "\n【模板】inbox/template.pptx —— 打开它，保留配色/版式/装饰图，只替换文字与图表内容"
+                    if tpl_path
+                    else "\n【模板】无，自行设计 16:9 版式"
+                )
+                + f"\n【额外要求】{extra or '无'}"
+            )
+        else:
+            prompt = BUILD_FALLBACK_PROMPT(pages, work, bool(tpl_path), data_hint, output_hint, extra)
+        if False:
+            prompt = (
             "请生成一份**中文年度述职 PPT**（.pptx 真文件，不要只在对话里贴 Markdown）。\n\n"
             f"【工作目录】{work}\n"
             f"【模板】{'inbox/template.pptx —— 打开它，保留它的配色/版式/装饰图，只替换文字与图表内容' if tpl_path else '无模板，自行设计 16:9 版式'}\n"
@@ -564,12 +652,17 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             if os.path.exists(target) and os.path.getsize(target) > 5000:
                 break
             time.sleep(2)
-        if not os.path.exists(target):
-            got = glob.glob(os.path.join(outbox, "*.pptx"))
-            if got:
-                target = max(got, key=os.path.getmtime)
-        if not os.path.exists(target):
-            _step(tid, "没拿到产物", "fail", f"outbox 为空：{outbox}")
+        if not (os.path.exists(target) and os.path.getsize(target) > 5000):
+            found = _collect_artifact(aid, t.get("start") or 0)
+            if found:
+                target = found
+        if not (os.path.exists(target) and os.path.getsize(target) > 5000):
+            _step(
+                tid,
+                "没拿到产物",
+                "fail",
+                f"outbox 为空：{outbox} · 已在 agent 目录 /tmp 全量搜索，未找到 5KB 以上的 pptx（多半是这个专家没有写文件权限或没有跑完）",
+            )
             t.update(status="failed", error="octop 未产出 pptx")
             return
 

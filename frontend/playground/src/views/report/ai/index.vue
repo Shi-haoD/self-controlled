@@ -576,9 +576,43 @@ async function loadHistory(reset = false) {
   }
 }
 
+async function loadOctopPages(tid?: string) {
+  if (!tid) return;
+  try {
+    const d: any = await pptApi.octopTask(tid);
+    const docId = Number(d?.docId || 0);
+    if (!docId) return;
+    pptDocId.value = docId;
+    const r: any = await pptApi.docSlides(docId);
+    const pages = r?.images || (r?.slides || []).map((x: any) => x.url || x);
+    if (pages?.length) {
+      pptPages.value = pages;
+      pptPageCount.value = r?.count || pages.length;
+    }
+  } catch {
+    /* 忽略 */
+  }
+}
+
 async function openHistory(it: any) {
   histDetailLoading.value = true;
   histDetail.value = null;
+  // octop 专家任务：直接把当时的执行步骤摊开
+  if (it?.kind === 'octop' || it?.octopTaskId) {
+    activeMode.value = 'report';
+    pptOpen.value = true;
+    pptSteps.value = it?.steps || [];
+    pptTaskId.value = it?.octopTaskId || it?.taskId || '';
+    pptRunning.value = it?.status === 'running';
+    pptDocId.value = it?.pageCount ? it?.pageCount : null;
+    pptTitle.value = it?.title || '述职 PPT（octop 专家）';
+    rightTab.value = 'steps';
+    histDetail.value = { ...it, promptSource: it?.promptSource || '提示词库 · ppt_octop' };
+    histDetailLoading.value = false;
+    void loadOctopPages(it?.taskId || it?.octopTaskId);
+    message.success('已载入 octop 执行过程');
+    return;
+  }
   rightTab.value = 'result';
   try {
     const r: any = await reportApi.taskGet(it.taskId);
@@ -680,8 +714,26 @@ async function generate() {
   pptOut.value = null;
   taskStatus.value = 'running';
 
-  // 选了 PPT：走「按模板 + 数据集生成 PPT」的任务
+  // 选了 PPT：一律交给 octop 专家（不再用本地 markdown→pptx）
   if (format.value === 'pptx') {
+    try {
+      loading.value = false;
+      await startPpt({
+        templateId: pptTemplateId.value || undefined,
+        title: `${type.value} ${end.value}`,
+        year: Number((end.value || '').slice(0, 4)) || new Date().getFullYear(),
+        datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
+        expertId: pptExpert.value || expertId.value || undefined,
+        extra: extra.value || '',
+      });
+      return;
+    } catch (e: any) {
+      message.error(e?.message || '启动失败');
+      loading.value = false;
+      return;
+    }
+  }
+  if (false) {
     try {
       const r: any = await pptApi.genStart({
         title: `${type.value}报告 ${end.value}`,
@@ -896,6 +948,8 @@ const pptDatasetOptions = [
   { value: 'ledger', label: '工作台账' },
   { value: 'plan', label: '年度计划' },
   { value: 'issue', label: '问题记录' },
+  { value: 'daily_by_type', label: '工作类型' },
+  { value: 'study', label: '学习投入' },
 ];
 
 const pptYearOptions = computed(() => {
@@ -921,10 +975,13 @@ async function loadPptOptions(force = false) {
     pptTemplates.value = (tpls?.items || tpls?.rows || []).filter((t: any) => t.file_url);
     const list = Array.isArray(exps) ? exps : (exps as any)?.items || [];
     pptExperts.value = [...list].sort((a: any, b: any) => (a.kind === 'agent' ? 0 : 1) - (b.kind === 'agent' ? 0 : 1));
-    // 默认优先「报告」类专家（研究报告主笔），否则取第一个
+    // 默认优先「小办」（用户指定），其次报告类专家
     const keep = pptExperts.value.some((e: any) => e.id === pptExpert.value);
     if (!keep) {
-      const pref = pptExperts.value.find((e: any) => /报告|主笔|投研/.test(e.name)) || pptExperts.value[0];
+      const pref =
+        pptExperts.value.find((e: any) => /小办/.test(e.name)) ||
+        pptExperts.value.find((e: any) => /报告|主笔|投研/.test(e.name) && e.usable !== false) ||
+        pptExperts.value[0];
       if (pref) pptExpert.value = pref.id;
     }
     if (!pptExperts.value.some((e: any) => e.id === pptExpert.value)) {
@@ -1001,8 +1058,16 @@ function downloadPpt() {
   void pptApi.docDownload(pptDocId.value, `${pptTitle.value || 'ppt'}.pptx`);
 }
 
-async function startPpt() {
-  if (!pptTemplateId.value) {
+async function startPpt(opts?: {
+  datasets?: string[];
+  expertId?: string;
+  extra?: string;
+  templateId?: string;
+  title?: string;
+  year?: number;
+}) {
+  const tpl = opts?.templateId ?? pptTemplateId.value;
+  if (!tpl && !opts) {
     message.warning('先生成一个模板');
     return;
   }
@@ -1015,12 +1080,12 @@ async function startPpt() {
   rightTab.value = 'steps';
   try {
     const r = await pptApi.octopStart({
-      templateId: pptTemplateId.value,
-      title: pptTitle.value || `${pptYear.value} 年度工作汇报`,
-      year: pptYear.value,
-      datasets: pptDatasets.value,
-      expertId: pptExpert.value,
-      extra: pptExtra.value,
+      templateId: tpl || undefined,
+      title: opts?.title || pptTitle.value || `${pptYear.value} 年度工作汇报`,
+      year: opts?.year || pptYear.value,
+      datasets: opts?.datasets?.length ? opts.datasets : pptDatasets.value,
+      expertId: opts?.expertId || pptExpert.value,
+      extra: opts?.extra != null ? opts.extra : pptExtra.value,
     });
     pptTaskId.value = r?.taskId || r?.id || (r as any)?.data?.taskId;
     pptStartAt.value = Math.floor(Date.now() / 1000);
@@ -1281,7 +1346,7 @@ onMounted(() => {
                     :key="e.id"
                     :label="e.name"
                     :value="e.id"
-                    :disabled="e.usable === false"
+                    
                   >
                     <div class="flex items-center gap-1.5">
                       <span class="text-xs">{{ e.name }}</span>

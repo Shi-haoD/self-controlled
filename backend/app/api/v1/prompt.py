@@ -29,6 +29,7 @@ PROMPT_META: Dict[str, Dict[str, str]] = {
     "yearly": {"name": "年终总结", "desc": "全年工作总结"},
     "述职": {"name": "述职报告", "desc": "面向领导的述职报告"},
     "wecom": {"name": "企微周报", "desc": "可直接粘贴到企业微信的短周报"},
+    "ppt_octop": {"name": "述职 PPT（octop 专家）", "desc": "交给 octop 专家生成 PPT 时的完整任务书"},
 }
 
 

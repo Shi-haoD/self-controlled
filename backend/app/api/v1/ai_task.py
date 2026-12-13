@@ -44,6 +44,25 @@ router = APIRouter()
 # 默认提示词（前端可读、可在「补充要求」里追加）
 # ---------------------------------------------------------------------------
 DEFAULT_PROMPTS: Dict[str, str] = {
+    "ppt_octop": (
+        "请生成一份**中文年度述职 PPT**（.pptx 真文件，不要只在对话里贴 Markdown）。\n\n"
+        "【页数】{pages} 页（上下浮动不超过 2 页），16:9。\n"
+        "【结构（固定 5 章，顺序不可变）】\n"
+        "1 日常工作：总量（工时/记录/项目数）+ 投入结构（按项目、按工作类型）+ 月度节奏\n"
+        "2 工作变化：年初 vs 年末同口径对比、并行度变化、从「单项目做深」到「多项目并行」的证据\n"
+        "3 能力提升：能力雷达（交付/质量/协作/沉淀/工具化，1-5 分，必须有一项 ≤3）+ 学习投入 + 一根能力树脑图\n"
+        "4 工作亮点：3-4 个亮点，每个用 CAR（挑战-动作-结果）结构带真实数字；至少 1 个未达成+改进动作\n"
+        "5 来年计划：3-4 条可量化目标（指标+时间）+ 风险与对策\n\n"
+        "【每页硬要求】\n"
+        "- 标题是结论句（≤22 字），不是名词短语\n"
+        "- 正文 3-5 条，每条 ≤26 字，一条一件事\n"
+        "- 每页必须有视觉：大数字卡 / 横向条形 / 折线 / 饼图 / 雷达 / 脑图 / 时间轴 / 对比卡 / 表格，轮换使用\n"
+        "- 页脚统一「2026 年度述职 · 刘世豪」，不要出现 2025 年或「去年」\n"
+        "- 禁用空话：赋能、闭环、全面提升、持续推进；每个结论至少 1 个数字\n\n"
+        "【数据】{data_hint}\n"
+        "【输出】{output_hint}\n"
+        "全部完成后只回一句 DONE。"
+    ),
     "weekly": (
         "你是一名资深的研发项目管理专家，正在为一位后端/全栈工程师撰写**周报**。\n"
         "写作要求：\n"
@@ -2588,4 +2607,56 @@ async def tasks_history(
                 "hasFile": bool(r.output_file_path),
             }
         )
+    # 把 octop 专家跑的 PPT 任务也并进来（它们不在 biz_ai_task 里），这样执行记录能看到全过程
+    if page == 1 and (not mode or mode in ("ppt", "")):
+        try:
+            import glob as _glob
+            import json as _json
+
+            oct_items = []
+            for fp in _glob.glob("/app/uploads/ppt-tasks/*.json"):
+                try:
+                    tt = _json.load(open(fp, encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    continue
+                # octop_ppt 写的任务文件：有 agent 字段，或显式 mode=octop
+                if "agent" not in tt and (tt.get("mode") or "") != "octop":
+                    continue
+                stt = tt.get("status") or "running"
+                _st = float(tt.get("start") or 0)
+                if stt == "running" and _st and (time.time() - _st) > 1800:
+                    stt = "stale"
+                if status and stt != status:
+                    continue
+                title = tt.get("title") or "述职 PPT（octop 专家）"
+                if q and q.strip() not in title:
+                    continue
+                st = float(tt.get("start") or 0)
+                oct_items.append(
+                    {
+                        "taskId": tt.get("id") or "",
+                        "mode": "ppt",
+                        "kind": "octop",
+                        "format": "pptx",
+                        "status": stt,
+                        "title": title,
+                        "period": "",
+                        "aiUsed": True,
+                        "aiModel": "octop 专家",
+                        "promptSource": "提示词库 · ppt_octop",
+                        "chars": 0,
+                        "username": tt.get("username") or "",
+                        "createdAt": time.strftime("%Y-%m-%d %H:%M", time.localtime(st)) if st else "",
+                        "durationMs": int((float(tt.get("end") or 0) - st) * 1000) if (st and tt.get("end")) else 0,
+                        "pageCount": int(tt.get("pages") or 0),
+                        "hasFile": bool(tt.get("docId")),
+                        "octopTaskId": tt.get("id") or "",
+                        "steps": tt.get("steps") or [],
+                    }
+                )
+            oct_items.sort(key=lambda x: x["createdAt"], reverse=True)
+            items = (oct_items + items)[:page_size]
+            total += len(oct_items)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("合并 octop 任务失败：%s", exc)
     return success_response(data={"total": total, "page": page, "pageSize": page_size, "items": items})
