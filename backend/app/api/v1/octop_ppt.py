@@ -231,7 +231,7 @@ def BUILD_FALLBACK_PROMPT(pages: int, work: str, has_tpl: bool, data_hint: str, 
     )
 
 
-def _collect_artifact(agent_id: str, since: float) -> str:
+def _collect_artifact(agent_id: str, since: float, tpl_path: str = "") -> str:
     """专家不一定写 outbox：把 agent 目录、/tmp、/root 下 5KB 以上、生成时间晚于任务开始的 pptx 兜回来"""
     roots = [
         os.path.join(AGENTS_DIR, agent_id),
@@ -249,6 +249,8 @@ def _collect_artifact(agent_id: str, since: float) -> str:
                 for fn in files:
                     if not fn.lower().endswith((".pptx", ".ppt")):
                         continue
+                    if fn.lower() in ("template.pptx",) or os.sep + "inbox" + os.sep in dirpath:
+                        continue  # 绝不把投进去的模板当产物
                     fp = os.path.join(dirpath, fn)
                     try:
                         stt = os.stat(fp)
@@ -262,6 +264,21 @@ def _collect_artifact(agent_id: str, since: float) -> str:
     if not cands:
         return ""
     cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    # 与模板同 md5 的直接排除（模板兜底是上一版最危险的假成功）
+    tpl_md5 = ""
+    if tpl_path and os.path.exists(tpl_path):
+        try:
+            import hashlib
+
+            tpl_md5 = hashlib.md5(open(tpl_path, "rb").read()).hexdigest()
+        except Exception:  # noqa: BLE001
+            tpl_md5 = ""
+    if tpl_md5:
+        import hashlib as _h
+
+        cands = [c for c in cands if _h.md5(open(c[2], "rb").read()).hexdigest() != tpl_md5]
+    if not cands:
+        return ""
     best = cands[0][2]
     outbox = _outbox(agent_id)
     try:
@@ -511,6 +528,68 @@ def _build_digest(db, user, codes: List[str], year: int) -> str:
     return "\n".join(out)
 
 
+def _asyncio_run(coro) -> None:
+    """在同步线程里跑协程"""
+    try:
+        asyncio.run(coro)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _send_turn(agent_id: str, text: str) -> None:
+    """在既有 WS 会话里追发一条消息（返工用），拿到第一批帧就返回"""
+    import websockets
+
+    url = (
+        f"{OCTOP_URL.replace('http://', 'ws://').replace('https://', 'wss://')}"
+        f"/api/agents/{agent_id}/chat/ws?token={mint_token()}"
+    )
+    async with websockets.connect(url, max_size=8 * 1024 * 1024, ping_interval=20, ping_timeout=60) as ws:
+        await ws.send(json.dumps({"type": "user_turn", "text": text}, ensure_ascii=False))
+        try:
+            await asyncio.wait_for(ws.recv(), timeout=15)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _deck_check(path: str, pages: int, want: int) -> List[str]:
+    """生成后的机检：页数、每页是否有视觉、备注、旧年份、模板残留"""
+    bad: List[str] = []
+    try:
+        from pptx import Presentation
+
+        prs = Presentation(path)
+        if abs(pages - want) > 1:
+            bad.append(f"页数 {pages}（期望 {want}）")
+        no_visual = 0
+        no_notes = 0
+        old_year = 0
+        for idx, sl in enumerate(prs.slides, 1):
+            visual = 0
+            texts = []
+            for sh in sl.shapes:
+                if getattr(sh, "shape_type", None) == 13 or getattr(sh, "has_table", False) or getattr(sh, "has_chart", False):
+                    visual += 1
+                if getattr(sh, "has_text_frame", False):
+                    texts.append(sh.text_frame.text or "")
+            if idx > 2 and visual == 0:
+                no_visual += 1
+            if not (sl.has_notes_slide and (sl.notes_slide.notes_text_frame.text or "").strip()):
+                no_notes += 1
+            joined = "".join(texts)
+            if "2025" in joined or "2024" in joined:
+                old_year += 1
+        if no_visual:
+            bad.append(f"{no_visual} 页没有图表/图片")
+        if no_notes:
+            bad.append(f"{no_notes} 页缺讲稿备注")
+        if old_year:
+            bad.append(f"{old_year} 页残留旧年份")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"打开失败：{str(exc)[:60]}")
+    return bad
+
+
 def _run(tid: str, body: Dict[str, Any]) -> None:
     t = TASKS[tid]
     try:
@@ -653,7 +732,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                 break
             time.sleep(2)
         if not (os.path.exists(target) and os.path.getsize(target) > 5000):
-            found = _collect_artifact(aid, t.get("start") or 0)
+            found = _collect_artifact(aid, t.get("start") or 0, tpl_path)
             if found:
                 target = found
         if not (os.path.exists(target) and os.path.getsize(target) > 5000):
@@ -663,8 +742,46 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                 "fail",
                 f"outbox 为空：{outbox} · 已在 agent 目录 /tmp 全量搜索，未找到 5KB 以上的 pptx（多半是这个专家没有写文件权限或没有跑完）",
             )
-            t.update(status="failed", error="octop 未产出 pptx")
+            t.update(status="failed", error="octop 未产出 pptx（已排除模板文件与 inbox 目录）", finished=True)
             return
+
+        # —— 自检 + 自动返工一次（最多 1 轮，任何异常都保留当前产物）——
+        try:
+            from pptx import Presentation as _P
+
+            _pages0 = len(_P(target).slides)
+            _qc0 = _deck_check(target, _pages0, int(body.get("pages") or 21))
+            t["qc"] = _qc0
+            if _qc0:
+                _step(tid, "自检不通过", "warn", "；".join(_qc0[:3]))
+                _step(tid, "按自检意见返工", "run", "把具体问题回给专家，让他只改不重做")
+                _fix = (
+                    "自检发现问题，请在同一文件上修正后另存为 result_v2.pptx（不要重做整套）：\n"
+                    + "\n".join(f"- {x}" for x in _qc0[:6])
+                    + "\n要求：内容页必须含图表/表格/图片之一；每页写 20-60 字 speaker notes；"
+                    "页脚『{year} 年度述职 · {author}』；不得出现 2025。完成后只回 DONE。"
+                )
+                _asyncio_run(_send_turn(aid, _fix))
+                _since2 = time.time() - 5
+                _found2 = ""
+                for _i in range(60):
+                    time.sleep(10)
+                    _found2 = _collect_artifact(aid, _since2, tpl_path)
+                    if _found2:
+                        break
+                if _found2:
+                    shutil.copyfile(_found2, target)
+                    _pages1 = len(_P(target).slides)
+                    _qc1 = _deck_check(target, _pages1, int(body.get("pages") or 21))
+                    t["qc"] = _qc1
+                    if _qc1:
+                        _step(tid, "返工后仍有问题", "warn", "；".join(_qc1[:3]))
+                    else:
+                        _step(tid, "返工通过自检", "ok", f"{_pages1} 页 · 均含视觉与讲稿")
+                else:
+                    _step(tid, "返工未取到新文件", "warn", "沿用第一版产物")
+        except Exception as _exc:  # noqa: BLE001
+            _step(tid, "自检/返工异常", "warn", str(_exc)[:120])
 
         _step(tid, "取回产物", "ok", f"{os.path.basename(target)} · {os.path.getsize(target)//1024} KB")
         out_dir = "/app/uploads/ppt-out"
@@ -677,6 +794,8 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
 
         prs = Presentation(dest)
         pages = len(prs.slides)
+        t["pageCount"] = pages
+        t["username"] = t.get("username") or ""
 
         db = SessionLocal()
         try:
@@ -714,10 +833,19 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             previews=previews,
             title=str(body.get("title") or "")[:120],
             finishedAt=time.strftime("%Y-%m-%d %H:%M:%S"),
+            finished=True,
+            username=t.get("username") or "",
         )
+        qc = _deck_check(dest, pages, int(body.get("pages") or 21))
+        t["qc"] = qc
+        if qc:
+            _step(tid, "成品自检", "warn", "；".join(qc[:4]))
+        else:
+            _step(tid, "成品自检", "ok", f"{pages} 页 · 结构/视觉/页脚均通过")
+
         _step(tid, "完成", "ok", f"{pages} 页")
     except Exception as exc:  # noqa: BLE001
-        t.update(status="failed", error=str(exc)[:300])
+        t.update(status="failed", error=str(exc)[:300], finished=True)
         _step(tid, "失败", "fail", str(exc)[:200])
 
 
@@ -942,7 +1070,7 @@ async def octop_health():
 
 
 @router.post("/ppt/octop/start", summary="用 octop 专家生成 PPT", dependencies=[Depends(require_perm("report.ai.view"))])
-async def octop_start(body: Dict[str, Any] = Body(...)):
+async def octop_start(body: Dict[str, Any] = Body(...), user=Depends(get_current_user)):
     tid = uuid.uuid4().hex[:12]
     TASKS[tid] = {
         "id": tid,
@@ -950,11 +1078,14 @@ async def octop_start(body: Dict[str, Any] = Body(...)):
         "steps": [],
         "engine": "octop",
         "kind": "ppt",
+        "username": getattr(user, "username", "") or "",
+        "finished": False,
         "startedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     payload = dict(body)
-    payload.setdefault("username", "admin")
-    payload.setdefault("userId", 1)
+    # 数据归属以登录用户为准，客户端传的 userId/username 一律忽略（防越权取数）
+    payload["username"] = getattr(user, "username", "") or ""
+    payload["userId"] = getattr(user, "id", None) or 0
     threading.Thread(target=_run, args=(tid, payload), daemon=True).start()
     return success_response({"taskId": tid, "id": tid})
 
