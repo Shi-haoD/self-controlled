@@ -977,37 +977,11 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             prompt = BUILD_FALLBACK_PROMPT(pages, work, bool(tpl_path), data_hint, output_hint, extra)
             prompt += f"\n【页数】{pages_txt}\n【模板】{tpl_txt}"
 
-        # 允许专家多轮执行，并优先用他装好的技能
+        # 提示词保持精简：细节交给专家的技能，我们只给任务/数据/产物要求
         prompt += (
             "\n【执行方式】\n"
-            "- 你可以分多轮执行：每做完一批页就继续下一批，不要等我再问；只有真正写完 result.pptx 才回 DONE。\n"
-            "- 优先使用你已安装的 skill（技能）完成排版与生成，不要手写 Markdown 冒充 pptx。\n"
-            "- 每轮结束前自检：文件在不在、页数对不对、有没有残留旧年份/旧数据。\n"
-            "\n【视觉硬规则（必须遵守，违反即返工）】\n"
-            "- 图文平衡：每页必须同时有「3~5 条要点文字」和「1 个视觉主体」；不许整页只有图，也不许整页只有字。\n"
-            "- 图片等比：任何图片都按原比例缩放（object-fit: cover/contain），**禁止拉伸变形**；宁可裁切或留白。\n"
-            "- 层叠顺序：背景色/装饰色块放在最底层，文字与图表放在最上层；**图表不允许被色块或半透明遮罩盖住**。\n"
-            "- 每页内容量下限：≥3 条要点或 ≥1 张图表 + 1 句结论解读；空白区域不超过版面 40%。\n"
-            "- 时间轴/流程图每个节点必须带「时间 + 事件 + 量化结果」，不允许只有节点没有数字。\n"
-            "- 用 pptx 库（python-pptx / pptxgenjs）生成真实的 .pptx，不要用 HTML 或 Markdown 冒充。\n"
-            "\n【必须优先使用的 PPT 技能（按顺序挑一个，先读它的 SKILL.md 再动手）】\n"
-            "- `ppt-craft-master`（PPT生成助手）\n"
-            "- `ppt-generator-skill-pro`（ppt-generator-skill-pro）\n"
-            "- `dev-god`（个人工作总结优化与PPT图）\n"
-            "- `pptx`（PPT 演示）\n"
-            "- `powerpoint`（内置 PPT 技能）\n"
-            "这些技能各自带脚本与版式规范，**必须按 SKILL.md 里的脚本执行**，不要自己临场拼 pptx。\n"
-            "\n【可用技能（skills/）】\n"
-            "- 你的工作目录下有 skills/ 目录，里面是已安装的技能包；做 PPT 相关动作前先 `ls skills` 看有哪些，"
-            "再 `read_file skills/<名字>/SKILL.md` 按它的脚本和约定执行，不要自己临场发明方案。\n"
-            "- 优先使用与任务最匹配的那个技能（例如 office/powerpoint、report-generatot-lite、ui-new 之类）。\n"
-        "\n【版式补充（上次验收被打回的问题）】\n"
-        "- 封面：右侧 1/3~1/2 必须有内容（照片或大色块），不允许整块纯白留空。\n"
-        "- 折线/条形图：用图表对象或用 matplotlib 画成高清 PNG 插入；**不要用手绘多边形/半透明色块冒充面积图**（会飞到画布外）。\n"
-        "- 左右对照页：差异标签（+28.6% 之类）放在两卡中缝或卡片上方，不要压在卡片文字上。\n"
-        "- 卡片/条目必须等宽等高、间距一致；同一行元素顶对齐。\n"
-        "- 所有元素留在画布内，四周留 ≥0.4in 边距；不允许元素互相覆盖。\n"
-        "- 图表必须有坐标轴标签与单位，数值范围合理（不要出现 73、37 这种非整刻度）。\n"
+            "- 先用你的 PPT 技能（优先 ppt-craft-master，其次 powerpoint），读它的 SKILL.md 再动手。\n"
+            "- 可多轮执行，写完 result.pptx 再回 DONE。\n"
         )
 
         _step(tid, "下发任务", "ok", prompt[:160])
