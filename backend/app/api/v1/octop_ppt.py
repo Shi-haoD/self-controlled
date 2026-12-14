@@ -655,7 +655,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         _step(tid, "投放数据", "ok" if digest else "warn", f"{len(digest)} 字 → data.md")
 
         work = f"/data/.octop/agents/{aid}"
-        pages = int(body.get("pages") or 21)
+        pages = int(body.get("pages") or 0)
         extra = str(body.get("extra") or "").strip()
         try:
             from app.api.v1.prompt import get_prompt_text
@@ -665,83 +665,27 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             tpl_prompt = ""
         data_hint = "inbox/data.md —— 里面的数字全部是真实工作记录，必须原样使用，不许编造"
         output_hint = f"保存为 {work}/outbox/result.pptx（文件名必须是 result.pptx）"
+        author = str(body.get("author") or (getattr(user, "real_name", None) or getattr(user, "username", "") or "本人"))
+        pages_txt = f"约 {pages} 页（±2 页）" if pages else "不固定，按模板的节奏自己决定页数"
+        tpl_txt = (
+            "inbox/template.pptx —— 这是本次要用的模板：先逐页看懂它的版式（封面/目录/章节页/内容页/图表页/收尾页），"
+            "结构、章节顺序、页数节奏都以它为准；配色、字体、装饰图形、图片位置全部沿用，只替换文字与图表数据"
+            if tpl_path
+            else "没有模板，自行设计 16:9 版式"
+        )
         if tpl_prompt:
             prompt = (
-                tpl_prompt.replace("{pages}", str(pages))
+                tpl_prompt.replace("{work}", work)
+                .replace("{pages}", pages_txt)
+                .replace("{footer}", f"{year} 年度述职 · {author}")
+                .replace("{template}", tpl_txt)
                 .replace("{data_hint}", data_hint)
                 .replace("{output_hint}", output_hint)
                 .replace("{extra}", extra or "无")
-                + f"\n\n【工作目录】{work}"
-                + (
-                    "\n【模板】inbox/template.pptx —— 打开它，保留配色/版式/装饰图，只替换文字与图表内容"
-                    if tpl_path
-                    else "\n【模板】无，自行设计 16:9 版式"
-                )
-                + f"\n【额外要求】{extra or '无'}"
             )
         else:
             prompt = BUILD_FALLBACK_PROMPT(pages, work, bool(tpl_path), data_hint, output_hint, extra)
-        if False:
-            prompt = (
-            "请生成一份**中文年度述职 PPT**（.pptx 真文件，不要只在对话里贴 Markdown）。\n\n"
-            f"【工作目录】{work}\n"
-            f"【模板】{'inbox/template.pptx —— 打开它，保留它的配色/版式/装饰图，只替换文字与图表内容' if tpl_path else '无模板，自行设计 16:9 版式'}\n"
-            f"【数据】inbox/data.md —— 里面的数字全部是真实工作记录，必须原样使用，不许编造\n"
-            f"【页数】{pages} 页（上下浮动不超过 2 页），必须 16:9\n\n"
-            "【结构（固定 5 章，顺序不可变）】\n"
-            "1 日常工作：总量（工时/记录/项目数）+ 投入结构（按项目、按工作类型）+ 月度节奏\n"
-            "2 工作变化：年初 vs 年末同口径对比、并行度变化、从「单项目做深」到「多项目并行」的证据\n"
-            "3 能力提升：能力雷达（交付/质量/协作/沉淀/工具化，1-5 分，必须有一项 ≤3）+ 学习投入 + 一根能力树脑图\n"
-            "4 工作亮点：3-4 个亮点，每个用 CAR（挑战-动作-结果）结构，带真实数字；至少 1 个未达成+改进动作\n"
-            "5 来年计划：3-4 条可量化目标（含指标与时间）+ 风险与对策\n\n"
-            "【每页硬要求】\n"
-            "- 标题是结论句（≤22 字），不是名词短语；正文 3-5 条，每条 ≤26 字，一条一件事，句尾不加句号\n"
-            "- **每页必须有视觉**：大数字卡 / 横向条形 / 折线 / 饼图 / 雷达 / 脑图 / 时间轴 / 对比卡 / 表格，轮换使用，不要连续两页同一版式\n"
-            "- 图表用 python-pptx 原生图表或先生成 PNG 再贴图；图片/图标要用模板自带素材，不要拉伸变形\n"
-            "- 页脚统一写「2026 年度述职 · 刘世豪」，不要出现 2025 年或「去年」\n"
-            "- 禁用空话：赋能、闭环、全面提升、持续推进；每个结论至少 1 个数字\n\n"
-            f"【额外要求】{extra or '无'}\n\n"
-            f"【输出】保存为 {work}/outbox/result.pptx（文件名必须是 result.pptx）\n"
-            "如果写文件的工具不可用，就用 python-pptx 脚本把文件写到上面的 outbox 路径；"
-            "生成后用 python-pptx 打开自检页数与标题，确认无误再结束。\n"
-            "全部完成后只回一句 DONE。\n"
-        )
-        _step(tid, "下发任务", "ok", prompt[:160])
-
-        seen: List[str] = []
-        counter = {"n": 0}
-
-        def on_frame(d: Dict[str, Any]) -> None:
-            counter["n"] += 1
-            name = _frame_step(d)
-            if name and name not in seen:
-                seen.append(name)
-                _step(tid, name, "ok", "")
-            if counter["n"] % 20 == 0:
-                t["frames"] = counter["n"]
-            if counter["n"] % 40 == 0:
-                _heartbeat(tid, counter["n"])
-
-        target = os.path.join(outbox, "result.pptx")
-        _fs = asyncio.run(_drive(aid, prompt, tid, on_frame, target))
-        t["frames"] = _fs
-        _step(tid, "octop 会话结束", "ok", f"{_fs} 帧 · {len(seen)} 个节点")
-
-        for _ in range(8):
-            if os.path.exists(target) and os.path.getsize(target) > 5000:
-                break
-            time.sleep(2)
-        if not (os.path.exists(target) and os.path.getsize(target) > 5000):
-            found = _collect_artifact(aid, t.get("start") or 0, tpl_path)
-            if found:
-                target = found
-        if not (os.path.exists(target) and os.path.getsize(target) > 5000):
-            _step(
-                tid,
-                "没拿到产物",
-                "fail",
-                f"outbox 为空：{outbox} · 已在 agent 目录 /tmp 全量搜索，未找到 5KB 以上的 pptx（多半是这个专家没有写文件权限或没有跑完）",
-            )
+            prompt += f"\n【页数】{pages_txt}\n【模板】{tpl_txt}"
             t.update(status="failed", error="octop 未产出 pptx（已排除模板文件与 inbox 目录）", finished=True)
             return
 
@@ -750,7 +694,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             from pptx import Presentation as _P
 
             _pages0 = len(_P(target).slides)
-            _qc0 = _deck_check(target, _pages0, int(body.get("pages") or 21))
+            _qc0 = _deck_check(target, _pages0, int(body.get("pages") or 0))
             t["qc"] = _qc0
             if _qc0:
                 _step(tid, "自检不通过", "warn", "；".join(_qc0[:3]))
@@ -772,7 +716,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                 if _found2:
                     shutil.copyfile(_found2, target)
                     _pages1 = len(_P(target).slides)
-                    _qc1 = _deck_check(target, _pages1, int(body.get("pages") or 21))
+                    _qc1 = _deck_check(target, _pages1, int(body.get("pages") or 0))
                     t["qc"] = _qc1
                     if _qc1:
                         _step(tid, "返工后仍有问题", "warn", "；".join(_qc1[:3]))
@@ -836,7 +780,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             finished=True,
             username=t.get("username") or "",
         )
-        qc = _deck_check(dest, pages, int(body.get("pages") or 21))
+        qc = _deck_check(dest, pages, int(body.get("pages") or 0))
         t["qc"] = qc
         if qc:
             _step(tid, "成品自检", "warn", "；".join(qc[:4]))
