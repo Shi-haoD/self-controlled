@@ -715,8 +715,8 @@ def _cleanup_slides(prs, year: int, author: str = "") -> List[str]:
     return acts
 
 
-def _deck_check(path: str, pages: int, want: int) -> List[str]:
-    """交付前机检：页数 / 视觉 / 讲稿 / 旧年份 / 页脚 / 重叠 / 图表留白 / 裸表"""
+def _deck_check(path: str, pages: int, want: int, fixes: List[str] | None = None) -> List[str]:
+    """交付前机检：页数 / 视觉 / 讲稿 / 旧年份 / 页脚 / 重叠 / 越界 / 拉伸 / 裸表；拉伸图会自动等比修正"""
     bad: List[str] = []
     try:
         from pptx import Presentation
@@ -741,6 +741,28 @@ def _deck_check(path: str, pages: int, want: int) -> List[str]:
         has_table = False
         has_chart = False
         for shp in slide.shapes:
+            try:
+                _l = int(shp.left or 0); _t = int(shp.top or 0)
+                _w = int(shp.width or 0); _h = int(shp.height or 0)
+                if _w > 0 and _h > 0:
+                    tol_x, tol_y = int(W * 0.02), int(H * 0.02)
+                    if _l < -tol_x or _t < -tol_y or _l + _w > W + tol_x or _t + _h > H + tol_y:
+                        bad.append(f"P{idx} 元素超出画布")
+            except Exception:  # noqa: BLE001
+                pass
+            if shp.shape_type == 13:  # PICTURE：检查是否被拉伸
+                try:
+                    _iw, _ih = shp.image.size
+                    if _iw and _ih:
+                        _ar_shape = int(shp.width) / max(int(shp.height), 1)
+                        _ar_img = _iw / _ih
+                        if abs(_ar_shape / _ar_img - 1) > 0.08:
+                            _nh = int(int(shp.width) / _ar_img)
+                            shp.height = _nh
+                            if fixes is not None:
+                                fixes.append(f"P{idx} 图片等比修正")
+                except Exception:  # noqa: BLE001
+                    pass
             if getattr(shp, "has_text_frame", False):
                 t = (shp.text_frame.text or "").strip()
                 if t:
@@ -785,6 +807,28 @@ def _deck_check(path: str, pages: int, want: int) -> List[str]:
                     pass
         joined = " ".join(texts)
 
+        # 空白检测：内容包围盒（排除整页背景形状）覆盖不到版面的 3/4 → 某侧大面积留白
+        try:
+            _xs, _xe, _ys, _ye = [], [], [], []
+            for _s in slide.shapes:
+                _w2 = int(_s.width or 0); _h2 = int(_s.height or 0)
+                if _w2 >= W * 0.95 and _h2 >= H * 0.95:
+                    continue
+                if _w2 <= 0 or _h2 <= 0:
+                    continue
+                _l2 = int(_s.left or 0); _t2 = int(_s.top or 0)
+                _xs.append(_l2); _xe.append(_l2 + _w2)
+                _ys.append(_t2); _ye.append(_t2 + _h2)
+            if _xs:
+                _span = (max(_xe) - min(_xs)) / max(W, 1)
+                # 只有封面/章节页才要求铺满；正文页允许单栏+留白
+                if idx <= 3 and _span < 0.62:
+                    bad.append(f"P{idx} 版心过窄（内容挤在左/中一侧，右侧空）")
+                if _span < 0.35:
+                    bad.append(f"P{idx} 内容过少（版心不足 1/3）")
+        except Exception:  # noqa: BLE001
+            pass
+
         if any(k in joined for k in old):
             bad.append(f"P{idx} 出现旧年份/旧口径")
         if "年度述职 ·" in joined or "年度述职·" in joined:
@@ -810,7 +854,12 @@ def _deck_check(path: str, pages: int, want: int) -> List[str]:
             for j in range(i + 1, len(text_boxes)):
                 x1, y1, w1, h1, t1 = text_boxes[i]
                 x2, y2, w2, h2, t2 = text_boxes[j]
-                if len(t1) < 8 and len(t2) < 8:
+                if len(t1.strip()) < 2 or len(t2.strip()) < 2:
+                    continue
+                # 单位/量词（小时、项、分…）贴着数字放，不算重叠
+                if min(len(t1), len(t2)) <= 3:
+                    continue
+                if min(w1 * h1, w2 * h2) < W * H * 0.004:
                     continue
                 ix = max(0, min(x1 + w1, x2 + w2) - max(x1, x2))
                 iy = max(0, min(y1 + h1, y2 + h2) - max(y1, y2))
@@ -818,11 +867,16 @@ def _deck_check(path: str, pages: int, want: int) -> List[str]:
                 if inter <= 0:
                     continue
                 small = min(max(w1 * h1, 1), max(w2 * h2, 1))
-                if inter > small * 0.5 and (len(t1) >= 8 and len(t2) >= 8):
-                    bad.append(f"P{idx} 文字重叠：「{t1[:10]}」与「{t2[:10]}」")
+                if inter > small * 0.6:
+                    bad.append(f"P{idx} 元素重叠：「{t1[:10]}」与「{t2[:10]}」")
                     break
     if gap:
         bad.append(f"{gap} 页缺讲稿 notes")
+    if fixes:
+        try:
+            prs.save(path)
+        except Exception:  # noqa: BLE001
+            pass
     return bad[:12]
 
 
@@ -947,6 +1001,13 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             "- 你的工作目录下有 skills/ 目录，里面是已安装的技能包；做 PPT 相关动作前先 `ls skills` 看有哪些，"
             "再 `read_file skills/<名字>/SKILL.md` 按它的脚本和约定执行，不要自己临场发明方案。\n"
             "- 优先使用与任务最匹配的那个技能（例如 office/powerpoint、report-generatot-lite、ui-new 之类）。\n"
+        "\n【版式补充（上次验收被打回的问题）】\n"
+        "- 封面：右侧 1/3~1/2 必须有内容（照片或大色块），不允许整块纯白留空。\n"
+        "- 折线/条形图：用图表对象或用 matplotlib 画成高清 PNG 插入；**不要用手绘多边形/半透明色块冒充面积图**（会飞到画布外）。\n"
+        "- 左右对照页：差异标签（+28.6% 之类）放在两卡中缝或卡片上方，不要压在卡片文字上。\n"
+        "- 卡片/条目必须等宽等高、间距一致；同一行元素顶对齐。\n"
+        "- 所有元素留在画布内，四周留 ≥0.4in 边距；不允许元素互相覆盖。\n"
+        "- 图表必须有坐标轴标签与单位，数值范围合理（不要出现 73、37 这种非整刻度）。\n"
         )
 
         _step(tid, "下发任务", "ok", prompt[:160])
@@ -1025,7 +1086,10 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             from pptx import Presentation as _P
 
             _pages0 = len(_P(target).slides)
-            _qc0 = _deck_check(target, _pages0, int(body.get("pages") or 0))
+            _fx0: List[str] = []
+            _qc0 = _deck_check(target, _pages0, int(body.get("pages") or 0), _fx0)
+            if _fx0:
+                _step(tid, "自动等比修正", "ok", "；".join(_fx0[:4]))
             t["qc"] = _qc0
             if _qc0:
                 _step(tid, "自检不通过", "warn", "；".join(_qc0[:3]))
