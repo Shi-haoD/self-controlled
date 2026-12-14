@@ -57,6 +57,7 @@ def _save_task(tid: str) -> None:
     t = TASKS.get(tid)
     if not t:
         return
+    t["updated"] = time.time()
     try:
         os.makedirs(TASK_DIR, exist_ok=True)
         path = os.path.join(TASK_DIR, f"{tid}.json")
@@ -1109,6 +1110,21 @@ async def octop_task(tid: str):
     if not t:
         return fail_response(message="任务不存在或已过期", code=4004)
     TASKS.setdefault(tid, t)
+    # 后端重启/线程挂掉后，磁盘上的任务会一直是 running：超过 4 分钟没有任何心跳就判为中断
+    try:
+        if str(t.get("status")) == "running" and not t.get("finished"):
+            touched = float(t.get("updated") or t.get("start") or 0)
+            if touched and time.time() - touched > 240:
+                _step(tid, "任务中断", "fail", "超过 4 分钟没有进度（后端重启或线程退出）")
+                t.update(
+                    status="failed",
+                    error="任务已中断（后端重启或超时），请重新生成",
+                    finished=True,
+                    end=time.time(),
+                )
+                _save_task(tid)
+    except Exception:  # noqa: BLE001
+        pass
     data = dict(t)
     data["startedAt"] = int(float(t.get("start") or 0))
     data["frames"] = int(t.get("frames") or 0)
