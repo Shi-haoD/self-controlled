@@ -196,7 +196,11 @@ def _agents() -> List[Dict[str, Any]]:
 
 
 def ensure_agent(expert_id: str) -> Dict[str, Any]:
-    """expertId 可以是 octop 专家预设 id，也可以是 "agent:<id>"（用户自己新建的专家）。"""
+    """expertId 可以是 octop 专家预设 id，也可以是 "agent:<id>"（用户自己新建的专家）。
+
+    默认每个任务新建一个 agent —— octop 的会话是绑在 agent 上的，新建 agent 才等于「新开一个会话」；
+    想复用旧会话时设 OCTOP_REUSE_AGENT=1。
+    """
     agents = _agents()
     if str(expert_id).startswith("agent:"):
         want = str(expert_id).split(":", 1)[1]
@@ -204,12 +208,20 @@ def ensure_agent(expert_id: str) -> Dict[str, Any]:
             if str(a.get("id")) == want:
                 return a
         raise RuntimeError(f"octop 里找不到 agent {want}")
+    if _reuse_agent():
+        cand = [a for a in agents if a.get("expert_id") == expert_id]
+        if cand:
+            cand.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+            return cand[0]
+    created = octop_post(f"/api/agents/from-expert/{expert_id}", {"display_name": "SC 报告助手 %d" % (int(time.time()) % 100000)})
+    if isinstance(created, dict) and (created.get("id") or (created.get("agent") or {}).get("id")):
+        created.setdefault("expert_id", expert_id)
+        return created
     cand = [a for a in agents if a.get("expert_id") == expert_id]
     if cand:
         cand.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
         return cand[0]
-    created = octop_post(f"/api/agents/from-expert/{expert_id}", {"display_name": "SC 报告助手"})
-    return created
+    raise RuntimeError("新建 expert agent 失败：%s" % str(created)[:120])
 
 
 def BUILD_FALLBACK_PROMPT(pages: int, work: str, has_tpl: bool, data_hint: str, output_hint: str, extra: str) -> str:
@@ -292,6 +304,22 @@ def _collect_artifact(agent_id: str, since: float, tpl_path: str = "") -> str:
         return dest
     except Exception:  # noqa: BLE001
         return best
+
+
+def _reuse_agent() -> bool:
+    return str(os.environ.get("OCTOP_REUSE_AGENT", "0")).strip() in ("1", "true", "True")
+
+
+def _new_agent(expert_id: str, label: str) -> Dict[str, Any]:
+    """每个任务新建一个 agent：octop 的会话绑定在 agent 上，新建 agent 才是「新开一个会话」"""
+    tag = "%s·%s" % (label[:14], int(time.time()) % 100000)
+    r = _api("POST", "/experts/%s/to-agent" % expert_id, {"name": tag, "title": tag})
+    if not isinstance(r, dict):
+        raise RuntimeError("新建 expert agent 失败：%s" % str(r)[:120])
+    aid = r.get("id") or r.get("agent_id") or (r.get("agent") or {}).get("id")
+    if not aid:
+        raise RuntimeError("新建 agent 没拿到 id：%s" % str(r)[:120])
+    return {"id": str(aid), "name": r.get("name") or tag}
 
 
 def _inbox(agent_id: str) -> str:
@@ -895,6 +923,14 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             prompt = BUILD_FALLBACK_PROMPT(pages, work, bool(tpl_path), data_hint, output_hint, extra)
             prompt += f"\n【页数】{pages_txt}\n【模板】{tpl_txt}"
 
+        # 允许专家多轮执行，并优先用他装好的技能
+        prompt += (
+            "\n【执行方式】\n"
+            "- 你可以分多轮执行：每做完一批页就继续下一批，不要等我再问；只有真正写完 result.pptx 才回 DONE。\n"
+            "- 优先使用你已安装的 skill（技能）完成排版与生成，不要手写 Markdown 冒充 pptx。\n"
+            "- 每轮结束前自检：文件在不在、页数对不对、有没有残留旧年份/旧数据。\n"
+        )
+
         _step(tid, "下发任务", "ok", prompt[:160])
 
         seen: List[str] = []
@@ -935,7 +971,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         got = _wait_file(40, t.get("start") or 0)
 
         # 大模型（尤其 craft 专家）常把活拆成多批写：没交文件就继续追问，最多 4 轮
-        for _round in range(4):
+        for _round in range(int(os.environ.get("OCTOP_ROUNDS", "6"))):
             if got:
                 break
             _step(
