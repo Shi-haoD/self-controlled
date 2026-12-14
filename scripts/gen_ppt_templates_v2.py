@@ -45,6 +45,11 @@ THEMES: Dict[str, Dict] = {
         "soft": (244, 246, 249), "accent": (129, 140, 248), "text": (15, 23, 42),
         "muted": (120, 130, 148), "photos": ("a4.jpg", "a6.jpg", "a5.jpg"),
     },
+    "红白": {
+        "main": (196, 30, 38), "deep": (60, 8, 12), "ink": (28, 12, 14),
+        "soft": (252, 246, 246), "accent": (17, 17, 17), "text": (24, 24, 27),
+        "muted": (120, 116, 116), "photos": ("a2.jpg", "a3.jpg", "a6.jpg"),
+    },
 }
 
 
@@ -471,6 +476,7 @@ def main() -> None:
         "墨绿": (build_swiss, "shuzhi-2-墨绿"),
         "暖橙": (build_geo, "shuzhi-3-暖橙"),
         "石墨青": (build_dark, "shuzhi-4-石墨青"),
+        "红白": (build_swiss, "shuzhi-5-红白"),
     }
     for name, (fn, stem) in builders.items():
         theme = THEMES[name]
