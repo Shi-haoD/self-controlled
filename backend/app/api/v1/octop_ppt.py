@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 from fastapi import APIRouter, Body, Depends, Query
 
+from app.core.database import get_db
 from app.core.deps import get_current_user
 
 from app.core.database import SessionLocal
@@ -654,6 +655,11 @@ def _cleanup_slides(prs, year: int) -> List[str]:
                 shp._element.getparent().remove(shp._element)
                 acts.append(f"P{si} 删除页脚")
                 continue
+            if si == 1 and re.fullmatch(r"20\d{2}", txt) and int(shp.width or 0) > 2000000:
+                # 封面右上「大号年份」装饰字：字号过大被裁成「202」，直接删掉
+                shp._element.getparent().remove(shp._element)
+                acts.append(f"P{si} 删除装饰年份「{txt}」")
+                continue
             if si == 1 and re.fullmatch(r"20\d{0,2}", txt):
                 for para in shp.text_frame.paragraphs:
                     for run in para.runs:
@@ -1001,6 +1007,10 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         from pptx import Presentation
 
         prs = Presentation(dest)
+        _acts = _cleanup_slides(prs, int(body.get("year") or 0) or 2026)
+        if _acts:
+            prs.save(dest)
+            _step(tid, "自动修正", "ok", "；".join(_acts[:4]) + (f" 等 {len(_acts)} 项" if len(_acts) > 4 else ""))
         pages = len(prs.slides)
         t["pageCount"] = pages
         t["username"] = t.get("username") or ""
@@ -1324,3 +1334,27 @@ async def octop_task(tid: str):
     data["frames"] = int(t.get("frames") or 0)
     data["finished"] = bool(t.get("finished"))
     return success_response(data)
+
+
+# ---------------------------------------------------------------------------
+# 「我的 PPT」逐页图片 / 下载：挂在 /report 前缀下（外网只放行 /api/report|ppt|...）
+# ---------------------------------------------------------------------------
+@router.get("/ppt/doc/{doc_id}/slides", summary="我的 PPT 逐页图片（report 前缀别名）")
+async def doc_slides_alias(
+    doc_id: int,
+    refresh: int = Query(0),
+    db=Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.api.v1.ppt import doc_slides as _impl
+    return await _impl(doc_id=doc_id, refresh=refresh, db=db, current_user=current_user)
+
+
+@router.get("/ppt/doc/{doc_id}/file", summary="下载我的 PPT（report 前缀别名）")
+async def doc_file_alias(
+    doc_id: int,
+    db=Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.api.v1.ppt import doc_file as _impl
+    return await _impl(doc_id=doc_id, db=db, current_user=current_user)

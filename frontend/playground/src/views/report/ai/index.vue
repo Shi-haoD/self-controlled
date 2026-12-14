@@ -102,10 +102,49 @@ function openPptTask(h: any) {
   pptOpen.value = true;
   pptTaskId.value = h.id;
   pptRunning.value = h.status !== 'done' && h.status !== 'error';
-  pptDocId.value = h.docId || null;
+  const did = Number(h.docId || 0) || null;
+  pptDocId.value = did;
+  if (h.title) pptTitle.value = h.title;
   localStorage.setItem('sc_ppt_task', h.id);
+  pptPages.value = [];
   rightTab.value = 'steps';
-  void pollPpt();
+  // 历史记录点击即可看到成品：先同步状态，再拉预览图并切到预览
+  void (async () => {
+    try {
+      await pollPpt();
+    } catch {
+      /* 忽略 */
+    }
+    if (did) {
+      await loadDocSlides(did);
+      rightTab.value = 'result';
+    }
+  })();
+}
+
+function onRightTab(key: string) {
+  rightTab.value = key as any;
+  // 点「报告预览」时，如果已有 docId 但还没预览图，自动补拉
+  if (key === 'result' && pptOpen.value && pptDocId.value && !pptPages.value.length) {
+    void loadDocSlides(pptDocId.value);
+  }
+}
+
+async function loadDocSlides(id: number) {
+  for (let i = 0; i < 4; i++) {
+    try {
+      const r: any = await pptApi.docSlides(id);
+      const pages = r?.pages || r?.images || (r?.slides || []).map((x: any) => x.url || x);
+      if (pages?.length) {
+        pptPages.value = pages;
+        pptPageCount.value = r?.count || pages.length;
+        return;
+      }
+    } catch {
+      /* 继续重试 */
+    }
+    await new Promise((res) => setTimeout(res, 5000));
+  }
 }
 
 async function loadPptMeta() {
@@ -584,7 +623,7 @@ async function loadOctopPages(tid?: string) {
     if (!docId) return;
     pptDocId.value = docId;
     const r: any = await pptApi.docSlides(docId);
-    const pages = r?.images || (r?.slides || []).map((x: any) => x.url || x);
+    const pages = r?.pages || r?.images || (r?.slides || []).map((x: any) => x.url || x);
     if (pages?.length) {
       pptPages.value = pages;
       pptPageCount.value = r?.count || pages.length;
@@ -1047,7 +1086,7 @@ async function pollPpt() {
       for (let i = 0; i < 4 && pptDocId.value; i++) {
         try {
           const r = await pptApi.docSlides(pptDocId.value);
-          const pages = r?.images || (r?.slides || []).map((x: any) => x.url || x);
+          const pages = r?.pages || r?.images || (r?.slides || []).map((x: any) => x.url || x);
           if (pages?.length) {
             pptPages.value = pages;
             pptPageCount.value = r?.count || pages.length;
@@ -1538,7 +1577,7 @@ onMounted(async () => {
                 ? 'bg-white font-medium text-primary shadow-sm dark:bg-gray-700 dark:text-blue-300'
                 : 'text-gray-500 hover:text-gray-700 dark:text-gray-400'
             "
-            @click="rightTab = tab.key as any"
+            @click="onRightTab(tab.key)"
           >
             <span class="text-[11px]">{{ tab.icon }}</span>
             {{ tab.label }}
