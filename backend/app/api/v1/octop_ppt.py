@@ -945,44 +945,57 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         _step(tid, "投放数据", "ok" if digest else "warn", f"{len(digest)} 字 → data.md")
 
         work = f"/data/.octop/agents/{aid}"
-        pages = int(body.get("pages") or 0)
         extra = str(body.get("extra") or "").strip()
+        codes = body.get("datasets") or []
+        if isinstance(codes, str):
+            codes = [codes]
+        dims = ""
+        if codes:
+            try:
+                from app.api.v1.dataset import DATASETS
+
+                names = []
+                for c in codes:
+                    for d in DATASETS:
+                        if d.get("code") == c:
+                            names.append(f"{d.get('name')}（{d.get('desc')}）")
+                            break
+                if names:
+                    dims = "；".join(names)
+            except Exception:  # noqa: BLE001
+                dims = ""
+
+        # 提示词只给「用户自己的要求 + 数据 + 模板 + 产物位置」，不再塞任何版式/结构规则
+        parts: List[str] = []
+        if extra:
+            parts.append(extra)
+        parts.append("数据：inbox/data.md —— 真实工作记录，数字必须原样使用，不许编造。")
+        if dims:
+            parts.append("数据维度：" + dims)
+        if tpl_path:
+            parts.append("模板：inbox/template.pptx —— 沿用它的版式与配色。")
+        parts.append(f"产物：{work}/outbox/result.pptx（写完只回一行 DONE）。")
+        prompt = "\n\n".join(parts)
+
+        year = int(body.get("year") or time.localtime().tm_year)
+        author = "本人"
         try:
-            from app.api.v1.prompt import get_prompt_text
-
-            tpl_prompt = get_prompt_text(None, "ppt_octop") or ""
+            _dbx = SessionLocal()
+            try:
+                _ux = _dbx.query(User).filter(User.id == int(body.get("userId") or 1)).first()
+                if _ux:
+                    author = getattr(_ux, "real_name", None) or getattr(_ux, "username", "") or "本人"
+            finally:
+                _dbx.close()
         except Exception:  # noqa: BLE001
-            tpl_prompt = ""
-        data_hint = "inbox/data.md —— 里面的数字全部是真实工作记录，必须原样使用，不许编造"
-        output_hint = f"保存为 {work}/outbox/result.pptx（文件名必须是 result.pptx）"
-        author = str(body.get("author") or (getattr(user2, "real_name", None) or getattr(user2, "username", "") or "本人"))
-        pages_txt = f"约 {pages} 页（±2 页）" if pages else "不固定，按模板的节奏自己决定页数"
-        tpl_txt = (
-            "inbox/template.pptx —— 这是本次要用的模板：先逐页看懂它的版式（封面/目录/章节页/内容页/图表页/收尾页），"
-            "结构、章节顺序、页数节奏都以它为准；配色、字体、装饰图形、图片位置全部沿用，只替换文字与图表数据"
-            if tpl_path
-            else "没有模板，自行设计 16:9 版式"
-        )
-        if tpl_prompt:
-            prompt = (
-                tpl_prompt.replace("{work}", work)
-                .replace("{pages}", pages_txt)
-                .replace("{footer}", f"{year} 年度述职 · {author}")
-                .replace("{template}", tpl_txt)
-                .replace("{data_hint}", data_hint)
-                .replace("{output_hint}", output_hint)
-                .replace("{extra}", extra or "无")
-            )
-        else:
-            prompt = BUILD_FALLBACK_PROMPT(pages, work, bool(tpl_path), data_hint, output_hint, extra)
-            prompt += f"\n【页数】{pages_txt}\n【模板】{tpl_txt}"
+            author = "本人"
 
-        # 提示词保持精简：细节交给专家的技能，我们只给任务/数据/产物要求
-        prompt += (
-            "\n【执行方式】\n"
-            "- 先用你的 PPT 技能（优先 ppt-craft-master，其次 powerpoint），读它的 SKILL.md 再动手。\n"
-            "- 可多轮执行，写完 result.pptx 再回 DONE。\n"
-        )
+        # 每次都用全新会话（octop 的会话绑定在 agent 上，reset 后会新建 thread）
+        try:
+            _th = octop_post(f"/api/agents/{aid}/threads?rebind=true", {})
+            _step(tid, "新开会话", "ok", str((_th or {}).get("thread_id"))[:16])
+        except Exception as _te:  # noqa: BLE001
+            _step(tid, "新开会话", "warn", str(_te)[:100])
 
         _step(tid, "下发任务", "ok", prompt[:160])
 
