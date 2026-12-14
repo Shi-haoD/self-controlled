@@ -631,7 +631,7 @@ async def _send_turn(agent_id: str, text: str) -> None:
             pass
 
 
-def _cleanup_slides(prs, year: int) -> List[str]:
+def _cleanup_slides(prs, year: int, author: str = "") -> List[str]:
     """渲染后机修：删页脚、修残缺年份。返回做过的动作说明"""
     acts: List[str] = []
     pat_year = re.compile(r"(?<![0-9])(202|2025|2024)(?![0-9])")
@@ -655,7 +655,7 @@ def _cleanup_slides(prs, year: int) -> List[str]:
                 shp._element.getparent().remove(shp._element)
                 acts.append(f"P{si} 删除页脚")
                 continue
-            if si == 1 and re.fullmatch(r"20\d{2}", txt) and int(shp.width or 0) > 2000000:
+            if re.fullmatch(r"20\d{2}", txt) and int(shp.width or 0) > 2000000:
                 # 封面右上「大号年份」装饰字：字号过大被裁成「202」，直接删掉
                 shp._element.getparent().remove(shp._element)
                 acts.append(f"P{si} 删除装饰年份「{txt}」")
@@ -665,6 +665,17 @@ def _cleanup_slides(prs, year: int) -> List[str]:
                     for run in para.runs:
                         run.text = ""
                 acts.append(f"P{si} 清空残缺年份「{txt}」")
+                continue
+            if author and "汇报人" in txt:
+                first = True
+                for para in shp.text_frame.paragraphs:
+                    for run in para.runs:
+                        if first:
+                            run.text = f"汇报人：{author}"
+                            first = False
+                        else:
+                            run.text = ""
+                acts.append(f"P{si} 汇报人→{author}")
                 continue
             if len(txt) <= 12 and pat_year.search(txt):
                 new_txt = pat_year.sub(str(year), txt)
@@ -1007,7 +1018,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         from pptx import Presentation
 
         prs = Presentation(dest)
-        _acts = _cleanup_slides(prs, int(body.get("year") or 0) or 2026)
+        _acts = _cleanup_slides(prs, int(body.get("year") or 0) or 2026, str(body.get("author") or ""))
         if _acts:
             prs.save(dest)
             _step(tid, "自动修正", "ok", "；".join(_acts[:4]) + (f" 等 {len(_acts)} 项" if len(_acts) > 4 else ""))
