@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import io
 import json
+import re
 import os
 import shutil
 import threading
@@ -508,6 +509,82 @@ def _build_digest(db, user, codes: List[str], year: int) -> str:
             *[f"- {k}：{v:.1f} 小时" for k, v in sorted(mo.items())],
             "",
         ]
+
+        # ---- 更多维度：周内 / 难度 / 紧急度 / 加班休息 / 台账 / 计划 / 问题 ----
+        try:
+            wk: dict[str, float] = {}
+            diff: dict[str, float] = {}
+            urg: dict[str, float] = {}
+            ot_h = 0.0
+            rest_days = 0
+            for r in work:
+                h = float(r.actual_hours or 0)
+                if r.work_date:
+                    wk["周一 周二 周三 周四 周五 周六 周日".split()[r.work_date.weekday()]] = (
+                        wk.get("周一 周二 周三 周四 周五 周六 周日".split()[r.work_date.weekday()], 0.0) + h
+                    )
+                diff[(r.difficulty or "未标注").strip()] = diff.get((r.difficulty or "未标注").strip(), 0.0) + h
+                urg[(r.urgency or "未标注").strip()] = urg.get((r.urgency or "未标注").strip(), 0.0) + h
+                if "加班" in str(r.rest_type or ""):
+                    ot_h += float(r.actual_hours or r.rest_hours or 0)
+            rest_days = len([r for r in rows_all if r.rest_hours])
+            day_max = 0.0
+            day_sum: dict[str, float] = {}
+            for r in work:
+                if not r.work_date:
+                    continue
+                k = r.work_date.isoformat()
+                day_sum[k] = day_sum.get(k, 0.0) + float(r.actual_hours or 0)
+                day_max = max(day_max, day_sum[k])
+            out += [
+                "## 周内分布（按工时）",
+                *[f"- {k}：{wk.get(k, 0):.1f} 小时" for k in "周一 周二 周三 周四 周五 周六 周日".split()],
+                "",
+                "## 难度分布（按工时）",
+                *[f"- {n}：{v:.1f} 小时" for n, v in sorted(diff.items(), key=lambda x: -x[1])[:6]],
+                "",
+                "## 紧急度分布（按工时）",
+                *[f"- {n}：{v:.1f} 小时" for n, v in sorted(urg.items(), key=lambda x: -x[1])[:6]],
+                "",
+                f"- 加班：{ot_h:.1f} 小时；休息/请假登记：{rest_days} 天；日均 {(total_h / max(1, len(day_sum))):.1f} 小时；单日最高 {day_max:.1f} 小时",
+                "",
+            ]
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from app.models.biz import BizIssue, BizLedger, BizPlan
+
+            lg = db.query(BizLedger).filter(BizLedger.record_date >= d0, BizLedger.record_date <= d1).all()
+            done_set = ("已解决", "已完成", "关闭", "已关闭")
+            lg_done = [x for x in lg if (x.status or "") in done_set]
+            out += [
+                "## 工作台账",
+                f"- 共 {len(lg)} 项，已完成 {len(lg_done)} 项（{(len(lg_done) / len(lg) * 100 if lg else 0):.0f}%）",
+                *[
+                    f"- {k}：{v} 项"
+                    for k, v in sorted(
+                        {k: len([x for x in lg if (x.category or "未分类") == k]) for k in {(x.category or "未分类") for x in lg}}.items(),
+                        key=lambda x: -x[1],
+                    )[:6]
+                ],
+                "",
+            ]
+            pl = db.query(BizPlan).filter(BizPlan.year == year).all() if hasattr(BizPlan, "year") else []
+            if pl:
+                out += [
+                    "## 年度计划",
+                    f"- 共 {len(pl)} 项，完成 {len([x for x in pl if (x.plan_result or '') == '完成'])} 项",
+                    "",
+                ]
+            is_ = db.query(BizIssue).all()
+            if is_:
+                out += [
+                    "## 问题记录",
+                    f"- 共 {len(is_)} 条；未解决 {len([x for x in is_ if (x.issue_status or '') not in done_set])} 条",
+                    "",
+                ]
+        except Exception:  # noqa: BLE001
+            pass
     except Exception as e:  # noqa: BLE001
         out.append(f"（指标计算失败：{str(e)[:80]}）")
     for code in codes:
@@ -553,42 +630,128 @@ async def _send_turn(agent_id: str, text: str) -> None:
             pass
 
 
+def _cleanup_slides(prs, year: int) -> List[str]:
+    """渲染后机修：删页脚、修残缺年份。返回做过的动作说明"""
+    acts: List[str] = []
+    pat_year = re.compile(r"(?<![0-9])(202|2025|2024)(?![0-9])")
+    for si, slide in enumerate(prs.slides, 1):
+        for shp in list(slide.shapes):
+            if not getattr(shp, "has_text_frame", False):
+                continue
+            txt = (shp.text_frame.text or "").strip()
+            if not txt:
+                continue
+            if "年度述职 ·" in txt or "年度述职·" in txt:
+                shp._element.getparent().remove(shp._element)
+                acts.append(f"P{si} 删除页脚")
+                continue
+            if len(txt) <= 12 and pat_year.search(txt):
+                new_txt = pat_year.sub(str(year), txt)
+                if new_txt != txt:
+                    for para in shp.text_frame.paragraphs:
+                        for run in para.runs:
+                            run.text = pat_year.sub(str(year), run.text or "")
+                    acts.append(f"P{si} 修正年份「{txt}」→「{new_txt}」")
+    return acts
+
+
 def _deck_check(path: str, pages: int, want: int) -> List[str]:
-    """生成后的机检：页数、每页是否有视觉、备注、旧年份、模板残留"""
+    """交付前机检：页数 / 视觉 / 讲稿 / 旧年份 / 页脚 / 重叠 / 图表留白 / 裸表"""
     bad: List[str] = []
     try:
         from pptx import Presentation
+        from pptx.util import Emu
 
         prs = Presentation(path)
-        if want and abs(pages - want) > 1:
-            bad.append(f"页数 {pages}（期望 {want}）")
-        no_visual = 0
-        no_notes = 0
-        old_year = 0
-        for idx, sl in enumerate(prs.slides, 1):
-            visual = 0
-            texts = []
-            for sh in sl.shapes:
-                if getattr(sh, "shape_type", None) == 13 or getattr(sh, "has_table", False) or getattr(sh, "has_chart", False):
-                    visual += 1
-                if getattr(sh, "has_text_frame", False):
-                    texts.append(sh.text_frame.text or "")
-            if idx > 2 and visual == 0:
-                no_visual += 1
-            if not (sl.has_notes_slide and (sl.notes_slide.notes_text_frame.text or "").strip()):
-                no_notes += 1
-            joined = "".join(texts)
-            if "2025" in joined or "2024" in joined:
-                old_year += 1
-        if no_visual:
-            bad.append(f"{no_visual} 页没有图表/图片")
-        if no_notes:
-            bad.append(f"{no_notes} 页缺讲稿备注")
-        if old_year:
-            bad.append(f"{old_year} 页残留旧年份")
-    except Exception as exc:  # noqa: BLE001
-        bad.append(f"打开失败：{str(exc)[:60]}")
-    return bad
+    except Exception as e:  # noqa: BLE001
+        return [f"文件打不开：{str(e)[:60]}"]
+
+    if want and abs(pages - want) > 1:
+        bad.append(f"页数 {pages}（期望 {want}）")
+
+    W = prs.slide_width or Emu(1)
+    H = prs.slide_height or Emu(1)
+    old = ("2025", "2024", "去年", "上年")
+    gap = 0
+    for idx, slide in enumerate(prs.slides, 1):
+        texts: List[str] = []
+        text_boxes: List[tuple] = []
+        has_visual = False
+        pic_w_max = 0
+        has_table = False
+        has_chart = False
+        for shp in slide.shapes:
+            if getattr(shp, "has_text_frame", False):
+                t = (shp.text_frame.text or "").strip()
+                if t:
+                    texts.append(t)
+                    try:
+                        text_boxes.append(
+                            (
+                                int(shp.left or 0),
+                                int(shp.top or 0),
+                                int(shp.width or 0),
+                                int(shp.height or 0),
+                                t,
+                            )
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+            if getattr(shp, "has_table", False):
+                has_table = True
+                has_visual = True
+            if getattr(shp, "has_chart", False):
+                has_chart = True
+                has_visual = True
+            if shp.shape_type == 13:  # PICTURE
+                has_visual = True
+                try:
+                    pic_w_max = max(pic_w_max, int(shp.width or 0))
+                except Exception:  # noqa: BLE001
+                    pass
+            if shp.shape_type in (5, 6) and getattr(shp, "has_text_frame", False):  # 图形块也算视觉
+                has_visual = True
+        joined = " ".join(texts)
+
+        if any(k in joined for k in old):
+            bad.append(f"P{idx} 出现旧年份/旧口径")
+        if "年度述职 ·" in joined or "年度述职·" in joined:
+            bad.append(f"P{idx} 有页脚（用户要求不要页脚）")
+        if re.search(r"(?<![0-9])(202|2025|2024)(?![0-9])", joined):
+            bad.append(f"P{idx} 有残缺/旧年份数字")
+        if idx > 2:
+            if not has_visual:
+                bad.append(f"P{idx} 没有图表/图片（只有文字）")
+            notes = ""
+            try:
+                notes = (slide.notes_slide.notes_text_frame.text or "").strip()
+            except Exception:  # noqa: BLE001
+                notes = ""
+            if len(notes) < 10:
+                gap += 1
+            if has_table and not has_chart and len(joined) < 40:
+                bad.append(f"P{idx} 只有表格没有解读")
+            if pic_w_max and pic_w_max < W * 0.55:
+                bad.append(f"P{idx} 图表/图片过窄（两侧留白过多）")
+        # 文字重叠：两个文本框相交面积超过较小者 50%，且都写了不少字
+        for i in range(len(text_boxes)):
+            for j in range(i + 1, len(text_boxes)):
+                x1, y1, w1, h1, t1 = text_boxes[i]
+                x2, y2, w2, h2, t2 = text_boxes[j]
+                if len(t1) < 8 and len(t2) < 8:
+                    continue
+                ix = max(0, min(x1 + w1, x2 + w2) - max(x1, x2))
+                iy = max(0, min(y1 + h1, y2 + h2) - max(y1, y2))
+                inter = ix * iy
+                if inter <= 0:
+                    continue
+                small = min(max(w1 * h1, 1), max(w2 * h2, 1))
+                if inter > small * 0.5 and (len(t1) >= 8 and len(t2) >= 8):
+                    bad.append(f"P{idx} 文字重叠：「{t1[:10]}」与「{t2[:10]}」")
+                    break
+    if gap:
+        bad.append(f"{gap} 页缺讲稿 notes")
+    return bad[:12]
 
 
 def _run(tid: str, body: Dict[str, Any]) -> None:
