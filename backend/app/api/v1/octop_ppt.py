@@ -929,6 +929,10 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             "- 你可以分多轮执行：每做完一批页就继续下一批，不要等我再问；只有真正写完 result.pptx 才回 DONE。\n"
             "- 优先使用你已安装的 skill（技能）完成排版与生成，不要手写 Markdown 冒充 pptx。\n"
             "- 每轮结束前自检：文件在不在、页数对不对、有没有残留旧年份/旧数据。\n"
+            "\n【可用技能（skills/）】\n"
+            "- 你的工作目录下有 skills/ 目录，里面是已安装的技能包；做 PPT 相关动作前先 `ls skills` 看有哪些，"
+            "再 `read_file skills/<名字>/SKILL.md` 按它的脚本和约定执行，不要自己临场发明方案。\n"
+            "- 优先使用与任务最匹配的那个技能（例如 office/powerpoint、report-generatot-lite、ui-new 之类）。\n"
         )
 
         _step(tid, "下发任务", "ok", prompt[:160])
