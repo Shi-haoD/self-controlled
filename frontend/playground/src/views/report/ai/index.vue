@@ -603,8 +603,8 @@ async function openHistory(it: any) {
     pptOpen.value = true;
     pptSteps.value = it?.steps || [];
     pptTaskId.value = it?.octopTaskId || it?.taskId || '';
-    pptRunning.value = it?.status === 'running';
-    pptDocId.value = it?.pageCount ? it?.pageCount : null;
+    pptRunning.value = it?.status === 'running' || it?.status === 'running_stale';
+    pptDocId.value = Number(it?.docId || 0) || null;
     pptTitle.value = it?.title || '述职 PPT（octop 专家）';
     rightTab.value = 'steps';
     histDetail.value = { ...it, promptSource: it?.promptSource || '提示词库 · ppt_octop' };
@@ -906,6 +906,9 @@ const pptExpert = ref('drcnet-report');
 const pptExperts = ref<any[]>([]);
 const pptExtra = ref('');
 const pptRunning = ref(false);
+const pptFailed = ref(false);
+const pptErrorText = ref('');
+const pptQc = ref<string[]>([]);
 const pptStartAt = ref(0);
 const nowTick = ref(Date.now());
 let nowTimer: any = null;
@@ -1000,21 +1003,35 @@ function openPptMode(templateId?: number | string | null) {
   if (!pptTemplates.value.length) void loadPptOptions();
 }
 
+let pptTickCount = 0;
 async function pollPpt() {
   if (!pptTaskId.value) return;
+  pptTickCount += 1;
+  if (pptTickCount > 450 && pptRunning.value) {
+    pptRunning.value = false;
+    pptFailed.value = false;
+    clearInterval(pptTimer);
+    pptTimer = null;
+    message.warning('任务超过 15 分钟仍未返回，已停止轮询；可点历史记录查看结果');
+    return;
+  }
   try {
     const d = await pptApi.octopTask(pptTaskId.value);
     if (!pptStartAt.value && d?.startedAt) pptStartAt.value = Number(d.startedAt);
     pptSteps.value = d?.steps || [];
-    if (d?.status === 'done' || d?.status === 'failed') {
+    if (['done', 'failed', 'error'].includes(String(d?.status))) {
       clearInterval(pptTimer);
       pptTimer = null;
       pptRunning.value = false;
       localStorage.removeItem('sc_ppt_task');
-      if (d?.status === 'failed') {
+      if (['failed', 'error'].includes(String(d?.status))) {
+        pptFailed.value = true;
+        pptErrorText.value = String(d?.error || '');
         message.error(d?.error || '生成失败');
         return;
       }
+      pptFailed.value = false;
+      pptQc.value = Array.isArray(d?.qc) ? d.qc : [];
       const out = d?.output || {};
       const docId = d?.docId ?? out.docId ?? 0;
       pptDocId.value = Number(docId) || null;
@@ -1043,7 +1060,7 @@ async function pollPpt() {
     }
   } catch (e: any) {
     const msg = String(e?.message || '');
-    if (/不存在|过期|4004/.test(msg)) {
+    if (/不存在|过期|4004|404|not found|已失效/i.test(msg)) {
       clearInterval(pptTimer);
       pptTimer = null;
       pptRunning.value = false;
@@ -1105,7 +1122,7 @@ onBeforeUnmount(() => {
   if (pptTimer) clearInterval(pptTimer);
 });
 
-onMounted(() => {
+onMounted(async () => {
   applyTypeRange(type.value);
   void loadPptMeta();
   const tpl = route.query.pptTemplate;
@@ -1116,13 +1133,33 @@ onMounted(() => {
   // 上次没跑完的 PPT 任务：回到页面继续看过程
   const last = localStorage.getItem('sc_ppt_task');
   if (last) {
-    pptOpen.value = true;
-    pptTaskId.value = last;
-    pptRunning.value = true;
-    rightTab.value = 'steps';
-    void loadPptOptions();
-    pptTimer = setInterval(pollPpt, 2000);
-    void pollPpt();
+    // 先校验一次：任务已结束或已失效就不要把界面锁在「生成中」
+    let d0: any = null;
+    try {
+      d0 = await pptApi.octopTask(last);
+    } catch {
+      d0 = null;
+    }
+    const st0 = String(d0?.status || '').toLowerCase();
+    if (!d0 || ['done', 'failed', 'error'].includes(st0)) {
+      localStorage.removeItem('sc_ppt_task');
+      if (d0) {
+        pptOpen.value = true;
+        pptTaskId.value = last;
+        pptSteps.value = d0.steps || [];
+        pptFailed.value = ['failed', 'error'].includes(st0);
+        pptErrorText.value = String(d0.error || '');
+        rightTab.value = pptFailed.value ? 'steps' : 'result';
+      }
+    } else {
+      pptOpen.value = true;
+      pptTaskId.value = last;
+      pptRunning.value = true;
+      rightTab.value = 'steps';
+      void loadPptOptions();
+      pptTimer = setInterval(pollPpt, 2000);
+      void pollPpt();
+    }
   }
 });
 </script>
@@ -1381,7 +1418,7 @@ onMounted(() => {
 
             <div>
               <div class="mb-1.5 text-[11px] font-medium text-gray-400">额外要求（可选）</div>
-              <el-input v-model="pptExtra" size="small" type="textarea" :rows="2" placeholder="如：必须 20 页 / 突出 AI 能力 / 面向部门领导" />
+              <el-input v-model="pptExtra" size="small" type="textarea" :rows="2" placeholder="如：面向部门领导 / 突出 AI 与自研能力 / 讲 15 分钟" />
             </div>
 
             <button
@@ -1552,6 +1589,10 @@ onMounted(() => {
             <span v-if="pptRunning && pptElapsedText" class="rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700">
               已等待 {{ pptElapsedText }}
             </span>
+            <span v-if="pptFailed" class="rounded bg-rose-50 px-1.5 py-0.5 text-[11px] font-medium text-rose-700">生成失败</span>
+            <span v-if="pptQc.length" class="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700" :title="pptQc.join('；')">
+              自检 {{ pptQc.length }} 项待改
+            </span>
             <span class="text-[11px] text-gray-400">共 {{ pptSteps.length }} 步</span>
             <span v-if="pptRunning && pptPhaseText" class="truncate text-[11px] text-gray-400">· {{ pptPhaseText }}</span>
             <div class="ml-auto text-[11px] text-gray-400">
@@ -1560,12 +1601,16 @@ onMounted(() => {
           </div>
           <div class="space-y-1 p-2">
             <div v-for="(s, i) in pptSteps" :key="i" class="flex items-start gap-2 rounded px-1.5 py-1 text-[11px] leading-5">
-              <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full" :class="s.status === 'failed' ? 'bg-rose-500' : s.status === 'run' ? 'animate-pulse bg-blue-500' : 'bg-emerald-500'"></span>
+              <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full" :class="['failed', 'fail', 'error'].includes(String(s.status)) ? 'bg-rose-500' : s.status === 'warn' ? 'bg-amber-500' : s.status === 'run' ? 'animate-pulse bg-blue-500' : 'bg-emerald-500'"></span>
               <span class="text-gray-700 dark:text-gray-200">{{ s.title }}</span>
               <span v-if="s.detail" class="ml-auto max-w-[55%] truncate text-[10px] text-gray-400">{{ s.detail }}</span>
             </div>
             <div v-if="!pptSteps.length" class="px-2 py-6 text-center text-[11px] text-gray-400">
               选好模板点「开始生成 PPT」，这里会实时显示专家在做什么
+            </div>
+            <div v-else-if="pptFailed" class="mt-1 space-y-1.5 rounded-lg bg-rose-50 px-2.5 py-2 text-[11px] text-rose-700">
+              <div>生成失败：{{ pptErrorText || '未产出可用的 pptx（已排除模板文件）' }}</div>
+              <button class="rounded border border-rose-300 px-2 py-0.5 text-[11px] text-rose-700 hover:bg-rose-100" @click="startPptRun()">重试一次</button>
             </div>
             <div v-else-if="pptRunning" class="mt-1 flex items-center gap-2 rounded-lg bg-gray-50 px-2.5 py-2 text-[11px] text-gray-500">
               <span class="h-1.5 w-1.5 animate-ping rounded-full bg-blue-500"></span>

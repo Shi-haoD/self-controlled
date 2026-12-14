@@ -232,7 +232,7 @@ def BUILD_FALLBACK_PROMPT(pages: int, work: str, has_tpl: bool, data_hint: str, 
 
 
 def _collect_artifact(agent_id: str, since: float, tpl_path: str = "") -> str:
-    """专家不一定写 outbox：把 agent 目录、/tmp、/root 下 5KB 以上、生成时间晚于任务开始的 pptx 兜回来"""
+    """专家不一定写 outbox：把 agent 目录、/tmp、/root 下 3KB 以上、生成时间晚于任务开始的 pptx 兜回来"""
     roots = [
         os.path.join(AGENTS_DIR, agent_id),
         "/tmp",
@@ -256,7 +256,7 @@ def _collect_artifact(agent_id: str, since: float, tpl_path: str = "") -> str:
                         stt = os.stat(fp)
                     except OSError:
                         continue
-                    if stt.st_size < 5000 or stt.st_mtime < since - 5:
+                    if stt.st_size < 3000 or stt.st_mtime < since - 5:
                         continue
                     cands.append((stt.st_mtime, stt.st_size, fp))
         except Exception:  # noqa: BLE001
@@ -708,22 +708,54 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         t["frames"] = _fs
         _step(tid, "octop 会话结束", "ok", f"{_fs} 帧 · {len(seen)} 个节点")
 
-        for _ in range(8):
-            if os.path.exists(target) and os.path.getsize(target) > 5000:
+        def _wait_file(seconds: int, since_ts: float) -> str:
+            """等文件：outbox/result.pptx 优先，其次全量搜索；返回可用路径或空串"""
+            ticks = max(1, int(seconds // 5))
+            for _i in range(ticks):
+                try:
+                    if os.path.exists(target) and os.path.getsize(target) > 3000:
+                        return target
+                except OSError:
+                    pass
+                got = _collect_artifact(aid, since_ts, tpl_path)
+                if got:
+                    return got
+                time.sleep(5)
+            return ""
+
+        target = os.path.join(outbox, "result.pptx")
+        got = _wait_file(40, t.get("start") or 0)
+
+        # 大模型（尤其 craft 专家）常把活拆成多批写：没交文件就继续追问，最多 4 轮
+        for _round in range(4):
+            if got:
                 break
-            time.sleep(2)
-        if not (os.path.exists(target) and os.path.getsize(target) > 5000):
-            found = _collect_artifact(aid, t.get("start") or 0, tpl_path)
-            if found:
-                target = found
-        if not (os.path.exists(target) and os.path.getsize(target) > 5000):
+            _step(
+                tid,
+                f"第 {_round + 1} 次追问",
+                "run",
+                "上一轮没交文件，要求它继续写完并真正生成 .pptx",
+            )
+            _msg = (
+                "你的上一轮没有交出 .pptx，outbox 里没有 result.pptx。继续完成，不要重做：\n"
+                "1) 把剩下的页面批次写完（不要只在对话里贴文字）\n"
+                "2) 用 python-pptx / node pptxgenjs 真正生成文件，保存到 outbox/result.pptx\n"
+                "3) 生成后 ls -l outbox 确认文件存在且 ≥20KB\n"
+                "完成后只回一行 DONE；缺依赖或没权限就回 FAILED: 原因。"
+            )
+            _asyncio_run(_send_turn(aid, _msg))
+            got = _wait_file(480, time.time() - 5)
+        if got:
+            target = got
+
+        if not (os.path.exists(target) and os.path.getsize(target) > 3000):
             _step(
                 tid,
                 "没拿到产物",
                 "fail",
-                f"outbox 为空：{outbox} · 已在 agent 目录 /tmp 全量搜索，未找到 5KB 以上的 pptx（多半是这个专家没有写文件权限或没有跑完）",
+                f"追问 4 轮后 outbox 仍为空：{outbox} · 已在 agent 目录 /tmp 全量搜索（要求 ≥3KB 的 pptx）",
             )
-            t.update(status="failed", error="octop 未产出 pptx（已排除模板文件与 inbox 目录）", finished=True)
+            t.update(status="failed", error="octop 未产出 pptx（已追问 4 轮）", finished=True)
             return
 
         # —— 自检 + 自动返工一次（最多 1 轮，任何异常都保留当前产物）——
