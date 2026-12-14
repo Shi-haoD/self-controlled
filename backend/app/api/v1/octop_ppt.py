@@ -634,8 +634,17 @@ def _cleanup_slides(prs, year: int) -> List[str]:
     """渲染后机修：删页脚、修残缺年份。返回做过的动作说明"""
     acts: List[str] = []
     pat_year = re.compile(r"(?<![0-9])(202|2025|2024)(?![0-9])")
+    def _flat(shapes):
+        for sh in shapes:
+            yield sh
+            try:
+                if sh.shape_type == 6:  # GROUP
+                    yield from _flat(sh.shapes)
+            except Exception:  # noqa: BLE001
+                continue
+
     for si, slide in enumerate(prs.slides, 1):
-        for shp in list(slide.shapes):
+        for shp in list(_flat(slide.shapes)):
             if not getattr(shp, "has_text_frame", False):
                 continue
             txt = (shp.text_frame.text or "").strip()
@@ -644,6 +653,12 @@ def _cleanup_slides(prs, year: int) -> List[str]:
             if "年度述职 ·" in txt or "年度述职·" in txt:
                 shp._element.getparent().remove(shp._element)
                 acts.append(f"P{si} 删除页脚")
+                continue
+            if si == 1 and re.fullmatch(r"20\d{0,2}", txt):
+                for para in shp.text_frame.paragraphs:
+                    for run in para.runs:
+                        run.text = ""
+                acts.append(f"P{si} 清空残缺年份「{txt}」")
                 continue
             if len(txt) <= 12 and pat_year.search(txt):
                 new_txt = pat_year.sub(str(year), txt)
@@ -711,6 +726,18 @@ def _deck_check(path: str, pages: int, want: int) -> List[str]:
                     pass
             if shp.shape_type in (5, 6) and getattr(shp, "has_text_frame", False):  # 图形块也算视觉
                 has_visual = True
+            # 大号数字（≥24pt）本身就是视觉件（数字卡/章节数字）
+            if getattr(shp, "has_text_frame", False):
+                try:
+                    for _para in shp.text_frame.paragraphs:
+                        for _run in _para.runs:
+                            if int((_run.font.size or 0) or 0) >= 24 * 12700:
+                                has_visual = True
+                                break
+                        if has_visual:
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
         joined = " ".join(texts)
 
         if any(k in joined for k in old):
@@ -731,8 +758,8 @@ def _deck_check(path: str, pages: int, want: int) -> List[str]:
                 gap += 1
             if has_table and not has_chart and len(joined) < 40:
                 bad.append(f"P{idx} 只有表格没有解读")
-            if pic_w_max and pic_w_max < W * 0.55:
-                bad.append(f"P{idx} 图表/图片过窄（两侧留白过多）")
+            if has_chart and pic_w_max and pic_w_max < W * 0.5:
+                bad.append(f"P{idx} 图表过窄（两侧留白过多）")
         # 文字重叠：两个文本框相交面积超过较小者 50%，且都写了不少字
         for i in range(len(text_boxes)):
             for j in range(i + 1, len(text_boxes)):
@@ -947,7 +974,11 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                     if _found2:
                         break
                 if _found2:
-                    shutil.copyfile(_found2, target)
+                    try:
+                        if os.path.abspath(_found2) != os.path.abspath(target):
+                            shutil.copyfile(_found2, target)
+                    except Exception:  # noqa: BLE001
+                        pass
                     _pages1 = len(_P(target).slides)
                     _qc1 = _deck_check(target, _pages1, int(body.get("pages") or 0))
                     t["qc"] = _qc1

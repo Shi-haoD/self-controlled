@@ -724,6 +724,7 @@ async function generate() {
         year: Number((end.value || '').slice(0, 4)) || new Date().getFullYear(),
         datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
         expertId: pptExpert.value || expertId.value || undefined,
+      author: pptAuthor.value || undefined,
         extra: extra.value || '',
       });
       return;
@@ -903,6 +904,7 @@ const pptOpen = ref(false);
 const pptYear = ref<number>(new Date().getFullYear());
 const pptDatasets = ref<string[]>(['daily_by_project', 'daily_by_month', 'ledger']);
 const pptExpert = ref('drcnet-report');
+const pptAuthor = ref('刘世豪 · 前端开发');
 const pptExperts = ref<any[]>([]);
 const pptExtra = ref('');
 const pptRunning = ref(false);
@@ -1399,6 +1401,11 @@ onMounted(async () => {
                   </el-option>
                 </el-select>
               </div>
+            </div>
+
+            <div>
+              <div class="mb-1.5 text-[11px] font-medium text-gray-400">汇报人</div>
+              <el-input v-model="pptAuthor" size="small" placeholder="如：刘世豪 · 前端开发" />
             </div>
 
             <div>
