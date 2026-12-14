@@ -559,7 +559,7 @@ def _deck_check(path: str, pages: int, want: int) -> List[str]:
         from pptx import Presentation
 
         prs = Presentation(path)
-        if abs(pages - want) > 1:
+        if want and abs(pages - want) > 1:
             bad.append(f"页数 {pages}（期望 {want}）")
         no_visual = 0
         no_notes = 0
@@ -665,7 +665,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             tpl_prompt = ""
         data_hint = "inbox/data.md —— 里面的数字全部是真实工作记录，必须原样使用，不许编造"
         output_hint = f"保存为 {work}/outbox/result.pptx（文件名必须是 result.pptx）"
-        author = str(body.get("author") or (getattr(user, "real_name", None) or getattr(user, "username", "") or "本人"))
+        author = str(body.get("author") or (getattr(user2, "real_name", None) or getattr(user2, "username", "") or "本人"))
         pages_txt = f"约 {pages} 页（±2 页）" if pages else "不固定，按模板的节奏自己决定页数"
         tpl_txt = (
             "inbox/template.pptx —— 这是本次要用的模板：先逐页看懂它的版式（封面/目录/章节页/内容页/图表页/收尾页），"
@@ -686,6 +686,43 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         else:
             prompt = BUILD_FALLBACK_PROMPT(pages, work, bool(tpl_path), data_hint, output_hint, extra)
             prompt += f"\n【页数】{pages_txt}\n【模板】{tpl_txt}"
+
+        _step(tid, "下发任务", "ok", prompt[:160])
+
+        seen: List[str] = []
+        counter = {"n": 0}
+
+        def on_frame(d: Dict[str, Any]) -> None:
+            counter["n"] += 1
+            name = _frame_step(d)
+            if name and name not in seen:
+                seen.append(name)
+                _step(tid, name, "ok", "")
+            if counter["n"] % 20 == 0:
+                t["frames"] = counter["n"]
+            if counter["n"] % 40 == 0:
+                _heartbeat(tid, counter["n"])
+
+        target = os.path.join(outbox, "result.pptx")
+        _fs = asyncio.run(_drive(aid, prompt, tid, on_frame, target))
+        t["frames"] = _fs
+        _step(tid, "octop 会话结束", "ok", f"{_fs} 帧 · {len(seen)} 个节点")
+
+        for _ in range(8):
+            if os.path.exists(target) and os.path.getsize(target) > 5000:
+                break
+            time.sleep(2)
+        if not (os.path.exists(target) and os.path.getsize(target) > 5000):
+            found = _collect_artifact(aid, t.get("start") or 0, tpl_path)
+            if found:
+                target = found
+        if not (os.path.exists(target) and os.path.getsize(target) > 5000):
+            _step(
+                tid,
+                "没拿到产物",
+                "fail",
+                f"outbox 为空：{outbox} · 已在 agent 目录 /tmp 全量搜索，未找到 5KB 以上的 pptx（多半是这个专家没有写文件权限或没有跑完）",
+            )
             t.update(status="failed", error="octop 未产出 pptx（已排除模板文件与 inbox 目录）", finished=True)
             return
 
