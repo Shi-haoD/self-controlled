@@ -880,6 +880,17 @@ def _deck_check(path: str, pages: int, want: int, fixes: List[str] | None = None
     return bad[:12]
 
 
+def _rebind(aid: str, tid: str, label: str = "新开会话") -> bool:
+    """开一个全新 thread；用于 octop 断线/会话异常后重问"""
+    try:
+        th = octop_post(f"/api/agents/{aid}/threads?rebind=true", {})
+        _step(tid, label, "ok", str((th or {}).get("thread_id"))[:16])
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _step(tid, label, "warn", str(exc)[:120])
+        return False
+
+
 def _run(tid: str, body: Dict[str, Any]) -> None:
     t = TASKS[tid]
     try:
@@ -1024,7 +1035,26 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                 _heartbeat(tid, counter["n"])
 
         target = os.path.join(outbox, "result.pptx")
-        _fs = asyncio.run(_drive(aid, prompt, tid, on_frame, target, _model))
+
+        def _drive_once(msg: str, note: str) -> int:
+            """第一次失败 → 重连后同一口气再问一遍；还不行返回 0（不抛异常）"""
+            try:
+                return asyncio.run(_drive(aid, msg, tid, on_frame, target, _model))
+            except Exception as exc:  # noqa: BLE001
+                _step(tid, note, "warn", f"{type(exc).__name__}: {str(exc)[:120]} · 重连后继续")
+                _rebind(aid, tid, "重连 octop（新开会话）")
+                time.sleep(2)
+                try:
+                    return asyncio.run(_drive(aid, msg, tid, on_frame, target, _model))
+                except Exception as exc2:  # noqa: BLE001
+                    _step(tid, note + "失败", "warn", f"{type(exc2).__name__}: {str(exc2)[:120]}")
+                    return 0
+
+        _fs = _drive_once(prompt, "octop 连接中断")
+        if _fs == 0:
+            _step(tid, "octop 无响应，重问一次", "warn", "上一轮没收到任何帧，换新会话再发一次任务")
+            _rebind(aid, tid, "重连 octop（新开会话）")
+            _fs = _drive_once(prompt, "octop 重问失败")
         t["frames"] = _fs
         _step(tid, "octop 会话结束", "ok", f"{_fs} 帧 · {len(seen)} 个节点")
 
@@ -1046,8 +1076,9 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         target = os.path.join(outbox, "result.pptx")
         got = _wait_file(40, t.get("start") or 0)
 
-        # 大模型（尤其 craft 专家）常把活拆成多批写：没交文件就继续追问，最多 4 轮
-        for _round in range(int(os.environ.get("OCTOP_ROUNDS", "6"))):
+        # 大模型（尤其 craft 专家）常把活拆成多批写：没交文件就继续追问
+        _rounds = max(1, int(os.environ.get("OCTOP_ROUNDS", "6")))
+        for _round in range(_rounds):
             if got:
                 break
             _step(
@@ -1063,19 +1094,38 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                 "3) 生成后 ls -l outbox 确认文件存在且 ≥20KB\n"
                 "完成后只回一行 DONE；缺依赖或没权限就回 FAILED: 原因。"
             )
-            _asyncio_run(_send_turn(aid, _msg, _model))
+            try:
+                _asyncio_run(_send_turn(aid, _msg, _model))
+            except Exception:  # noqa: BLE001
+                pass
             got = _wait_file(480, time.time() - 5)
         if got:
             target = got
+
+        # 追问轮用完还没有：换一个全新会话，把精简任务从头再说一遍（最彻底的一种「再问一下」）
+        if not (os.path.exists(target) and os.path.getsize(target) > 3000):
+            _step(
+                tid,
+                "换个新会话再问一次",
+                "run",
+                "旧会话上下文可能已乱；新开会话 + 重置 agent 状态后重发任务",
+            )
+            _rebind(aid, tid, "重连 octop（新开会话）")
+            _clean_cmd = "继续完成：把 PPT 生成到 outbox/result.pptx，仅缺失的页面即可，完成后回 DONE。"
+            try:
+                _asyncio_run(_send_turn(aid, _clean_cmd, _model))
+            except Exception:  # noqa: BLE001
+                pass
+            got = _wait_file(420, time.time() - 5)
 
         if not (os.path.exists(target) and os.path.getsize(target) > 3000):
             _step(
                 tid,
                 "没拿到产物",
                 "fail",
-                f"追问 4 轮后 outbox 仍为空：{outbox} · 已在 agent 目录 /tmp 全量搜索（要求 ≥3KB 的 pptx）",
+                f"已追问 {_rounds} 轮 + 换新会话再问，outbox 仍为空：{outbox} · 已在 agent 目录 /tmp 全量搜索（要求 ≥3KB 的 pptx）",
             )
-            t.update(status="failed", error="octop 未产出 pptx（已追问 4 轮）", finished=True)
+            t.update(status="failed", error=f"octop 未产出 pptx（已追问 {_rounds} 轮并重连重问）", finished=True)
             return
 
         # —— 自检 + 自动返工一次（最多 1 轮，任何异常都保留当前产物）——
@@ -1299,11 +1349,60 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
         )
         io.open(os.path.join(inbox, "task.md"), "w", encoding="utf-8").write(prompt)
 
-        frames = asyncio.run(_drive_text(aid, prompt, tid, outbox, str(body.get("model") or "").strip()))
+        _mdl = str(body.get("model") or "").strip()
+
+        def _drive_text_once(msg: str, note: str) -> int:
+            try:
+                return asyncio.run(_drive_text(aid, msg, tid, outbox, _mdl))
+            except Exception as exc:  # noqa: BLE001
+                _step(tid, note, "warn", f"{type(exc).__name__}: {str(exc)[:120]} · 重连后继续")
+                _rebind(aid, tid, "重连 octop（新开会话）")
+                time.sleep(2)
+                try:
+                    return asyncio.run(_drive_text(aid, msg, tid, outbox, _mdl))
+                except Exception as exc2:  # noqa: BLE001
+                    _step(tid, note + "失败", "warn", f"{type(exc2).__name__}: {str(exc2)[:120]}")
+                    return 0
+
+        frames = _drive_text_once(prompt, "octop 连接中断")
+        if frames == 0:
+            _step(tid, "octop 无响应，重问一次", "warn", "上一轮没收到任何帧，换新会话再发一次任务")
+            _rebind(aid, tid, "重连 octop（新开会话）")
+            frames = _drive_text_once(prompt, "octop 重问失败")
         _step(tid, "专家已产出", "ok", f"{frames} 帧")
         text = _wait_text_sync(outbox)
+
+        # 没产出文件就继续问：最多 3 轮，每轮等 ~4 分钟
+        _ask = (
+            "上一轮没有交出报告文件（outbox/report.md 不存在）。继续完成：\n"
+            "1) 把报告正文写入 outbox/report.md（Markdown，800-1500 字）\n"
+            "2) 不要只在对话里贴文字，必须落盘\n"
+            "3) 写完 ls -l outbox 确认文件存在，只回一行 DONE；缺权限就回 FAILED: 原因。"
+        )
+        for _r in range(3):
+            if text:
+                break
+            _step(tid, f"第 {_r + 1} 次追问", "run", "没拿到报告文件，让它把正文写到 outbox/report.md")
+            try:
+                _asyncio_run(_send_turn(aid, _ask, _mdl))
+            except Exception:  # noqa: BLE001
+                pass
+            for _i in range(48):
+                time.sleep(5)
+                text = _wait_text_sync(outbox)
+                if text:
+                    break
         if not text:
-            _finish(tid, ok=False, error="专家没有产出报告文件（可再试一次）")
+            _step(tid, "换个新会话再问一次", "run", "旧会话上下文可能已乱；新开会话重发任务")
+            _rebind(aid, tid, "重连 octop（新开会话）")
+            _drive_text_once(prompt, "octop 重问失败")
+            for _i in range(60):
+                time.sleep(5)
+                text = _wait_text_sync(outbox)
+                if text:
+                    break
+        if not text:
+            _finish(tid, ok=False, error="专家追问 3 轮并重连重问后仍未产出报告文件")
             return
         doc_id = None
         try:
