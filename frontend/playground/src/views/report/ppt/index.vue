@@ -1,6 +1,6 @@
 <script lang="ts" setup>
 /**
- * 汇报中心 · PPT（我的 PPT / 我的模板 / 公共模板，合一）
+ * 汇报中心 · 我的文档（PPT / Markdown / Word / PDF 等产出物，含模板库）
  */
 import { computed, onMounted, reactive, ref } from 'vue';
 
@@ -52,17 +52,51 @@ async function openGen() {
 }
 
 /** AI 生成的 PPT 自带 pptx 文件，预览走逐页图片 */
-function isGenerated(d: any) {
-  return !!d?.file_url;
-}
+function docKind(d: any): string {
+    const t = String(d?.doc_type || '').toLowerCase();
+    if (t && t !== 'pptx') return t;
+    if (!d?.file_url && d?.content) return 'md';
+    const u = String(d?.file_url || '').toLowerCase();
+    if (u.endsWith('.md')) return 'md';
+    if (u.endsWith('.docx')) return 'docx';
+    if (u.endsWith('.pdf')) return 'pdf';
+    if (u.endsWith('.xlsx')) return 'xlsx';
+    return 'pptx';
+  }
+  function docBadge(d: any): string {
+    const k = docKind(d);
+    if (k === 'md') return 'Markdown 文档';
+    if (k === 'pptx') return 'AI 生成 · 可下载';
+    if (k === 'docx') return 'Word 文档';
+    if (k === 'pdf') return 'PDF 文档';
+    return k.toUpperCase();
+  }
+  function isGenerated(d: any) {
+    return !!d?.file_url || !!d?.content || docKind(d) !== 'pptx';
+  }
 
 async function downloadGenerated(d: any) {
-  try {
-    await pptApi.docDownload(d.id, `${d.name || 'ppt'}.pptx`);
-  } catch (e: any) {
-    ElMessage.error(e?.message || '下载失败');
+    try {
+      const k = docKind(d);
+      if (k === 'md') {
+        const full: any = await requestClient.get(`/biz/pptDocs/${d.id}`);
+        const blob = new Blob([String(full?.content || '')], { type: 'text/markdown;charset=utf-8' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `${d.name || 'document'}.md`;
+        a.click();
+        URL.revokeObjectURL(a.href);
+        return;
+      }
+      if (k === 'pptx') {
+        await pptApi.docDownload(d.id, `${d.name || 'ppt'}.pptx`);
+        return;
+      }
+      if (d.file_url) window.open(d.file_url, '_blank');
+    } catch (e: any) {
+      ElMessage.error(e?.message || '下载失败');
+    }
   }
-}
 
 function openAi(t: any) {
   aiTpl.value = t;
@@ -309,9 +343,9 @@ onMounted(load);
     <div
       class="flex flex-wrap items-center gap-2 rounded-lg border bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900"
     >
-      <span class="text-sm font-medium">PPT</span>
+      <span class="text-sm font-medium">我的文档</span>
       <el-radio-group v-model="tab" size="small">
-        <el-radio-button value="mine">我的 PPT（{{ docs.length }}）</el-radio-button>
+        <el-radio-button value="mine">我的文档（{{ docs.length }}）</el-radio-button>
         <el-radio-button value="template">我的模板（{{ myTemplates.length }}）</el-radio-button>
         <el-radio-button value="public">公共模板（{{ publicTemplates.length }}）</el-radio-button>
       </el-radio-group>
@@ -363,13 +397,18 @@ onMounted(load);
         >
           <!-- 首页缩略图（真实渲染图，加载失败回落到色块） -->
           <div class="relative aspect-[16/9] w-full overflow-hidden" :style="{ background: thumbOf(d).bg }">
-            <img
-              :src="thumbUrl(d)"
-              class="h-full w-full object-cover"
-              loading="lazy"
-              alt=""
-              @error="(e) => ((e.target as HTMLImageElement).style.display = 'none')"
-            />
+<img
+            v-if="docKind(d) !== 'md'"
+            :src="thumbUrl(d)"
+            class="h-full w-full object-cover"
+            loading="lazy"
+            alt=""
+            @error="(e) => ((e.target as HTMLImageElement).style.display = 'none')"
+          />
+          <div v-else class="flex h-full flex-col items-center justify-center gap-1 text-gray-400">
+            <div class="text-2xl">📄</div>
+            <div class="text-[11px]">Markdown 文档</div>
+          </div>
             <div class="pointer-events-none absolute inset-0 flex flex-col justify-center px-3 text-white opacity-0">
               <div class="line-clamp-2 text-sm font-semibold drop-shadow">{{ thumbOf(d).title }}</div>
             </div>
@@ -381,14 +420,14 @@ onMounted(load);
               @click.stop="togglePick(d.id)"
             />
             <div class="absolute bottom-1 right-2 rounded bg-black/40 px-1 text-[10px] text-white">
-              {{ slideCount(d) }} 页
-            </div>
+{{ docKind(d) === 'pptx' ? slideCount(d) + ' 页' : docBadge(d) }}
+      </div>
             <div
               v-if="isGenerated(d)"
               class="absolute left-1 top-1 rounded bg-emerald-600/90 px-1.5 py-0.5 text-[10px] text-white"
             >
-              AI 生成 · 可下载
-            </div>
+{{ docBadge(d) }}
+        </div>
             <div class="absolute inset-0 hidden items-center justify-center gap-2 bg-black/45 group-hover:flex">
               <el-button v-if="isGenerated(d)" size="small" @click.stop="previewDoc(d)">预览</el-button>
               <el-button v-if="isGenerated(d)" size="small" type="success" @click.stop="downloadGenerated(d)">
@@ -407,7 +446,7 @@ onMounted(load);
           </div>
         </div>
         <div v-if="!docs.length" class="col-span-full py-24 text-center text-sm text-gray-400">
-          还没有 PPT，点右上角「+ 新建 PPT」开始
+          还没有文档，点右上角「+ 新建 PPT」开始
         </div>
       </div>
 

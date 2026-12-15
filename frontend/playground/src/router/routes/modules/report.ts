@@ -25,7 +25,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: '/report/ppt',
         name: 'ReportPpt',
-        meta: { icon: 'lucide:presentation', title: 'PPT' },
+        meta: { icon: 'lucide:presentation', title: '我的文档' },
         component: () => import('#/views/report/ppt/index.vue'),
       },
       {
@@ -37,7 +37,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: '/report/ppt/preview',
         name: 'ReportPptPreview',
-        meta: { hideInMenu: true, title: 'PPT 预览' },
+        meta: { hideInMenu: true, title: '文档预览' },
         component: () => import('#/views/report/ppt/preview/index.vue'),
       },
       {

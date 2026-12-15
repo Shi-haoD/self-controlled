@@ -310,6 +310,8 @@ class BizPptDoc(Base):
     source = Column(String(20), default="blank", comment="blank/template/ai")
     file_url = Column(Text, comment="生成的 pptx 地址（AI 生成的有）")
     task_id = Column(String(40), comment="AI 任务 ID")
+    doc_type = Column(String(16), default="pptx", comment="产物类型：pptx/docx/pdf/md/xlsx")
+    content = Column(Text, comment="文本型产物内容（Markdown 等）")
     username = Column(String(50))
     create_time = Column(DateTime, default=datetime.now)
     update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)

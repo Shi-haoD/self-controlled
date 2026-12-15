@@ -9,6 +9,8 @@ import { onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import { ElMessage } from 'element-plus';
+import { MdPreview } from 'md-editor-v3';
+import 'md-editor-v3/lib/style.css';
 
 import { requestClient } from '#/api/request';
 import { pptApi } from '#/api/ppt';
@@ -32,6 +34,9 @@ const structSlides = ref<any[]>([]);
 const structSize = ref('');
 const tplFileUrl = ref('');
 const genDocId = ref<number | null>(null);
+const docContent = ref('');
+const docFileUrl = ref('');
+const docExt = ref('');
 
 function parseSlides(v: any): any[] {
   if (!v) return [];
@@ -63,7 +68,22 @@ async function boot() {
     genDocId.value = gid;
     try {
       const doc: any = await requestClient.get(`/biz/pptDocs/${gid}`);
-      name.value = doc?.name || 'AI 生成的 PPT';
+      name.value = doc?.name || 'AI 生成的文档';
+      let _k = String(doc?.doc_type || '').toLowerCase();
+      if (!_k) _k = !doc?.file_url && doc?.content ? 'md' : 'pptx';
+      if (_k === 'md' || (!doc?.file_url && doc?.content && _k !== 'pptx')) {
+        docContent.value = String(doc?.content || '');
+        mode.value = 'md';
+        loading.value = false;
+        return;
+      }
+      if (_k && _k !== 'pptx') {
+        docFileUrl.value = String(doc?.file_url || '');
+        docExt.value = _k;
+        mode.value = 'file';
+        loading.value = false;
+        return;
+      }
     } catch {
       // ignore
     }
@@ -191,6 +211,20 @@ function back() {
 async function downloadGen() {
   if (!genDocId.value) return;
   try {
+    if (mode.value === 'md') {
+      // Markdown 文档：直接把正文存成 .md 文件
+      const blob = new Blob([docContent.value || ''], { type: 'text/markdown;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${name.value || 'document'}.md`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      return;
+    }
+    if (mode.value === 'file' && docFileUrl.value) {
+      window.open(docFileUrl.value, '_blank');
+      return;
+    }
     await pptApi.docDownload(genDocId.value, `${name.value || 'ppt'}.pptx`);
   } catch (e: any) {
     ElMessage.error(e?.message || '下载失败');
@@ -218,11 +252,13 @@ onMounted(boot);
       <span v-else-if="mode === 'images'" class="text-xs text-gray-400">
         真实页面预览（{{ slideImgs.length }} 页 · 由模板文件转换，首次生成需几秒）
       </span>
-      <span v-else class="text-xs text-gray-400">
+      <span v-else-if="mode === 'md'" class="text-xs text-gray-400">Markdown 文档</span>
+    <span v-else-if="mode === 'file'" class="text-xs text-gray-400">文档文件</span>
+    <span v-else class="text-xs text-gray-400">
         模板结构预览（{{ structSlides.length }} 页{{ structSize ? ' · ' + structSize : '' }}）
         · {{ slideError ? '图片预览不可用（' + slideError + '）' : '生成时会按这个页数和结构填充内容' }}
       </span>
-      <span v-if="genDocId" class="text-xs text-emerald-600">AI 生成 · 可直接下载 pptx</span>
+      <span v-if="genDocId" class="text-xs text-emerald-600">{{ mode === 'md' ? 'AI 生成 · 可直接下载 .md' : mode === 'file' ? 'AI 生成 · 可打开原文件' : 'AI 生成 · 可直接下载 pptx' }}</span>
       <el-button
         v-if="genDocId"
         class="ml-auto"
@@ -230,7 +266,7 @@ onMounted(boot);
         type="success"
         @click="downloadGen"
       >
-        下载 PPT
+        {{ mode === 'md' ? '下载 .md' : mode === 'file' ? '打开文件' : '下载 PPT' }}
       </el-button>
       <a
         v-else-if="tplFileUrl"
@@ -255,7 +291,7 @@ onMounted(boot);
         plain
         @click="router.push('/report/ppt')"
       >
-        去 PPT 列表
+        去我的文档
       </el-button>
     </div>
 
@@ -284,6 +320,19 @@ onMounted(boot);
           <img :src="u" class="block w-full rounded-lg" :alt="`第 ${i + 1} 页`" />
         </div>
       </div>
+    </div>
+
+    <!-- Markdown 文档预览 -->
+    <div v-else-if="mode === 'md'" class="min-h-0 flex-1 overflow-auto bg-white p-4 dark:bg-gray-900">
+      <div class="mx-auto max-w-4xl rounded-xl border p-6 dark:border-gray-700">
+        <MdPreview :modelValue="docContent" :theme="'light'" />
+      </div>
+    </div>
+
+    <!-- 其他文件（Word / PDF / Excel） -->
+    <div v-else-if="mode === 'file'" class="min-h-0 flex-1 flex flex-col items-center justify-center gap-3 text-sm text-gray-500">
+      <div>这是一份 {{ docExt || '文件' }} 产物，暂不支持在线预览</div>
+      <a v-if="docFileUrl" :href="docFileUrl" target="_blank" class="text-blue-600 hover:underline">下载 / 打开文件</a>
     </div>
 
     <!-- 模板结构 -->

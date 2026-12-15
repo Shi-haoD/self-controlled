@@ -619,6 +619,25 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
 
         _step(tid, "排版整理", "ok", "Markdown 已清理")
         fmt = (body.get("format") or "md").lower()
+        doc_id = None
+        try:
+            from app.models.biz import BizPptDoc as _BizDoc
+
+            _kind = str(body.get("kind") or body.get("reportKind") or "report")
+            _doc = _BizDoc(
+                name=(body.get("title") or f"{_kind} 报告 {body.get('start') or ''} {body.get('end') or ''}").strip()[:180],
+                doc_type="md",
+                content=markdown,
+                source="ai",
+                task_id=tid,
+                username=username or "admin",
+            )
+            db.add(_doc)
+            db.commit()
+            doc_id = _doc.id
+            _step(tid, "入库", "ok", f"我的文档 #{doc_id}")
+        except Exception:  # noqa: BLE001
+            db.rollback()
         _step(tid, "完成", "ok", f"格式：{fmt}")
         _finish(
             tid,
@@ -626,6 +645,7 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
             content=markdown,
             aiUsed=used_ai,
             format=fmt,
+            docId=doc_id,
         )
     except Exception as e:  # noqa: BLE001
         _step(tid, "生成失败", "error", f"{e.__class__.__name__}: {str(e)[:200]}")
@@ -2629,7 +2649,7 @@ async def tasks_history(
                 st = float(tt.get("start") or 0)
                 oct_items.append(
                     {
-                        "taskId": tt.get("id") or "",
+                        "taskId": tt.get("id") or os.path.basename(fp).rsplit(".", 1)[0],
                         "mode": "ppt",
                         "kind": "octop",
                         "format": "pptx",

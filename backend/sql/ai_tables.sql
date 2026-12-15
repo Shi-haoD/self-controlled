@@ -93,3 +93,22 @@ ON CONFLICT (name) DO NOTHING;
 INSERT INTO ai_config (id, system_prompt, model)
 VALUES (1, '你是一个乐于助人的助手。', 'qwen3-8b')
 ON CONFLICT (id) DO NOTHING;
+
+
+-- 我的文档（PPT / Word / PDF / Markdown 等产出物）
+CREATE TABLE IF NOT EXISTS biz_ppt_doc (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(200) NOT NULL,
+    slides TEXT,
+    slide_count INTEGER DEFAULT 0,
+    cover_color VARCHAR(20) DEFAULT '#3B82F6',
+    template_id INTEGER,
+    source VARCHAR(20) DEFAULT 'blank',
+    file_url TEXT,
+    task_id VARCHAR(40),
+    doc_type VARCHAR(16) DEFAULT 'pptx',
+    content TEXT,
+    username VARCHAR(50),
+    create_time TIMESTAMP DEFAULT now(),
+    update_time TIMESTAMP DEFAULT now()
+);

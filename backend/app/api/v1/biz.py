@@ -434,6 +434,14 @@ def _list_entity(model, searchable, order_col, scoped, db, user, request: Reques
     total = query.count()
     rows = query.offset((page - 1) * page_size).limit(page_size).all()
     items = _enrich(ENRICH_KEY.get(getattr(model, "__tablename__", ""), ""), [_dict(r) for r in rows], db)
+    if getattr(model, "__tablename__", "") == "biz_ppt_doc":
+        # 列表不返回正文（可能几十 KB），正文走详情接口
+        for _it in items:
+            if isinstance(_it, dict):
+                _c = _it.get("content")
+                if _c:
+                    _it["content_len"] = len(str(_c))
+                _it.pop("content", None)
     return success_response(
         data={"total": total, "page": page, "pageSize": page_size, "items": items}
     )

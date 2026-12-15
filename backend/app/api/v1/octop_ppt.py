@@ -334,13 +334,13 @@ def _outbox(agent_id: str) -> str:
     return d
 
 
-async def _chat(agent_id: str, text: str, tid: str, on_frame=None) -> List[Dict[str, Any]]:
+async def _chat(agent_id: str, text: str, tid: str, on_frame=None, model: str = "") -> List[Dict[str, Any]]:
     import websockets
 
     url = f"{OCTOP_URL.replace('http://', 'ws://').replace('https://', 'wss://')}/api/agents/{agent_id}/chat/ws?token={mint_token()}"
     frames: List[Dict[str, Any]] = []
     async with websockets.connect(url, max_size=16 * 1024 * 1024, ping_interval=20, ping_timeout=60) as ws:
-        await ws.send(json.dumps({"type": "user_turn", "text": text}, ensure_ascii=False))
+        await ws.send(json.dumps({"type": "user_turn", "text": text, **({"default_model": model} if model else {})}, ensure_ascii=False))
         while True:
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=900)
@@ -457,9 +457,9 @@ async def _wait_outbox(path: str, timeout: int = 1800) -> bool:
     return False
 
 
-async def _drive(agent_id: str, prompt: str, tid: str, on_frame, target: str) -> int:
+async def _drive(agent_id: str, prompt: str, tid: str, on_frame, target: str, model: str = "") -> int:
     """WS 对话与产物轮询并行：拿到 pptx 就停，不必等 agent 自己说 DONE"""
-    chat = asyncio.create_task(_chat(agent_id, prompt, tid, on_frame))
+    chat = asyncio.create_task(_chat(agent_id, prompt, tid, on_frame, model))
     poll = asyncio.create_task(_wait_outbox(target))
     frames: List[Dict[str, Any]] = []
     try:
@@ -643,7 +643,7 @@ def _asyncio_run(coro) -> None:
         pass
 
 
-async def _send_turn(agent_id: str, text: str) -> None:
+async def _send_turn(agent_id: str, text: str, model: str = "") -> None:
     """在既有 WS 会话里追发一条消息（返工用），拿到第一批帧就返回"""
     import websockets
 
@@ -652,7 +652,7 @@ async def _send_turn(agent_id: str, text: str) -> None:
         f"/api/agents/{agent_id}/chat/ws?token={mint_token()}"
     )
     async with websockets.connect(url, max_size=8 * 1024 * 1024, ping_interval=20, ping_timeout=60) as ws:
-        await ws.send(json.dumps({"type": "user_turn", "text": text}, ensure_ascii=False))
+        await ws.send(json.dumps({"type": "user_turn", "text": text, **({"default_model": model} if model else {})}, ensure_ascii=False))
         try:
             await asyncio.wait_for(ws.recv(), timeout=15)
         except Exception:  # noqa: BLE001
@@ -884,6 +884,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
     t = TASKS[tid]
     try:
         expert = body.get("expertId") or DEFAULT_EXPERT
+        _model = str(body.get("model") or "").strip()
         t["start"] = time.time()
         _start_ticker(tid)
         _step(tid, "连接 octop", "ok", f"{OCTOP_URL} · {mint_token()[:12]}…")
@@ -1023,7 +1024,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                 _heartbeat(tid, counter["n"])
 
         target = os.path.join(outbox, "result.pptx")
-        _fs = asyncio.run(_drive(aid, prompt, tid, on_frame, target))
+        _fs = asyncio.run(_drive(aid, prompt, tid, on_frame, target, _model))
         t["frames"] = _fs
         _step(tid, "octop 会话结束", "ok", f"{_fs} 帧 · {len(seen)} 个节点")
 
@@ -1062,7 +1063,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                 "3) 生成后 ls -l outbox 确认文件存在且 ≥20KB\n"
                 "完成后只回一行 DONE；缺依赖或没权限就回 FAILED: 原因。"
             )
-            _asyncio_run(_send_turn(aid, _msg))
+            _asyncio_run(_send_turn(aid, _msg, _model))
             got = _wait_file(480, time.time() - 5)
         if got:
             target = got
@@ -1096,7 +1097,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                     + "\n要求：内容页必须含图表/表格/图片之一；每页写 20-60 字 speaker notes；"
                     "页脚『{year} 年度述职 · {author}』；不得出现 2025。完成后只回 DONE。"
                 )
-                _asyncio_run(_send_turn(aid, _fix))
+                _asyncio_run(_send_turn(aid, _fix, _model))
                 _since2 = time.time() - 5
                 _found2 = ""
                 for _i in range(60):
@@ -1298,21 +1299,41 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
         )
         io.open(os.path.join(inbox, "task.md"), "w", encoding="utf-8").write(prompt)
 
-        frames = asyncio.run(_drive_text(aid, prompt, tid, outbox))
+        frames = asyncio.run(_drive_text(aid, prompt, tid, outbox, str(body.get("model") or "").strip()))
         _step(tid, "专家已产出", "ok", f"{frames} 帧")
         text = _wait_text_sync(outbox)
         if not text:
             _finish(tid, ok=False, error="专家没有产出报告文件（可再试一次）")
             return
-        t["output"] = {"markdown": text}
+        doc_id = None
+        try:
+            _db = SessionLocal()
+            _doc = BizPptDoc(
+                name=(t.get("title") or "octop 文字报告")[:180],
+                doc_type="md",
+                content=text,
+                source="octop",
+                task_id=tid,
+                username=body.get("username") or "admin",
+            )
+            _db.add(_doc)
+            _db.commit()
+            doc_id = _doc.id
+            _db.close()
+            t["docId"] = doc_id
+            t["kind"] = "report"
+            _step(tid, "入库", "ok", f"我的文档 #{doc_id} · {len(text)} 字")
+        except Exception:  # noqa: BLE001
+            pass
+        t["output"] = {"markdown": text, "docId": doc_id}
         _step(tid, "完成", "ok", f"{len(text)} 字")
         _finish(tid, ok=True)
     except Exception as exc:  # noqa: BLE001
         _finish(tid, ok=False, error=f"{type(exc).__name__}: {exc}"[:300])
 
 
-async def _drive_text(agent_id: str, prompt: str, tid: str, outbox: str) -> int:
-    chat = asyncio.create_task(_chat(agent_id, prompt, tid, None))
+async def _drive_text(agent_id: str, prompt: str, tid: str, outbox: str, model: str = "") -> int:
+    chat = asyncio.create_task(_chat(agent_id, prompt, tid, None, model))
     poll = asyncio.create_task(_wait_text(outbox))
     frames: List[Dict[str, Any]] = []
     try:
@@ -1347,18 +1368,36 @@ def _wait_text_sync(outbox: str) -> Optional[str]:
 async def octop_report(body: Dict[str, Any] = Body(default_factory=dict), user=Depends(get_current_user)):
     tid = hashlib.md5(f"{time.time()}{body.get('title','')}".encode()).hexdigest()[:12]
     TASKS[tid] = {
+        "id": tid,
         "status": "running",
         "steps": [],
         "output": None,
         "error": None,
         "start": time.time(),
         "createdAt": int(time.time()),
-        "title": body.get("title") or "octop 生成 PPT",
+        "title": body.get("title") or "octop 生成报告",
+        "kind": "report",
         "expertId": body.get("expertId"),
     }
     body["username"] = getattr(user, "username", "admin")
     threading.Thread(target=_run_report, args=(tid, body), daemon=True).start()
     return success_response({"taskId": tid, "id": tid})
+
+
+@router.get("/ppt/octop/models", summary="octop 可选模型（provider/model）", dependencies=[Depends(require_perm("report.ai.view"))])
+async def octop_models():
+    try:
+        rows = octop_get("/api/providers/resolved") or []
+    except Exception as e:  # noqa: BLE001
+        return success_response({"items": [], "error": str(e)[:200]})
+    items = []
+    for m in rows or []:
+        pn = str(m.get("provider_name") or "").strip()
+        mid = str(m.get("model") or "").strip()
+        if not pn or not mid:
+            continue
+        items.append({"ref": f"{pn}/{mid}", "label": (m.get("name") or mid), "provider": pn, "model": mid})
+    return success_response({"items": items[:200]})
 
 
 @router.get("/ppt/octop/experts", summary="octop 专家（实际 agent + 预设）", dependencies=[Depends(require_perm("report.ai.view"))])
@@ -1430,6 +1469,7 @@ async def octop_tasks(limit: int = Query(50, ge=1, le=200)):
                 "status": st,
                 "pages": d.get("pageCount") or 0,
                 "docId": d.get("docId"),
+                "kind": d.get("kind") or "ppt",
                 "expert": d.get("expertName") or d.get("expertId"),
                 "error": d.get("error"),
                 "createdAt": d.get("createdAt"),
@@ -1453,6 +1493,7 @@ async def octop_health():
 async def octop_start(body: Dict[str, Any] = Body(...), user=Depends(get_current_user)):
     tid = uuid.uuid4().hex[:12]
     TASKS[tid] = {
+        "id": tid,
         "id": tid,
         "status": "running",
         "steps": [],

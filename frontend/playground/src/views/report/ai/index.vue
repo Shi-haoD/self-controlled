@@ -60,7 +60,12 @@ const taskStatus = ref('');
 const format = ref<'docx' | 'md' | 'pdf' | 'pptx'>('md');
 const advOpen = ref(false);
 const advSummary = computed(() => {
-  const who = model.value ? String(model.value) : '默认模型';
+  const who =
+    engine.value === 'octop'
+      ? octopModel.value || '专家默认'
+      : model.value
+        ? String(model.value)
+        : '默认模型';
   return extra.value ? `${who} · 有补充要求` : who;
 });
 const think = ref(false); // 深度思考（推理模型会先思考，慢）
@@ -636,20 +641,51 @@ async function loadOctopPages(tid?: string) {
 async function openHistory(it: any) {
   histDetailLoading.value = true;
   histDetail.value = null;
-  // octop 专家任务：直接把当时的执行步骤摊开
+  // 先收起 octop 面板：否则普通报告的渲染条件（!pptOpen）不满足，预览会空白
+  pptOpen.value = false;
+  // octop 专家任务
   if (it?.kind === 'octop' || it?.octopTaskId) {
+    const tid = it?.octopTaskId || it?.taskId || '';
     activeMode.value = 'report';
-    pptOpen.value = true;
     pptSteps.value = it?.steps || [];
-    pptTaskId.value = it?.octopTaskId || it?.taskId || '';
+    pptTaskId.value = tid;
     pptRunning.value = it?.status === 'running' || it?.status === 'running_stale';
     pptDocId.value = Number(it?.docId || 0) || null;
-    pptTitle.value = it?.title || '述职 PPT（octop 专家）';
-    rightTab.value = 'steps';
-    histDetail.value = { ...it, promptSource: it?.promptSource || '提示词库 · ppt_octop' };
+    pptTitle.value = it?.title || 'octop 专家';
+    histDetail.value = { ...it, promptSource: it?.promptSource || '提示词库' };
     histDetailLoading.value = false;
-    void loadOctopPages(it?.taskId || it?.octopTaskId);
-    message.success('已载入 octop 执行过程');
+    try {
+      const d: any = await pptApi.octopTask(tid);
+      pptSteps.value = d?.steps || pptSteps.value;
+      pptRunning.value = String(d?.status || '') === 'running';
+      const out = d?.output || {};
+      const md = String(out.markdown || '');
+      const kind = String(d?.kind || '');
+      if (kind === 'report' || md) {
+        // 文字报告：直接落到报告预览
+        pptOpen.value = false;
+        result.value = {
+          markdown: md,
+          period: it?.period || '',
+          title: it?.title || d?.title || '',
+          aiUsed: true,
+          taskId: tid,
+          fromHistory: true,
+        } as any;
+        editMd.value = md;
+        rightTab.value = 'result';
+        if (!md) message.warning('这条记录没有保存正文（旧数据），只能看执行过程');
+      } else {
+        pptOpen.value = true;
+        pptDocId.value = Number(d?.docId || out.docId || it?.docId || 0) || pptDocId.value;
+        rightTab.value = 'steps';
+        void loadOctopPages(tid);
+      }
+    } catch {
+      pptOpen.value = true;
+      rightTab.value = 'steps';
+    }
+    message.success(pptOpen.value ? '已载入 octop 执行过程' : '已载入报告正文');
     return;
   }
   rightTab.value = 'result';
@@ -948,6 +984,17 @@ const octopKind = ref<'ppt' | 'report'>('ppt');
 const pptYear = ref<number>(new Date().getFullYear());
 const pptDatasets = ref<string[]>(['daily_by_project', 'daily_by_month', 'ledger']);
 const pptExpert = ref('drcnet-report');
+const octopModel = ref('');
+const octopModels = ref<any[]>([]);
+async function loadOctopModels() {
+  if (octopModels.value.length) return;
+  try {
+    const r: any = await requestClient.get('/report/ppt/octop/models', { timeout: 30_000 });
+    octopModels.value = (r?.items || r || []).filter((m: any) => m?.ref);
+  } catch {
+    /* ignore */
+  }
+}
 const pptAuthor = ref('刘世豪 · 前端开发');
 const pptExperts = ref<any[]>([]);
 const pptExtra = ref('');
@@ -1160,6 +1207,7 @@ async function startOctopReport() {
       datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
       expertId: pptExpert.value || undefined,
       templateId: pptTemplateId.value || undefined,
+      model: octopModel.value || undefined,
       extra: extra.value || '',
     });
     pptTaskId.value = r?.taskId || r?.id || r?.data?.taskId;
@@ -1204,6 +1252,7 @@ async function startPpt(opts?: {
       year: opts?.year || pptYear.value,
       datasets: opts?.datasets?.length ? opts.datasets : pptDatasets.value,
       expertId: opts?.expertId || pptExpert.value,
+      model: octopModel.value || undefined,
       extra: opts?.extra != null ? opts.extra : pptExtra.value,
     });
     pptTaskId.value = r?.taskId || r?.id || (r as any)?.data?.taskId;
@@ -1407,7 +1456,7 @@ onMounted(async () => {
             type="button"
             class="rounded-lg px-1 py-2 text-xs transition"
             :class="engine === 'octop' ? 'bg-white font-medium text-emerald-600 shadow-sm dark:bg-gray-700 dark:text-emerald-300' : 'text-gray-500 hover:text-gray-700 dark:text-gray-400'"
-            @click="engine = 'octop'; !pptExperts.length && loadPptOptions(true)"
+            @click="engine = 'octop'; !pptExperts.length && loadPptOptions(true); loadOctopModels()"
           >
             🤖 octop 专家
           </button>
@@ -1470,6 +1519,28 @@ onMounted(async () => {
               <span v-if="usingDefault" class="ml-1 text-emerald-500">（跟随默认，去 API Key 管理里改默认）</span>
               <el-button v-if="model" size="small" link type="primary" class="ml-1" @click="useDefaultModel">改回默认</el-button>
             </div>
+            </template>
+            <template v-else>
+              <label class="mb-1 mt-2 block text-xs text-gray-500">模型（专家用哪个模型）</label>
+              <el-select
+                v-model="octopModel"
+                size="small"
+                clearable
+                filterable
+                placeholder="不选 = 用专家默认模型"
+                class="w-full"
+                @visible-change="(v: boolean) => v && loadOctopModels()"
+              >
+                <el-option
+                  v-for="m in octopModels"
+                  :key="m.ref"
+                  :label="`${m.label} · ${m.provider}`"
+                  :value="m.ref"
+                />
+              </el-select>
+              <div class="mt-1 text-[11px] text-gray-400">
+                当前：{{ octopModel || '专家默认（由 expert 自身配置决定）' }}
+              </div>
             </template>
 
             <label class="mb-1 mt-3 block text-xs text-gray-500">补充要求（可选）</label>
