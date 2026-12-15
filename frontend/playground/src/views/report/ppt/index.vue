@@ -440,13 +440,18 @@ onMounted(load);
               <el-button size="small" type="success" @click.stop="goAi(t)">AI 生成</el-button>
               <el-button size="small" @click.stop="previewTemplate(t)">预览</el-button>
               <el-button v-if="t.file_url" size="small" @click.stop="downloadTemplate(t)">下载</el-button>
+              <el-button size="small" type="danger" plain @click.stop="removeTemplate(t)">删除</el-button>
             </div>
           </div>
           <div class="flex items-center gap-1 p-2 text-xs">
             <span class="truncate">{{ t.name }}</span>
             <span class="ml-auto text-[10px] text-gray-400">{{ t.category }}</span>
-            <span v-if="tab === 'template'" class="cursor-pointer text-red-500" @click.stop="removeTemplate(t)">
-              删
+            <span
+              class="shrink-0 cursor-pointer rounded border border-red-300 px-1.5 py-px text-[10px] text-red-500 hover:bg-red-50 dark:border-red-800 dark:hover:bg-red-900/30"
+              title="删除模板"
+              @click.stop="removeTemplate(t)"
+            >
+              删除
             </span>
           </div>
         </div>
