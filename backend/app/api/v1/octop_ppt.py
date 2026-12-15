@@ -1243,9 +1243,18 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
 
         kind = str(body.get("reportKind") or "monthly")
         extra = str(body.get("extra") or "").strip()
+        period = str(body.get("period") or "").strip()
+        # 每次开全新会话（octop 的会话挂在 agent 上，rebind 会重新开 thread）
+        try:
+            _th = octop_post(f"/api/agents/{aid}/threads?rebind=true", {})
+            _step(tid, "新开会话", "ok", str((_th or {}).get("thread_id"))[:16])
+        except Exception as _te:  # noqa: BLE001
+            _step(tid, "新开会话", "warn", str(_te)[:100])
+        _start_ticker(tid)
         prompt = (
             f"请以「{expert}」的专业身份，基于 inbox/data.md 里的真实工作数据，"
-            f"写一份 {year} 年 {('月度' if kind == 'monthly' else '周度' if kind == 'weekly' else '年度')}工作总结报告。\n"
+            f"写一份 {period or (str(year) + ' 年')} 的"
+            f"{('月度' if kind == 'monthly' else '周度' if kind == 'weekly' else '年度')}工作总结报告。\n"
             "要求：Markdown 输出；结构 4-6 段（本月/本周期概览、项目进展、关键问题、数据洞察、下阶段计划）；"
             "所有数字必须来自 data.md，不要编造；每段先用一句话给结论再给依据；总长 800-1500 字。\n"
             f"写完后把全文保存到 outbox/report.md。{('补充要求：' + extra) if extra else ''}"

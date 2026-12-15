@@ -488,7 +488,7 @@ onMounted(() => {
 const START_TIPS = [
   { icon: '📅', title: '先选区间', desc: '本周 / 本月 / 本年快速切换' },
   { icon: '🎛️', title: '再调格式', desc: 'Markdown 看，Word/PPT/PDF 导出' },
-  { icon: '🤖', title: 'PPT 走专家', desc: '「用模板生成 PPT」交给 octop 专家' },
+  { icon: '🤖', title: '可接专家', desc: '生成方式里选 octop 专家（非必填）' },
 ];
 
 const typeLabel = computed(() => types.find((t) => t.key === type.value)?.label || '');
@@ -745,38 +745,40 @@ async function doExport(format: 'docx' | 'pdf' | 'pptx') {
 
 async function generate() {
   activeMode.value = 'report';
-  pptOpen.value = false; // 走文字报告时收起 PPT 面板
   rightTab.value = 'steps';
+  pptOpen.value = false;
+
+  // ① octop 专家（可选）：PPT / 文字报告都走专家
+  if (engine.value === 'octop') {
+    octopKind.value = format.value === 'pptx' ? 'ppt' : 'report';
+    if (!pptExperts.value.length) void loadPptOptions();
+    if (format.value === 'pptx') {
+      await startPpt({
+        templateId: pptTemplateId.value || undefined,
+        title: `${typeLabel.value} ${end.value}`,
+        year: Number((end.value || '').slice(0, 4)) || new Date().getFullYear(),
+        datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
+        expertId: pptExpert.value || undefined,
+        author: pptAuthor.value || undefined,
+        extra: extra.value || '',
+      });
+      return;
+    }
+    await startOctopReport();
+    return;
+  }
+
   loading.value = true;
   steps.value = [];
   result.value = null;
   pptOut.value = null;
   taskStatus.value = 'running';
 
-  // 选了 PPT：一律交给 octop 专家（不再用本地 markdown→pptx）
+  // ② 本地模型 + PPT（模板可空 → 内置版式）
   if (format.value === 'pptx') {
     try {
-      loading.value = false;
-      await startPpt({
-        templateId: pptTemplateId.value || undefined,
-        title: `${type.value} ${end.value}`,
-        year: Number((end.value || '').slice(0, 4)) || new Date().getFullYear(),
-        datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
-        expertId: pptExpert.value || expertId.value || undefined,
-      author: pptAuthor.value || undefined,
-        extra: extra.value || '',
-      });
-      return;
-    } catch (e: any) {
-      message.error(e?.message || '启动失败');
-      loading.value = false;
-      return;
-    }
-  }
-  if (false) {
-    try {
       const r: any = await pptApi.genStart({
-        title: `${type.value}报告 ${end.value}`,
+        title: `${typeLabel.value} ${end.value}`,
         templateId: pptTemplateId.value || undefined,
         datasets: dsSel.value,
         start: start.value,
@@ -810,6 +812,7 @@ async function generate() {
     return;
   }
 
+  // ③ 本地模型 + 文字报告
   try {
     const r: any = await reportApi.taskStart({
       mode: 'report',
@@ -838,7 +841,7 @@ async function generate() {
         rightTab.value = 'result';
         message.success(d.aiUsed ? 'AI 已生成' : 'AI 不可用，已用数据模板生成');
         if (format.value !== 'md' && d.content) {
-          void exportText(format.value, d.content, `${type.value}报告 ${d.period || ''}`);
+          void exportText(format.value, d.content, `${typeLabel.value}报告 ${d.period || ''}`);
         }
       },
       (m) => message.error(m),
@@ -940,6 +943,8 @@ async function copyMd() {
 // ── 用模板生成 PPT（在 AI 报告页内执行，过程/结果都在右栏）────────────────
 const route = useRoute();
 const pptOpen = ref(false);
+const engine = ref<'local' | 'octop'>('local');
+const octopKind = ref<'ppt' | 'report'>('ppt');
 const pptYear = ref<number>(new Date().getFullYear());
 const pptDatasets = ref<string[]>(['daily_by_project', 'daily_by_month', 'ledger']);
 const pptExpert = ref('drcnet-report');
@@ -1037,9 +1042,9 @@ async function loadPptOptions(force = false) {
 }
 
 function openPptMode(templateId?: number | string | null) {
-  pptOpen.value = true;
+  format.value = 'pptx';
+  engine.value = 'octop';
   if (templateId != null) pptTemplateId.value = Number(templateId);
-  pptTitle.value = '';
   rightTab.value = 'steps';
   if (!pptTemplates.value.length) void loadPptOptions();
 }
@@ -1074,6 +1079,28 @@ async function pollPpt() {
       pptFailed.value = false;
       pptQc.value = Array.isArray(d?.qc) ? d.qc : [];
       const out = d?.output || {};
+      // 文字报告（octop 专家写 Markdown）：直接落到报告预览
+      if (octopKind.value === 'report' || String(d?.kind || '') === 'report') {
+        const md = String(out.markdown || out.content || '');
+        if (md) {
+          result.value = {
+            type: type.value,
+            period: `${start.value} ~ ${end.value}`,
+            markdown: md,
+            aiUsed: true,
+            digest: {},
+          };
+          editMd.value = md;
+          previewFmt.value = format.value;
+          pptOpen.value = false;
+          rightTab.value = 'result';
+          message.success('专家已生成报告');
+          if (format.value !== 'md') {
+            void exportText(format.value as any, md, `${typeLabel.value}报告 ${start.value} ~ ${end.value}`);
+          }
+          return;
+        }
+      }
       const docId = d?.docId ?? out.docId ?? 0;
       pptDocId.value = Number(docId) || null;
       pptTitle.value = d?.title || out.title || pptTitle.value;
@@ -1111,6 +1138,43 @@ async function pollPpt() {
   }
 }
 
+async function startOctopReport() {
+  pptOpen.value = true;
+  octopKind.value = 'report';
+  loading.value = true;
+  pptRunning.value = true;
+  pptFailed.value = false;
+  pptErrorText.value = '';
+  pptSteps.value = [];
+  pptPages.value = [];
+  pptDocId.value = null;
+  pptTaskId.value = '';
+  result.value = null;
+  rightTab.value = 'steps';
+  try {
+    const r: any = await pptApi.octopReport({
+      title: `${typeLabel.value} ${start.value} ~ ${end.value}`,
+      reportKind: type.value === 'weekly' ? 'weekly' : type.value === 'monthly' ? 'monthly' : 'yearly',
+      year: Number((end.value || '').slice(0, 4)) || new Date().getFullYear(),
+      period: `${start.value} ~ ${end.value}`,
+      datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
+      expertId: pptExpert.value || undefined,
+      extra: extra.value || '',
+    });
+    pptTaskId.value = r?.taskId || r?.id || r?.data?.taskId;
+    pptStartAt.value = Math.floor(Date.now() / 1000);
+    if (!pptTaskId.value) throw new Error('任务创建失败');
+    clearInterval(pptTimer);
+    pptTimer = setInterval(pollPpt, 2000);
+    void pollPpt();
+  } catch (e: any) {
+    pptRunning.value = false;
+    message.error(e?.message || '启动失败');
+  } finally {
+    loading.value = false;
+  }
+}
+
 function downloadPpt() {
   if (!pptDocId.value) return;
   void pptApi.docDownload(pptDocId.value, `${pptTitle.value || 'ppt'}.pptx`);
@@ -1125,10 +1189,6 @@ async function startPpt(opts?: {
   year?: number;
 }) {
   const tpl = opts?.templateId ?? pptTemplateId.value;
-  if (!tpl && !opts) {
-    message.warning('先生成一个模板');
-    return;
-  }
   pptOpen.value = true;
   pptRunning.value = true;
   pptSteps.value = [];
@@ -1268,77 +1328,6 @@ onMounted(async () => {
           </button>
         </div>
 
-        <div class="mt-3 overflow-hidden rounded-md border dark:border-gray-700">
-          <button
-            type="button"
-            class="flex w-full items-center justify-between px-2 py-1.5 text-left text-xs transition hover:bg-gray-50 dark:hover:bg-gray-800"
-            @click="advOpen = !advOpen"
-          >
-            <span class="text-gray-600 dark:text-gray-300">高级设置</span>
-            <span class="flex items-center gap-2 text-[11px] text-gray-400">
-              <span class="max-w-[150px] truncate">{{ advSummary }}</span>
-              <span class="transition" :class="advOpen ? 'rotate-180' : ''">▾</span>
-            </span>
-          </button>
-          <div v-show="advOpen" class="border-t px-2 pb-2 dark:border-gray-700">
-            <label class="mb-1 mt-2 block text-xs text-gray-500">模型（谁写）</label>
-            <ModelPicker v-model:provider-id="providerId" v-model:model="model" placeholder="不选就用 API Key 里的默认模型" />
-            <div class="mt-1 text-[11px] text-gray-400">
-              当前：{{ modelLabel }}
-              <span v-if="usingDefault" class="ml-1 text-emerald-500">（跟随默认，去 API Key 管理里改默认）</span>
-              <el-button v-if="model" size="small" link type="primary" class="ml-1" @click="useDefaultModel">改回默认</el-button>
-            </div>
-
-            <label class="mb-1 mt-3 block text-xs text-gray-500">补充要求（可选）</label>
-            <textarea
-              v-model="extra"
-              rows="3"
-              class="w-full resize-none rounded border bg-transparent p-2 text-xs dark:border-gray-600"
-              placeholder="例如：重点突出 AI 能力和项目管理；语气正式；面向部门领导"
-            ></textarea>
-          </div>
-        </div>
-
-        <!-- 选 PPT 格式时，才需要模板与数据集 -->
-        <template v-if="format === 'pptx'">
-          <div class="mb-1 mt-3 flex items-center justify-between">
-            <span class="text-xs text-gray-500">PPT 模板</span>
-            <label class="cursor-pointer text-[11px] text-primary hover:underline">
-              {{ pptUploading ? '上传中…' : '上传模板' }}
-              <input
-                type="file"
-                accept=".pptx,.docx,.pdf"
-                class="hidden"
-                @change="uploadPptTemplate"
-              />
-            </label>
-          </div>
-          <select
-            v-model="pptTemplateId"
-            class="w-full rounded border bg-transparent p-1.5 text-xs dark:border-gray-600 dark:bg-gray-900"
-          >
-            <option :value="undefined">不选则用内置版式</option>
-            <option v-for="t in pptTemplates" :key="t.id" :value="t.id">
-              {{ t.name }}（{{ t.category || t.kind || 'pptx' }}）
-            </option>
-          </select>
-
-          <div class="mb-1 mt-3 text-xs text-gray-500">数据集（可多选）</div>
-          <div class="max-h-40 space-y-1 overflow-y-auto rounded border p-2 dark:border-gray-600">
-            <label
-              v-for="d in dsList"
-              :key="d.code"
-              class="flex cursor-pointer items-start gap-1 text-[11px]"
-            >
-              <input v-model="dsSel" type="checkbox" :value="d.code" class="mt-0.5 h-3 w-3" />
-              <span>
-                <span class="text-gray-700 dark:text-gray-200">{{ d.name }}</span>
-                <span class="ml-1 text-gray-400">{{ (d.fields || []).join(' / ') }}</span>
-              </span>
-            </label>
-          </div>
-        </template>
-
         <div class="my-4 border-t border-dashed border-gray-200 dark:border-gray-700"></div>
         <label class="mb-1.5 block text-[11px] font-medium text-gray-400">生成格式</label>
         <div class="grid grid-cols-4 gap-1 rounded-lg bg-gray-100 p-1 dark:bg-gray-800">
@@ -1359,7 +1348,142 @@ onMounted(async () => {
         <div class="mt-1 text-[11px] text-gray-400">
           {{ format === 'md' ? '只在页面展示，不自动导出文件' : '生成完成后自动下载该格式文件' }}
         </div>
-        <button type="button" class="mt-4 mb-5 flex w-full items-center gap-2 text-left" @click="think = !think">
+
+        <!-- PPT：模板 + 数据 + 汇报人（只在生成格式选 PPT 时出现；模板可不选） -->
+        <template v-if="format === 'pptx'">
+          <div class="mb-1 mt-3 flex items-center justify-between">
+            <span class="text-xs text-gray-500">PPT 模板（可不选）</span>
+            <label class="cursor-pointer text-[11px] text-primary hover:underline">
+              {{ pptUploading ? '上传中…' : '上传模板' }}
+              <input
+                type="file"
+                accept=".pptx,.docx,.pdf"
+                class="hidden"
+                @change="uploadPptTemplate"
+              />
+            </label>
+          </div>
+          <el-select v-model="pptTemplateId" size="small" filterable placeholder="不选 = 内置版式" class="w-full">
+            <el-option label="不选（内置版式）" :value="undefined" />
+            <el-option v-for="t in pptTemplates" :key="t.id" :label="t.name" :value="t.id" />
+          </el-select>
+
+          <div class="mb-1 mt-3 flex items-center justify-between text-xs text-gray-500">
+            <span>数据（可多选）</span>
+            <span class="text-[10px] text-gray-400">生成时会喂给模型/专家</span>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="d in pptDatasetOptions"
+              :key="d.value"
+              type="button"
+              class="rounded-full border px-2 py-0.5 text-[11px] transition"
+              :class="pptDatasets.includes(d.value) ? 'border-emerald-500 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'border-gray-200 text-gray-500 dark:border-gray-600'"
+              @click="togglePptDataset(d.value)"
+            >
+              {{ d.label }}
+            </button>
+          </div>
+
+          <div class="mb-1 mt-3 text-xs text-gray-500">汇报人（可选）</div>
+          <el-input v-model="pptAuthor" size="small" placeholder="如：刘世豪 · 前端开发" />
+        </template>
+
+        <!-- 生成方式（引擎）：默认本地模型，可选 octop 专家（非必填） -->
+        <div class="mb-1 mt-4 flex items-center justify-between">
+          <span class="text-[11px] font-medium text-gray-400">生成方式</span>
+          <span class="text-[10px] text-gray-400">不选专家 = 本地模型</span>
+        </div>
+        <div class="grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1 dark:bg-gray-800">
+          <button
+            type="button"
+            class="rounded-lg px-1 py-2 text-xs transition"
+            :class="engine === 'local' ? 'bg-white font-medium text-primary shadow-sm dark:bg-gray-700 dark:text-blue-300' : 'text-gray-500 hover:text-gray-700 dark:text-gray-400'"
+            @click="engine = 'local'"
+          >
+            ⚡ 本地模型
+          </button>
+          <button
+            type="button"
+            class="rounded-lg px-1 py-2 text-xs transition"
+            :class="engine === 'octop' ? 'bg-white font-medium text-emerald-600 shadow-sm dark:bg-gray-700 dark:text-emerald-300' : 'text-gray-500 hover:text-gray-700 dark:text-gray-400'"
+            @click="engine = 'octop'; !pptExperts.length && loadPptOptions(true)"
+          >
+            🤖 octop 专家
+          </button>
+        </div>
+        <div
+          v-if="engine === 'octop'"
+          class="mt-2 space-y-2 rounded-lg border border-emerald-200 bg-emerald-50/40 p-2 dark:border-emerald-800 dark:bg-emerald-900/10"
+        >
+          <div class="flex items-center gap-1 text-[11px] font-medium text-gray-400">
+            <span>专家</span>
+            <span class="cursor-pointer text-emerald-600 hover:underline" @click="loadPptOptions(true)">刷新</span>
+          </div>
+          <el-select
+            v-model="pptExpert"
+            size="small"
+            filterable
+            placeholder="选专家"
+            class="w-full"
+            @visible-change="(v: boolean) => v && loadPptOptions(true)"
+          >
+            <el-option v-for="e in pptExperts" :key="e.id" :label="e.name" :value="e.id">
+              <div class="flex items-center gap-1.5">
+                <span class="text-xs">{{ e.name }}</span>
+                <span
+                  class="rounded px-1 text-[10px]"
+                  :class="e.kind === 'agent' ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-100 text-gray-500'"
+                >{{ e.kind === 'agent' ? '已建' : '预设' }}</span>
+                <span v-if="e.usable === false" class="rounded bg-amber-100 px-1 text-[10px] text-amber-700">
+                  需在 octop 内用
+                </span>
+              </div>
+              <div class="truncate text-[10px] text-gray-400">{{ e.desc }}</div>
+            </el-option>
+          </el-select>
+          <div class="text-[10px] leading-4 text-gray-400">
+            由 octop 专家基于真实工作数据撰写：文字报告约 1-3 分钟，PPT 约 8-15 分钟
+          </div>
+        </div>
+
+
+        <div class="mt-4">
+        <div class="mt-3 overflow-hidden rounded-md border dark:border-gray-700">
+          <button
+            type="button"
+            class="flex w-full items-center justify-between px-2 py-1.5 text-left text-xs transition hover:bg-gray-50 dark:hover:bg-gray-800"
+            @click="advOpen = !advOpen"
+          >
+            <span class="text-gray-600 dark:text-gray-300">高级设置</span>
+            <span class="flex items-center gap-2 text-[11px] text-gray-400">
+              <span class="max-w-[150px] truncate">{{ advSummary }}</span>
+              <span class="transition" :class="advOpen ? 'rotate-180' : ''">▾</span>
+            </span>
+          </button>
+          <div v-show="advOpen" class="border-t px-2 pb-2 dark:border-gray-700">
+            <template v-if="engine !== 'octop'">
+            <label class="mb-1 mt-2 block text-xs text-gray-500">模型（谁写）</label>
+            <ModelPicker v-model:provider-id="providerId" v-model:model="model" placeholder="不选就用 API Key 里的默认模型" />
+            <div class="mt-1 text-[11px] text-gray-400">
+              当前：{{ modelLabel }}
+              <span v-if="usingDefault" class="ml-1 text-emerald-500">（跟随默认，去 API Key 管理里改默认）</span>
+              <el-button v-if="model" size="small" link type="primary" class="ml-1" @click="useDefaultModel">改回默认</el-button>
+            </div>
+            </template>
+
+            <label class="mb-1 mt-3 block text-xs text-gray-500">补充要求（可选）</label>
+            <textarea
+              v-model="extra"
+              rows="3"
+              class="w-full resize-none rounded border bg-transparent p-2 text-xs dark:border-gray-600"
+              placeholder="例如：重点突出 AI 能力和项目管理；语气正式；面向部门领导"
+            ></textarea>
+          </div>
+        </div>
+        </div>
+
+        <button v-if="engine !== 'octop'" type="button" class="mt-4 mb-5 flex w-full items-center gap-2 text-left" @click="think = !think">
           <span
             class="relative h-4 w-8 shrink-0 rounded-full transition-colors"
             :class="think ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'"
@@ -1373,113 +1497,6 @@ onMounted(async () => {
             深度思考 <span class="text-gray-400">（较慢，会展示模型思考过程）</span>
           </span>
         </button>
-
-        <button
-          class="mb-2 flex h-10 w-full items-center justify-center gap-1 rounded-xl border border-emerald-500/60 px-4 text-xs font-medium text-emerald-600 transition hover:bg-emerald-50 dark:border-emerald-500"
-          @click="openPptMode()"
-        >
-          🖼 用模板生成 PPT
-        </button>
-
-        <div
-          v-if="pptOpen"
-          class="mb-3 overflow-hidden rounded-xl border border-emerald-200 bg-white shadow-sm dark:border-emerald-800 dark:bg-emerald-900/10"
-        >
-          <div class="flex items-center gap-2 border-b border-emerald-100 bg-emerald-50/70 px-3 py-2 dark:border-emerald-900 dark:bg-emerald-900/20">
-            <span class="text-sm">🖼</span>
-            <span class="text-xs font-semibold text-emerald-700 dark:text-emerald-300">用模板生成 PPT</span>
-            <span class="ml-auto cursor-pointer text-[11px] text-gray-400 hover:text-gray-600" @click="pptOpen = false">收起</span>
-          </div>
-
-          <div class="space-y-2.5 p-3">
-            <div>
-              <div class="mb-1.5 text-[11px] font-medium text-gray-400">模板</div>
-              <el-select v-model="pptTemplateId" size="small" filterable placeholder="选一个模板" class="w-full">
-                <el-option v-for="t in pptTemplates" :key="t.id" :label="t.name" :value="t.id" />
-              </el-select>
-            </div>
-
-            <div class="grid grid-cols-2 gap-2">
-              <div>
-                <div class="mb-1.5 text-[11px] font-medium text-gray-400">年份</div>
-                <el-select v-model="pptYear" size="small" class="w-full">
-                  <el-option v-for="y in pptYearOptions" :key="y" :label="String(y) + ' 年'" :value="y" />
-                </el-select>
-              </div>
-              <div>
-                <div class="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-gray-400">
-                  <span>专家</span>
-                  <span class="cursor-pointer text-emerald-600 hover:underline" @click="loadPptOptions(true)">刷新</span>
-                </div>
-                <el-select
-                  v-model="pptExpert"
-                  size="small"
-                  filterable
-                  placeholder="选专家"
-                  class="w-full"
-                  @visible-change="(v: boolean) => v && loadPptOptions(true)"
-                >
-                  <el-option
-                    v-for="e in pptExperts"
-                    :key="e.id"
-                    :label="e.name"
-                    :value="e.id"
-                    
-                  >
-                    <div class="flex items-center gap-1.5">
-                      <span class="text-xs">{{ e.name }}</span>
-                      <span
-                        class="rounded px-1 text-[10px]"
-                        :class="e.kind === 'agent' ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-100 text-gray-500'"
-                      >{{ e.kind === 'agent' ? '已建' : '预设' }}</span>
-                      <span v-if="e.usable === false" class="rounded bg-amber-100 px-1 text-[10px] text-amber-700">
-                        需在 octop 内用
-                      </span>
-                    </div>
-                    <div class="truncate text-[10px] text-gray-400">{{ e.desc }}</div>
-                  </el-option>
-                </el-select>
-              </div>
-            </div>
-
-            <div>
-              <div class="mb-1.5 text-[11px] font-medium text-gray-400">汇报人</div>
-              <el-input v-model="pptAuthor" size="small" placeholder="如：刘世豪 · 前端开发" />
-            </div>
-
-            <div>
-              <div class="mb-1.5 text-[11px] font-medium text-gray-400">数据</div>
-              <div class="flex flex-wrap gap-1.5">
-                <button
-                  v-for="d in pptDatasetOptions"
-                  :key="d.value"
-                  class="rounded-full border px-2 py-0.5 text-[11px] transition"
-                  :class="pptDatasets.includes(d.value) ? 'border-emerald-500 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'border-gray-200 text-gray-500 dark:border-gray-600'"
-                  @click="togglePptDataset(d.value)"
-                >
-                  {{ d.label }}
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <div class="mb-1.5 text-[11px] font-medium text-gray-400">额外要求（可选）</div>
-              <el-input v-model="pptExtra" size="small" type="textarea" :rows="2" placeholder="如：面向部门领导 / 突出 AI 与自研能力 / 讲 15 分钟" />
-            </div>
-
-            <button
-              class="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-medium text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-60"
-              :disabled="pptRunning || !pptTemplateId"
-              @click="startPpt"
-            >
-              <span v-if="pptRunning" class="h-3 w-3 animate-spin rounded-full border-2 border-white/40 border-t-white"></span>
-              {{ pptRunning ? '专家生成中（约 8-15 分钟）' : '开始生成 PPT' }}
-            </button>
-            <div class="text-[10px] leading-4 text-gray-400">
-              由 octop 专家真实读模板重排；生成后可到「我的 PPT」继续编辑或下载。
-            </div>
-          </div>
-        </div>
 
         <button
           class="mt-4 flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm shadow-blue-600/20 transition hover:from-blue-700 hover:to-indigo-700 disabled:opacity-60"
@@ -1630,7 +1647,7 @@ onMounted(async () => {
           class="mb-3 rounded-xl bg-white ring-1 ring-gray-200/70 dark:bg-gray-900 dark:ring-gray-700/60"
         >
           <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
-            <span class="text-xs font-medium text-gray-600 dark:text-gray-300">PPT 生成过程（octop 专家）</span>
+            <span class="text-xs font-medium text-gray-600 dark:text-gray-300">{{ octopKind === 'report' ? 'octop 专家执行过程' : 'PPT 生成过程（octop 专家）' }}</span>
             <span v-if="pptRunning" class="animate-pulse text-[11px] font-medium text-blue-600">进行中…</span>
             <span v-if="pptRunning && pptElapsedText" class="rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700">
               已等待 {{ pptElapsedText }}
@@ -1652,7 +1669,7 @@ onMounted(async () => {
               <span v-if="s.detail" class="ml-auto max-w-[55%] truncate text-[10px] text-gray-400">{{ s.detail }}</span>
             </div>
             <div v-if="!pptSteps.length" class="px-2 py-6 text-center text-[11px] text-gray-400">
-              选好模板点「开始生成 PPT」，这里会实时显示专家在做什么
+              左侧选好设置点「生成报告」，这里会实时显示专家在做什么
             </div>
             <div v-else-if="pptFailed" class="mt-1 space-y-1.5 rounded-lg bg-rose-50 px-2.5 py-2 text-[11px] text-rose-700">
               <div>生成失败：{{ pptErrorText || '未产出可用的 pptx（已排除模板文件）' }}</div>

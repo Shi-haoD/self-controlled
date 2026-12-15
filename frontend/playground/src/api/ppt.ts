@@ -144,6 +144,10 @@ export const pptApi = {
   octopTask: (id: string) =>
     requestClient.get<any>(`/report/ppt/octop/task/${id}`, { timeout: 30_000 }),
 
+  /** octop 专家：写文字报告（Markdown） */
+  octopReport: (body: any) =>
+    requestClient.post<{ id: string }>('/report/ppt/octop/report', body, { timeout: 60_000 }),
+
   /** 我的 PPT（AI 生成）逐页图片 */
   docSlides: (id: number, refresh = 0) =>
     requestClient.get<any>(`/report/ppt/doc/${id}/slides`, {
