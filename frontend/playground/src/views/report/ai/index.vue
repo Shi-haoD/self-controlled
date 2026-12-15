@@ -1159,6 +1159,7 @@ async function startOctopReport() {
       period: `${start.value} ~ ${end.value}`,
       datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
       expertId: pptExpert.value || undefined,
+      templateId: pptTemplateId.value || undefined,
       extra: extra.value || '',
     });
     pptTaskId.value = r?.taskId || r?.id || r?.data?.taskId;
@@ -1349,22 +1350,21 @@ onMounted(async () => {
           {{ format === 'md' ? '只在页面展示，不自动导出文件' : '生成完成后自动下载该格式文件' }}
         </div>
 
-        <!-- PPT：模板 + 数据 + 汇报人（只在生成格式选 PPT 时出现；模板可不选） -->
-        <template v-if="format === 'pptx'">
+        <!-- 模板 + 数据 + 汇报人：任何报告类型 / 任何格式都可以选（不选 = 不用模板） -->
+        <div class="mt-3">
           <div class="mb-1 mt-3 flex items-center justify-between">
-            <span class="text-xs text-gray-500">PPT 模板（可不选）</span>
+            <span class="text-xs text-gray-500">模板（可不选，任何格式可用）</span>
             <label class="cursor-pointer text-[11px] text-primary hover:underline">
               {{ pptUploading ? '上传中…' : '上传模板' }}
               <input
                 type="file"
-                accept=".pptx,.docx,.pdf"
                 class="hidden"
                 @change="uploadPptTemplate"
               />
             </label>
           </div>
-          <el-select v-model="pptTemplateId" size="small" filterable placeholder="不选 = 内置版式" class="w-full">
-            <el-option label="不选（内置版式）" :value="0" />
+          <el-select v-model="pptTemplateId" size="small" filterable placeholder="不选 = 不用模板" class="w-full">
+            <el-option label="不选（不用模板）" :value="0" />
             <el-option v-for="t in pptTemplates" :key="t.id" :label="t.name" :value="t.id" />
           </el-select>
 
@@ -1387,7 +1387,7 @@ onMounted(async () => {
 
           <div class="mb-1 mt-3 text-xs text-gray-500">汇报人（可选）</div>
           <el-input v-model="pptAuthor" size="small" placeholder="如：刘世豪 · 前端开发" />
-        </template>
+        </div>
 
         <!-- 生成方式（引擎）：默认本地模型，可选 octop 专家（非必填） -->
         <div class="mb-1 mt-4 flex items-center justify-between">
@@ -1643,7 +1643,7 @@ onMounted(async () => {
         <!-- 执行过程 -->
         <!-- PPT 执行过程 -->
         <div
-          v-if="rightTab === 'steps' && pptOpen"
+          v-if="rightTab === 'steps' && (pptOpen || pptSteps.length || pptTaskId)"
           class="mb-3 rounded-xl bg-white ring-1 ring-gray-200/70 dark:bg-gray-900 dark:ring-gray-700/60"
         >
           <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
@@ -1700,7 +1700,7 @@ onMounted(async () => {
         </div>
 
         <div
-          v-if="rightTab === 'steps' && !pptOpen"
+          v-if="rightTab === 'steps' && !pptOpen && !pptSteps.length && !pptTaskId"
           class="rounded-xl bg-white ring-1 ring-gray-200/70 dark:bg-gray-900 dark:ring-gray-700/60"
         >
           <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">

@@ -247,8 +247,8 @@ async def upload_template(
         return fail_response(message="文件超过 30MB", code=4000)
 
     fname = file.filename or "template.pptx"
-    if not fname.lower().endswith((".pptx", ".docx", ".pdf")):
-        return fail_response(message="只支持 .pptx / .docx / .pdf", code=4000)
+    if not os.path.splitext(fname)[1]:
+        return fail_response(message="文件名缺少扩展名（如 .pptx / .docx / .pdf / .xlsx）", code=4000)
     kind = _file_kind(fname)
 
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")

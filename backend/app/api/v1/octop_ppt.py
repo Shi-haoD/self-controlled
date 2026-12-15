@@ -906,10 +906,10 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                 os.remove(old)
             except OSError:
                 pass
-        # 没选模板时不能残留在 inbox 里：否则专家会把上一次的 template.pptx 当默认模板用
-        for _stale in ("template.pptx", "data.md"):
+        # 没选模板时不能残留在 inbox 里：否则专家会把上一次的 template.* 当默认模板用
+        for _old in glob.glob(os.path.join(inbox, "template*")) + [os.path.join(inbox, "data.md")]:
             try:
-                os.remove(os.path.join(inbox, _stale))
+                os.remove(_old)
             except OSError:
                 pass
 
@@ -922,7 +922,8 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                 if tpl and tpl.file_url:
                     src = os.path.join("/app", tpl.file_url.lstrip("/"))
                     if os.path.exists(src):
-                        tpl_path = os.path.join(inbox, "template.pptx")
+                        _ext = os.path.splitext(src)[1].lower() or ".pptx"
+                        tpl_path = os.path.join(inbox, "template" + _ext)
                         shutil.copyfile(src, tpl_path)
                 db.close()
             finally:
@@ -981,7 +982,7 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         if dims:
             parts.append("数据维度：" + dims)
         if tpl_path:
-            parts.append("模板：inbox/template.pptx —— 沿用它的版式与配色。")
+            parts.append(f"模板：inbox/{os.path.basename(tpl_path)} —— 沿用它的版式与配色。")
         parts.append(f"产物：{work}/outbox/result.pptx（写完只回一行 DONE）。")
         prompt = "\n\n".join(parts)
 
@@ -1230,10 +1231,10 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
         inbox, outbox = _inbox(aid), _outbox(aid)
         os.makedirs(inbox, exist_ok=True)
         os.makedirs(outbox, exist_ok=True)
-        # 文字报告不用模板：把上一次投放的 template.pptx 清掉，避免专家误读
-        for _stale in ("template.pptx", "task.md"):
+        # 上一次投放的模板/任务文件先清掉，避免专家误读
+        for _old in glob.glob(os.path.join(inbox, "template*")) + [os.path.join(inbox, "task.md")]:
             try:
-                os.remove(os.path.join(inbox, _stale))
+                os.remove(_old)
             except OSError:
                 pass
         for f in os.listdir(outbox):
@@ -1265,12 +1266,34 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
         except Exception as _te:  # noqa: BLE001
             _step(tid, "新开会话", "warn", str(_te)[:100])
         _start_ticker(tid)
+        # 模板（可选）：任何格式的报告都可以带一个模板做风格/结构参考
+        _tpl_note2 = ""
+        _tpl2 = body.get("templateId")
+        if _tpl2:
+            try:
+                _dbx2 = SessionLocal()
+                try:
+                    _row2 = _dbx2.query(BizPptTemplate).filter(BizPptTemplate.id == int(_tpl2)).first()
+                    if _row2 and _row2.file_url:
+                        _src2 = os.path.join("/app", _row2.file_url.lstrip("/"))
+                        if os.path.exists(_src2):
+                            _ext2 = os.path.splitext(_src2)[1].lower() or ".pptx"
+                            _dst2 = os.path.join(inbox, "template" + _ext2)
+                            shutil.copyfile(_src2, _dst2)
+                            _tpl_note2 = f"\n模板：inbox/{os.path.basename(_dst2)} —— 参考它的章节结构、标题风格与用词，但不要照抄内容。"
+                            _step(tid, "投放模板", "ok", (_row2.name or "模板")[:20])
+                finally:
+                    _dbx2.close()
+            except Exception as _te2:  # noqa: BLE001
+                _step(tid, "投放模板", "warn", str(_te2)[:100])
+
         prompt = (
             f"请以「{expert}」的专业身份，基于 inbox/data.md 里的真实工作数据，"
             f"写一份 {period or (str(year) + ' 年')} 的"
             f"{('月度' if kind == 'monthly' else '周度' if kind == 'weekly' else '年度')}工作总结报告。\n"
             "要求：Markdown 输出；结构 4-6 段（本月/本周期概览、项目进展、关键问题、数据洞察、下阶段计划）；"
-            "所有数字必须来自 data.md，不要编造；每段先用一句话给结论再给依据；总长 800-1500 字。\n"
+            "所有数字必须来自 data.md，不要编造；每段先用一句话给结论再给依据；总长 800-1500 字。"
+            + _tpl_note2 + "\n"
             f"写完后把全文保存到 outbox/report.md。{('补充要求：' + extra) if extra else ''}"
         )
         io.open(os.path.join(inbox, "task.md"), "w", encoding="utf-8").write(prompt)
