@@ -1364,7 +1364,7 @@ onMounted(async () => {
             </label>
           </div>
           <el-select v-model="pptTemplateId" size="small" filterable placeholder="不选 = 内置版式" class="w-full">
-            <el-option label="不选（内置版式）" :value="undefined" />
+            <el-option label="不选（内置版式）" :value="0" />
             <el-option v-for="t in pptTemplates" :key="t.id" :label="t.name" :value="t.id" />
           </el-select>
 

@@ -906,6 +906,12 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                 os.remove(old)
             except OSError:
                 pass
+        # 没选模板时不能残留在 inbox 里：否则专家会把上一次的 template.pptx 当默认模板用
+        for _stale in ("template.pptx", "data.md"):
+            try:
+                os.remove(os.path.join(inbox, _stale))
+            except OSError:
+                pass
 
         tpl_path = ""
         tpl_id = body.get("templateId")
@@ -922,6 +928,8 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             finally:
                 db.close()
             _step(tid, "投放模板", "ok" if tpl_path else "warn", os.path.basename(tpl_path) if tpl_path else "无模板，按纯文本生成")
+        else:
+            _step(tid, "不传模板", "ok", "未选模板，inbox 里不会放任何模板文件（专家自行设计版式）")
 
         data_md = inbox + "/data.md"
         digest = str(body.get("digest") or "")
@@ -1222,6 +1230,12 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
         inbox, outbox = _inbox(aid), _outbox(aid)
         os.makedirs(inbox, exist_ok=True)
         os.makedirs(outbox, exist_ok=True)
+        # 文字报告不用模板：把上一次投放的 template.pptx 清掉，避免专家误读
+        for _stale in ("template.pptx", "task.md"):
+            try:
+                os.remove(os.path.join(inbox, _stale))
+            except OSError:
+                pass
         for f in os.listdir(outbox):
             if f.lower().endswith((".md", ".txt", ".markdown")):
                 try:
