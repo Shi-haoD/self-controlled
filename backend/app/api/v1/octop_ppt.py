@@ -82,11 +82,68 @@ def _load_task(tid: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _mcp_audit_steps(tid: str) -> None:
+    """把本轮任务时间窗内 self-controlled MCP 的工具调用（biz_ai_task mode='mcp' 审计行）回填成步骤"""
+    t = TASKS.get(tid)
+    if not t:
+        return
+    started = float(t.get("start") or 0)
+    if not started:
+        return
+    from datetime import datetime as _dt
+
+    _db = None
+    try:
+        from sqlalchemy import text as _text
+
+        _db = SessionLocal()
+        rows = _db.execute(
+            _text(
+                "select kind, status, content, create_time from biz_ai_task "
+                "where mode = 'mcp' and create_time >= :st order by id asc limit 80"
+            ),
+            {"st": _dt.fromtimestamp(started - 1)},
+        ).mappings().all()
+    except Exception:  # noqa: BLE001
+        rows = []
+    finally:
+        try:
+            _db and _db.close()
+        except Exception:  # noqa: BLE001
+            pass
+    if not rows:
+        return
+    seen = t.get("mcpSeen") or []
+    seen_set = set(seen)
+    added = 0
+    for r in rows:
+        name = str(r.get("kind") or "tool")
+        ct = str(r.get("create_time") or "")
+        key = f"{name}|{ct}"
+        if key in seen_set:
+            continue
+        seen_set.add(key)
+        seen.append(key)
+        ok = str(r.get("status") or "") == "done"
+        detail = str(r.get("content") or "")
+        if detail == "ok":
+            detail = "调用成功"
+        _step(tid, f"MCP · {name}", "ok" if ok else "err", detail[:200])
+        added += 1
+    t["mcpSeen"] = seen[-300:]
+    if added:
+        _save_task(tid)
+
+
 def _finish(tid: str, ok: bool = True, error: Optional[str] = None) -> None:
     """收尾：状态置 done/failed，供前端轮询"""
     t = TASKS.get(tid)
     if not t:
         return
+    try:
+        _mcp_audit_steps(tid)
+    except Exception:  # noqa: BLE001
+        pass
     t["status"] = "done" if ok else "failed"
     t["error"] = error
     t["end"] = time.time()
@@ -412,6 +469,10 @@ def _progress(tid: str, note: str = "") -> None:
         steps[-1].update(title=title, at=time.strftime("%H:%M:%S"), detail=detail, status="ok")
     else:
         _step(tid, title, "ok", detail)
+    try:
+        _mcp_audit_steps(tid)
+    except Exception:  # noqa: BLE001
+        pass
     else_note = None
     _ = else_note
 

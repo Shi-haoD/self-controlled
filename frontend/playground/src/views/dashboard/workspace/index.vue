@@ -27,7 +27,16 @@ const now = new Date();
 const pad = (n: number) => String(n).padStart(2, '0');
 const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const todayKey = ymd(now);
-const monthKey = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
+const monthCursor = ref(new Date(now.getFullYear(), now.getMonth(), 1));
+const monthKey = computed(() => `${monthCursor.value.getFullYear()}-${pad(monthCursor.value.getMonth() + 1)}`);
+const monthLabel = computed(() => `${monthCursor.value.getFullYear()} 年 ${monthCursor.value.getMonth() + 1} 月`);
+const isCurMonth = computed(() => monthKey.value === `${now.getFullYear()}-${pad(now.getMonth() + 1)}`);
+function shiftMonth(delta: number) {
+  monthCursor.value = new Date(monthCursor.value.getFullYear(), monthCursor.value.getMonth() + delta, 1);
+}
+function resetMonth() {
+  monthCursor.value = new Date(now.getFullYear(), now.getMonth(), 1);
+}
 
 const weekStartDate = (() => {
   const d = new Date(now);
@@ -68,7 +77,7 @@ const weekWork = computed(() =>
   }),
 );
 const monthWork = computed(() =>
-  records.value.filter((r) => String(r.work_date || '').startsWith(monthKey)),
+  records.value.filter((r) => String(r.work_date || '').startsWith(monthKey.value)),
 );
 /** 本月休息天数：按小时折算（8 小时 = 1 天），不含请假（请假单独统计） */
 const monthRestOnlyHours = computed(() =>
@@ -108,14 +117,14 @@ const kpis = computed(() => [
     color: 'text-indigo-600',
   },
   {
-    label: '本月工时',
+    label: isCurMonth.value ? '本月工时' : `${monthCursor.value.getMonth() + 1} 月工时`,
     value: sumHours(monthWork.value),
     unit: 'h',
     sub: `${monthWork.value.filter(isWork).length} 条记录`,
     color: 'text-emerald-600',
   },
   {
-    label: '本月休息',
+    label: isCurMonth.value ? '本月休息' : `${monthCursor.value.getMonth() + 1} 月休息`,
     value: monthRestDays.value,
     unit: '天',
     sub: monthLeaveDays.value > 0 ? `不含请假（请假 ${monthLeaveDays.value} 天）` : '含双休 / 法定节假日',
@@ -240,6 +249,13 @@ onMounted(async () => {
             {{ greeting }}，{{ userStore.userInfo?.realName || userStore.userInfo?.username }}
           </div>
           <div class="mt-0.5 text-xs text-gray-500">{{ dateText }}</div>
+        </div>
+        <div class="flex items-center gap-1 rounded-lg border bg-gray-50/60 px-1.5 py-1 dark:border-gray-700 dark:bg-gray-800/60">
+          <span class="text-[11px] text-gray-400">统计月份</span>
+          <el-button size="small" circle text @click="shiftMonth(-1)">‹</el-button>
+          <span class="min-w-[86px] text-center text-xs font-medium">{{ monthLabel }}</span>
+          <el-button size="small" circle text @click="shiftMonth(1)">›</el-button>
+          <el-button v-if="!isCurMonth" size="small" text type="primary" @click="resetMonth">回到本月</el-button>
         </div>
         <div class="ml-auto grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-4">
           <div

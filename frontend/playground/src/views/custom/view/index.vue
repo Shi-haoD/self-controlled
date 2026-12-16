@@ -4,7 +4,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 
 import { ElMessage } from 'element-plus';
 
@@ -13,6 +13,7 @@ import { screenApi } from '#/api/screen';
 import WidgetRenderer from '../screen/widget-renderer.vue';
 
 const route = useRoute();
+const router = useRouter();
 const id = computed(() => Number(route.params.id || 0));
 
 const loading = ref(true);
@@ -27,6 +28,8 @@ const dataMap = reactive<Record<string, any>>({});
 const scale = ref(1);
 const wrap = ref<HTMLElement | null>(null);
 const err = ref('');
+const refreshSeconds = ref(300);
+let timer: any = null;
 // 页面筛选项（发布后由报表编辑器定义）
 const pageFilters = ref<any[]>([]);
 const filterValues = reactive<Record<string, string>>({});
@@ -210,6 +213,8 @@ async function load() {
     background.value = detail.spec?.background || '';
     widgets.value = detail.spec?.widgets || [];
     pageFilters.value = detail.spec?.filters || [];
+    const rs = detail.spec?.refreshSeconds;
+    refreshSeconds.value = rs === undefined || rs === null ? 300 : Number(rs) || 0;
     if (!Object.keys(initialized).length) {
       widgets.value
         .filter((w) => w.type === 'filter')
@@ -223,6 +228,7 @@ async function load() {
     await reloadData();
     await nextTick();
     setTimeout(fit, 80);
+    startTimer();
   } catch (e: any) {
     err.value = e?.response?.data?.message || e?.message || '加载失败';
   } finally {
@@ -232,12 +238,26 @@ async function load() {
 
 const initialized: Record<string, boolean> = {};
 
-let timer: any = null;
+function startTimer() {
+  if (timer) clearInterval(timer);
+  timer = null;
+  if (refreshSeconds.value > 0) {
+    timer = setInterval(() => {
+      void reloadData();
+    }, refreshSeconds.value * 1000);
+  }
+}
+
+function jumpTo(w: any) {
+  const u = String(w?.jumpUrl || '').trim();
+  if (!u) return;
+  if (/^https?:\/\//i.test(u)) window.open(u, '_blank');
+  else router.push(u);
+}
+
 onMounted(async () => {
   window.addEventListener('resize', onResize);
   await load();
-  // 每 5 分钟自动刷新数据
-  timer = setInterval(load, 300_000);
 });
 
 onBeforeUnmount(() => {
@@ -266,7 +286,8 @@ onBeforeUnmount(() => {
               :key="w.id"
               v-show="!w.hidden"
               class="absolute overflow-hidden rounded border"
-              :class="theme === 'dark' ? 'border-white/10' : 'border-gray-200'"
+              :class="[theme === 'dark' ? 'border-white/10' : 'border-gray-200', w.jumpUrl ? 'cursor-pointer' : '']"
+              @click="jumpTo(w)"
               :style="{
                 left: `${w.x}px`,
                 top: `${w.y}px`,
@@ -352,7 +373,8 @@ onBeforeUnmount(() => {
             v-for="w in widgets"
             :key="w.id"
             class="overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
-            :class="w.w >= 900 ? 'lg:col-span-2' : ''"
+            :class="[w.w >= 900 ? 'lg:col-span-2' : '', w.jumpUrl ? 'cursor-pointer' : '']"
+            @click="jumpTo(w)"
             :style="{ minHeight: `${Math.max(160, Math.round(w.h * 0.85))}px` }"
           >
             <div v-if="w.type === 'filter'" class="flex flex-col gap-1 p-3">
@@ -377,7 +399,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="mt-3 text-center text-[11px] text-gray-400">
-          {{ widgets.length }} 个组件 · 数据每 5 分钟自动刷新
+          {{ widgets.length }} 个组件 · {{ refreshSeconds > 0 ? `每 ${refreshSeconds} 秒自动刷新` : '自动刷新已关闭' }}
         </div>
       </div>
     </template>

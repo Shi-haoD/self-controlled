@@ -30,6 +30,7 @@ const canvasW = ref(1920);
 const canvasH = ref(1080);
 const theme = ref<'dark' | 'light'>('dark');
 const background = ref('');
+const refreshSeconds = ref(0);
 const showGrid = ref(true);
 const rightTab = ref<'data' | 'style' | 'echarts'>('data');
 
@@ -840,6 +841,7 @@ async function save() {
         themePreset: themePreset.value,
         background: background.value || undefined,
         showGrid: showGrid.value,
+        refreshSeconds: refreshSeconds.value,
       },
     };
     if (isNew.value) {
@@ -910,6 +912,7 @@ async function load() {
       // 老数据没有 themePreset 时用默认深色预设（向后兼容）
       themePreset.value = spec.themePreset ? { ...DEFAULT_PRESET, ...spec.themePreset } : { ...DEFAULT_PRESET };
       background.value = spec.background || '';
+    refreshSeconds.value = Number(spec.refreshSeconds ?? 0) || 0;
       showGrid.value = spec.showGrid !== false;
       mountedMenuId.value = r.menu_id || null;
       if (widgets.value.length) {
@@ -1722,6 +1725,13 @@ onBeforeUnmount(() => {
                   <el-button v-if="linkValue" link size="small" type="primary" @click="clearLink">清除</el-button>
                   <div class="mt-0.5">其它组件只保留「联动字段 = 联动值」的行；字段不存在时不做过滤。</div>
                 </div>
+                <el-form-item label="点击跳转链接">
+                  <el-input
+                    v-model="selected.jumpUrl"
+                    size="small"
+                    placeholder="/work/daily 或 https://…（留空不跳转）"
+                  />
+                </el-form-item>
               </template>
 
               <!-- ECharts -->
@@ -1773,6 +1783,10 @@ onBeforeUnmount(() => {
               </el-form-item>
               <el-form-item label="背景（CSS）">
                 <el-input v-model="background" placeholder="linear-gradient(...) 或 #0B1220" />
+              </el-form-item>
+              <el-form-item label="自动刷新（秒，0=关闭）">
+                <el-input-number v-model="refreshSeconds" :min="0" :max="86400" size="small" controls-position="right" />
+                <span class="ml-2 text-[11px] text-gray-400">发布后按这个间隔重新取数，默认 0（只有手动刷新）</span>
               </el-form-item>
               <div v-if="mountedMenuId" class="rounded bg-emerald-50 p-2 text-center text-[11px] text-emerald-700">
                 已挂到菜单 #{{ mountedMenuId }}

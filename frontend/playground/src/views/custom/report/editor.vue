@@ -303,7 +303,7 @@ function exportCsv() {
   if (noCol) bucket.values.forEach((v) => head.push(metricHead(v)));
   if (showTotalCol.value) bucket.values.forEach((v) => head.push(`合计 · ${metricHead(v)}`));
   const lines = [head.map((h) => `"${h}"`).join(',')];
-  pagedKeys.value.forEach((rk) => {
+  result.value.rowKeys.forEach((rk) => {
     const row: any[] = [rk];
     result.value.colKeys.forEach((ck) =>
       bucket.values.forEach((_, vi) => row.push(result.value.cells[rk]?.[ck]?.[vi] ?? 0)),
@@ -320,6 +320,118 @@ function exportCsv() {
   a.click();
   URL.revokeObjectURL(a.href);
 }
+/** 下载文本文件（带 BOM，Excel 中文不乱码） */
+function downloadBlob(content: string, filename: string, mime: string) {
+  const blob = new Blob([`\uFEFF${content}`], { type: mime });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+function xmlEsc(v: any) {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** 普通表每列的数值范围（用于数值热力） */
+const plainColRanges = computed(() => {
+  const m: Record<string, { min: number; max: number }> = {};
+  for (const c of tableCols.value) {
+    const idx = columns.value.indexOf(c);
+    if (idx < 0) continue;
+    let min = Number.POSITIVE_INFINITY;
+    let max = Number.NEGATIVE_INFINITY;
+    for (const r of filteredRows.value) {
+      const n = Number(r[idx]);
+      if (Number.isFinite(n) && r[idx] !== null && r[idx] !== '') {
+        if (n < min) min = n;
+        if (n > max) max = n;
+      }
+    }
+    if (Number.isFinite(min)) m[c] = { min, max };
+  }
+  return m;
+});
+function plainHeat(c: string, v: any) {
+  if (!heatOn.value) return {};
+  const r = plainColRanges.value[c];
+  if (!r) return {};
+  const n = Number(v);
+  if (!Number.isFinite(n) || v === null || v === '') return {};
+  const span = r.max - r.min || 1;
+  const t = Math.max(0, Math.min(1, (n - r.min) / span));
+  return { background: `rgba(37, 99, 235, ${(0.06 + t * 0.34).toFixed(3)})` };
+}
+
+/** 导出 Excel（SpreadsheetML，单表；透视导出全部行 + 合计行） */
+function exportXls() {
+  const rows: any[][] = [];
+  if (variant.value === 'table') {
+    rows.push(['#', ...tableCols.value]);
+    filteredRows.value.forEach((r, ri) => {
+      rows.push([ri + 1, ...tableCols.value.map((c) => r[columns.value.indexOf(c)])]);
+    });
+  } else {
+    const metricHead = (v: PivotValueCfg) => `${v.field}·${aggLabelOf(v.agg)}`;
+    const noCol = !result.value.colKeys.length;
+    const head: any[] = [bucket.rows.join(' / ') || '全部'];
+    result.value.colKeys.forEach((ck) =>
+      bucket.values.forEach((v) => head.push(`${ck} · ${metricHead(v)}`)),
+    );
+    if (noCol) bucket.values.forEach((v) => head.push(metricHead(v)));
+    if (showTotalCol.value) bucket.values.forEach((v) => head.push(`合计 · ${metricHead(v)}`));
+    rows.push(head);
+    result.value.rowKeys.forEach((rk) => {
+      const row: any[] = [rk];
+      result.value.colKeys.forEach((ck) =>
+        bucket.values.forEach((_, vi) => row.push(result.value.cells[rk]?.[ck]?.[vi] ?? 0)),
+      );
+      if (noCol) bucket.values.forEach((_, vi) => row.push(result.value.rowTotals[rk]?.[vi] ?? 0));
+      if (showTotalCol.value) {
+        bucket.values.forEach((_, vi) => row.push(result.value.rowTotals[rk]?.[vi] ?? 0));
+      }
+      rows.push(row);
+    });
+    const tr: any[] = ['合计'];
+    if (!noCol) {
+      result.value.colKeys.forEach((ck) =>
+        bucket.values.forEach((_, vi) => tr.push(result.value.colTotals?.[ck]?.[vi] ?? 0)),
+      );
+    } else {
+      bucket.values.forEach((_, vi) => tr.push(result.value.grandTotals?.[vi] ?? 0));
+    }
+    if (showTotalCol.value) {
+      bucket.values.forEach((_, vi) => tr.push(result.value.grandTotals?.[vi] ?? 0));
+    }
+    rows.push(tr);
+  }
+  const body = rows
+    .map((r) => {
+      const cells = r
+        .map((v) => {
+          const isNum = typeof v === 'number' && Number.isFinite(v);
+          return isNum
+            ? `<Cell><Data ss:Type="Number">${v}</Data></Cell>`
+            : `<Cell><Data ss:Type="String">${xmlEsc(v)}</Data></Cell>`;
+        })
+        .join('');
+      return `<Row>${cells}</Row>`;
+    })
+    .join('');
+  const sheetName = xmlEsc((name.value || 'report').slice(0, 28));
+  const xml =
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<?mso-application progid="Excel.Sheet"?>' +
+    '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">' +
+    `<Worksheet ss:Name="${sheetName}"><Table>${body}</Table></Worksheet></Workbook>`;
+  downloadBlob(xml, `${name.value || 'report'}.xls`, 'application/vnd.ms-excel');
+  ElMessage.success(`已导出 Excel（${rows.length} 行）`);
+}
+
 
 // 普通表分页数据
 const plainRows = computed(() => {
@@ -888,6 +1000,16 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <!-- 普通表工具条 -->
+        <div
+          v-if="variant === 'table'"
+          class="flex items-center gap-3 rounded-lg border bg-white px-2 py-1 text-[11px] dark:border-gray-700 dark:bg-gray-900"
+        >
+          <el-checkbox v-model="heatOn" size="small">数值热力</el-checkbox>
+          <el-button class="ml-auto" size="small" text @click="exportCsv">导出 CSV</el-button>
+          <el-button size="small" text @click="exportXls">导出 Excel</el-button>
+        </div>
+
         <!-- 普通表预览 -->
         <div
           v-if="variant === 'table'"
@@ -907,7 +1029,12 @@ onBeforeUnmount(() => {
                 <td class="border px-2 py-1 text-gray-400">
                   {{ (page - 1) * pageSize + ri + 1 }}
                 </td>
-                <td v-for="c in tableCols" :key="c" class="border px-2 py-1">
+                <td
+                  v-for="c in tableCols"
+                  :key="c"
+                  class="border px-2 py-1"
+                  :style="plainHeat(c, r[columns.indexOf(c)])"
+                >
                   {{ fmtCell(r[columns.indexOf(c)]) }}
                 </td>
               </tr>
@@ -933,6 +1060,7 @@ onBeforeUnmount(() => {
             </el-radio-button>
           </el-radio-group>
           <el-button class="ml-auto" size="small" text @click="exportCsv">导出 CSV</el-button>
+          <el-button size="small" text @click="exportXls">导出 Excel</el-button>
         </div>
 
         <!-- 图表视图：CSS 条形 -->
@@ -1026,8 +1154,8 @@ onBeforeUnmount(() => {
                       v-for="(v, vi) in pivotMetrics"
                       :key="ck + '-' + vi"
                       class="border px-2 py-1 text-right"
-                    >
                       :style="heatStyle(result.cells[rk]?.[ck]?.[vi])"
+                    >
                       {{ fmtNum(result.cells[rk]?.[ck]?.[vi] ?? 0) }}
                       <span v-if="showPct" class="ml-1 text-gray-400">
                         ({{ pctOf(result.cells[rk]?.[ck]?.[vi] ?? 0, vi) }})
