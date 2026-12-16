@@ -4,7 +4,7 @@
  *  - 文档（?id=）/ 编辑页草稿（?seed=1）：用 PPTist 放映组件真实渲染
  *  - 模板（?templateId=）：模板里存的是「结构」（每页标题/文字），渲染成结构预览卡
  */
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 
 import { useRoute, useRouter } from 'vue-router';
 
@@ -37,6 +37,17 @@ const genDocId = ref<number | null>(null);
 const docContent = ref('');
 const docFileUrl = ref('');
 const docExt = ref('');
+const isPdf = computed(() => {
+  if (String(docExt.value || '').toLowerCase() === 'pdf') return true;
+  return /\.pdf(\?|$)/i.test(String(docFileUrl.value || ''));
+});
+const fileKindLabel = computed(() => {
+  const k = String(docExt.value || '').toLowerCase();
+  if (k === 'pdf') return 'PDF 文档';
+  if (k === 'docx' || k === 'doc' || k === 'word') return 'Word 文档';
+  if (k === 'xlsx' || k === 'xls' || k === 'excel') return 'Excel 表格';
+  return '文档文件';
+});
 
 function parseSlides(v: any): any[] {
   if (!v) return [];
@@ -77,13 +88,8 @@ async function boot() {
         loading.value = false;
         return;
       }
-      if (_k && _k !== 'pptx') {
-        docFileUrl.value = String(doc?.file_url || '');
-        docExt.value = _k;
-        mode.value = 'file';
-        loading.value = false;
-        return;
-      }
+      docFileUrl.value = String(doc?.file_url || '');
+      docExt.value = _k || 'file';
     } catch {
       // ignore
     }
@@ -108,6 +114,12 @@ async function boot() {
       slideError.value = e?.message || '图片预览不可用';
     } finally {
       slideLoading.value = false;
+    }
+    // Word / PDF / Excel：同样走逐页图片预览；转不出来就退回文件方式
+    if (docFileUrl.value) {
+      mode.value = 'file';
+      loading.value = false;
+      return;
     }
     mode.value = 'struct';
     loading.value = false;
@@ -253,12 +265,12 @@ onMounted(boot);
         真实页面预览（{{ slideImgs.length }} 页 · 由模板文件转换，首次生成需几秒）
       </span>
       <span v-else-if="mode === 'md'" class="text-xs text-gray-400">Markdown 文档</span>
-    <span v-else-if="mode === 'file'" class="text-xs text-gray-400">文档文件</span>
+    <span v-else-if="mode === 'file'" class="text-xs text-gray-400">{{ fileKindLabel }}</span>
     <span v-else class="text-xs text-gray-400">
         模板结构预览（{{ structSlides.length }} 页{{ structSize ? ' · ' + structSize : '' }}）
         · {{ slideError ? '图片预览不可用（' + slideError + '）' : '生成时会按这个页数和结构填充内容' }}
       </span>
-      <span v-if="genDocId" class="text-xs text-emerald-600">{{ mode === 'md' ? 'AI 生成 · 可直接下载 .md' : mode === 'file' ? 'AI 生成 · 可打开原文件' : 'AI 生成 · 可直接下载 pptx' }}</span>
+      <span v-if="genDocId" class="text-xs text-emerald-600">{{ mode === 'md' ? 'AI 生成 · 可直接下载 .md' : mode === 'file' ? 'AI 生成 · 可打开原文件' : mode === 'images' && docExt && docExt !== 'pptx' ? 'AI 生成 · 可下载原文件' : 'AI 生成 · 可直接下载 pptx' }}</span>
       <el-button
         v-if="genDocId"
         class="ml-auto"
@@ -266,7 +278,7 @@ onMounted(boot);
         type="success"
         @click="downloadGen"
       >
-        {{ mode === 'md' ? '下载 .md' : mode === 'file' ? '打开文件' : '下载 PPT' }}
+        {{ mode === 'md' ? '下载 .md' : mode === 'file' || (mode === 'images' && docExt && docExt !== 'pptx') ? '打开文件' : '下载 PPT' }}
       </el-button>
       <a
         v-else-if="tplFileUrl"
@@ -329,9 +341,13 @@ onMounted(boot);
       </div>
     </div>
 
-    <!-- 其他文件（Word / PDF / Excel） -->
+    <!-- PDF：浏览器自带阅读器 -->
+    <div v-else-if="mode === 'file' && isPdf" class="min-h-0 flex-1">
+      <iframe :src="docFileUrl" class="h-full w-full" style="border: none" />
+    </div>
+    <!-- 其他文件（Word / Excel 等转不出来时） -->
     <div v-else-if="mode === 'file'" class="min-h-0 flex-1 flex flex-col items-center justify-center gap-3 text-sm text-gray-500">
-      <div>这是一份 {{ docExt || '文件' }} 产物，暂不支持在线预览</div>
+      <div>这是一份 {{ docExt || '文件' }} 文件，暂不支持在线预览</div>
       <a v-if="docFileUrl" :href="docFileUrl" target="_blank" class="text-blue-600 hover:underline">下载 / 打开文件</a>
     </div>
 
