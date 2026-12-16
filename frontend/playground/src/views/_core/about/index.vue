@@ -2,7 +2,12 @@
 /**
  * 关于 —— 本项目自己的信息页（不引入任何第三方（Vben）品牌信息）
  */
-import { computed } from 'vue';
+import { computed, onMounted, ref } from 'vue';
+
+import { MdPreview } from 'md-editor-v3';
+import 'md-editor-v3/lib/style.css';
+
+import { bizApi } from '#/api/biz';
 
 import { useAppConfig } from '@vben/hooks';
 
@@ -25,6 +30,23 @@ const modules = [
   { icon: '🤖', name: 'AI 助手', desc: '多供应商接入、模型切换、对话与配置' },
   { icon: '⚙️', name: '系统管理', desc: '用户 / 角色 / 菜单 / 部门，权限细到按钮' },
 ];
+
+const aboutMd = ref('');
+const aboutMeta = ref<{ source?: string; updateTime?: string }>({});
+
+async function loadAbout() {
+  try {
+    const res: any = await bizApi.siteContent('about');
+    aboutMd.value = res?.content || '';
+    aboutMeta.value = { source: res?.source, updateTime: res?.updateTime };
+  } catch {
+    aboutMd.value = '';
+  }
+}
+
+onMounted(() => {
+  loadAbout();
+});
 </script>
 
 <template>
@@ -43,6 +65,23 @@ const modules = [
       <div class="ml-auto flex gap-2">
         <el-tag size="small" type="success">运行中</el-tag>
         <el-tag size="small" type="info">自托管</el-tag>
+      </div>
+    </div>
+
+    <!-- AI 整理的关于（来自 GitHub README，每周五 22:00 自动同步） -->
+    <div
+      v-if="aboutMd"
+      class="mt-3 overflow-hidden rounded-xl border bg-white dark:border-gray-700 dark:bg-gray-900"
+    >
+      <div class="flex flex-wrap items-center gap-2 border-b px-4 py-2 dark:border-gray-700">
+        <span class="text-sm font-medium">项目介绍（GitHub README 整理）</span>
+        <el-tag size="small" type="success">自动同步</el-tag>
+        <span class="ml-auto text-xs text-gray-400">
+          {{ aboutMeta.updateTime ? `更新于 ${aboutMeta.updateTime}` : '' }}
+        </span>
+      </div>
+      <div class="p-4">
+        <MdPreview :id="'about-md'" :model-value="aboutMd" />
       </div>
     </div>
 

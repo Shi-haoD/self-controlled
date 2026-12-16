@@ -41,6 +41,7 @@ from app.models.biz import (
     BizIssue,
     BizLearn,
     BizMaintain,
+    BizSiteContent,
     BizPlan,
     BizProject,
     BizPptTemplate,
@@ -1377,6 +1378,24 @@ def dept_users(
             }
             for u in rows
         ]
+    )
+
+
+@router.get("/biz/site-content/{key}", tags=["Biz"], summary="读取站点动态内容（学习中心概览 / 关于）")
+def get_site_content(
+    key: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = db.query(BizSiteContent).filter(BizSiteContent.key == key).first()
+    return success_response(
+        data={
+            "key": key,
+            "title": row.title if row else "",
+            "content": row.content if row else "",
+            "source": row.source if row else "",
+            "updateTime": row.update_time.strftime("%Y-%m-%d %H:%M") if (row and row.update_time) else "",
+        }
     )
 
 

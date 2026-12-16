@@ -666,3 +666,14 @@ CREATE TABLE IF NOT EXISTS biz_leave_quota (
     update_time TIMESTAMP DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_leave_quota_user_year ON biz_leave_quota (username, year);
+
+-- 站点动态内容（学习中心概览 / 关于页，由 AI 定时任务同步写入）
+CREATE TABLE IF NOT EXISTS biz_site_content (
+    id SERIAL PRIMARY KEY,
+    key VARCHAR(64) NOT NULL UNIQUE,
+    title VARCHAR(200),
+    content TEXT,
+    source VARCHAR(64),
+    update_time TIMESTAMP DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_site_content_key ON biz_site_content (key);

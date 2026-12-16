@@ -22,6 +22,11 @@ export const bizApi = {
 
   options: () => requestClient.get<Record<string, string[]>>('/biz/options'),
 
+  siteContent: (key: string) =>
+    requestClient.get<{ key: string; title: string; content: string; source: string; updateTime: string }>(
+      `/biz/site-content/${key}`,
+    ),
+
   statsWork: (params: Record<string, any>) =>
     requestClient.get<any>('/biz/stats/work', { params }),
   statsOverview: () => requestClient.get<any>('/biz/stats/overview'),

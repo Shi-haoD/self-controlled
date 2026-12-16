@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.core.deps import get_current_user, get_db
 from app.core.perms import require_perm
 from app.models.base import Base
-from app.models.biz import BizDaily, BizLedger, BizPlan, BizProject
+from app.models.biz import BizDaily, BizLedger, BizPlan, BizProject, BizSiteContent, BizLearn
 from app.models.notification import SysMessage
 from app.models.user import User
 from app.utils.response import fail_response, success_response
@@ -164,6 +164,28 @@ ACTIONS = [
         "label": "年度计划未完成提醒",
         "desc": "汇总当年未完成的计划条数并提醒",
         "fields": [
+            {"key": "notify", "label": "发系统消息", "type": "switch", "default": True},
+        ],
+    },
+    {
+        "value": "ai_learn_sync",
+        "label": "AI 同步学习中心概览",
+        "desc": "抓取 GitHub 上的 README 与 SKILL 参考文档，交给 AI 更新「学习中心概览」并写一条学习资料",
+        "fields": [
+            {"key": "repo", "label": "GitHub 仓库", "type": "text", "default": "Shi-haoD/self-controlled"},
+            {"key": "branch", "label": "分支", "type": "text", "default": "main"},
+            {"key": "providerId", "label": "模型服务商ID", "type": "number", "default": 0},
+            {"key": "notify", "label": "发系统消息", "type": "switch", "default": True},
+        ],
+    },
+    {
+        "value": "ai_about_sync",
+        "label": "AI 同步 GitHub README / 关于页",
+        "desc": "抓取 GitHub README，交给 AI 整理成项目「关于」页内容",
+        "fields": [
+            {"key": "repo", "label": "GitHub 仓库", "type": "text", "default": "Shi-haoD/self-controlled"},
+            {"key": "branch", "label": "分支", "type": "text", "default": "main"},
+            {"key": "providerId", "label": "模型服务商ID", "type": "number", "default": 0},
             {"key": "notify", "label": "发系统消息", "type": "switch", "default": True},
         ],
     },
@@ -545,6 +567,117 @@ def act_plan_remind(db: Session, job: BizAutoJob, day: date) -> Dict[str, Any]:
     return {"status": "成功", "message": msg}
 
 
+def _gh_fetch(repo: str, branch: str, path: str) -> str:
+    """从 GitHub raw 抓一个文本文件，失败返回空串"""
+    import httpx
+
+    url = f"https://raw.githubusercontent.com/{repo}/{branch}/{path}"
+    try:
+        with httpx.Client(timeout=25, follow_redirects=True) as client:
+            r = client.get(url)
+            if r.status_code == 200:
+                return r.text or ""
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _site_set(db: Session, key: str, title: str, content: str, source: str = "ai") -> None:
+    row = db.query(BizSiteContent).filter(BizSiteContent.key == key).first()
+    if row is None:
+        db.add(BizSiteContent(key=key, title=title, content=content, source=source))
+    else:
+        row.title = title
+        row.content = content
+        row.source = source
+    db.commit()
+
+
+def act_ai_learn_sync(db: Session, job: BizAutoJob, day: date) -> Dict[str, Any]:
+    """AI 更新「学习中心概览」+ 写一条学习资料（每周五自动跑）"""
+    cfg = _json(job.action_config)
+    repo = (cfg.get("repo") or "Shi-haoD/self-controlled").strip()
+    branch = (cfg.get("branch") or "main").strip()
+    pid = int(cfg.get("providerId") or 0)
+
+    try:
+        from sqlalchemy import text as _text
+
+        tables = db.execute(
+            _text("select count(*) from information_schema.tables where table_schema='public'")
+        ).scalar()
+    except Exception:  # noqa: BLE001
+        tables = 0
+    learns = db.query(BizLearn).order_by(BizLearn.id.desc()).limit(30).all()
+    learn_titles = "、".join((x.title or "") for x in learns[:20])
+    readme = _gh_fetch(repo, branch, "README.md")[:4000]
+    skill = _gh_fetch(repo, branch, "skills/self-controlled/SKILL.md")[:4000]
+    old = db.query(BizSiteContent).filter(BizSiteContent.key == "learn_overview").first()
+    old_text = (old.content or "")[:2500] if old else ""
+
+    prompt = (
+        "你是项目文档维护助手。根据下面的事实，撰写一份「学习中心概览」Markdown 文档（800-1200 字，中文）。\n"
+        "结构要求：\n"
+        "## 这个项目是什么\n## 核心模块（按业务列 4-6 条）\n## 数据模型（重点表与约定）\n## 技术栈\n## 模块地图（前端页面 / 后端路由 / 关键脚本）\n"
+        "硬性要求：只写事实，不要编造不存在的功能；数字用事实里的；不要复述整个 README，要提炼成「导航型」概览；"
+        "如果已有旧概览，请在其基础上增量更新（合并新信息），不要推倒重写。\n\n"
+        f"【事实】数据表 {tables} 张；学习资料 {len(learns)} 篇：{learn_titles}\n"
+        f"【README 摘录】\n{readme}\n\n【SKILL.md 摘录】\n{skill}\n\n【旧概览】\n{old_text or '（暂无旧概览）'}"
+    )
+    text = _ai_chat(db, prompt, pid)
+    if not text:
+        return {"status": "失败", "message": "AI 未返回内容（检查模型配置）"}
+
+    _site_set(db, "learn_overview", "学习中心概览", text, "ai")
+
+    doc_title = "项目概览（每周自动同步）"
+    row = db.query(BizLearn).filter(BizLearn.title == doc_title).first()
+    if row is None:
+        db.add(
+            BizLearn(
+                category="项目",
+                title=doc_title,
+                level="入门",
+                tags="项目概览,自动同步",
+                summary=(text[:120] if text else ""),
+                content=text,
+                is_pinned=0,
+                sort_order=0,
+            )
+        )
+    else:
+        row.content = text
+        row.summary = text[:120]
+    db.commit()
+
+    if cfg.get("notify", True):
+        _notify(db, "学习中心概览已更新", f"AI 已同步学习中心概览与学习资料（{len(text)} 字）")
+    return {"status": "成功", "message": f"AI 已更新学习中心概览（{len(text)} 字）并写入学习资料「{doc_title}」"}
+
+
+def act_ai_about_sync(db: Session, job: BizAutoJob, day: date) -> Dict[str, Any]:
+    """拉取 GitHub README，AI 整理成项目「关于」页内容"""
+    cfg = _json(job.action_config)
+    repo = (cfg.get("repo") or "Shi-haoD/self-controlled").strip()
+    branch = (cfg.get("branch") or "main").strip()
+    pid = int(cfg.get("providerId") or 0)
+    readme = _gh_fetch(repo, branch, "README.md")
+    if not readme.strip():
+        return {"status": "失败", "message": f"抓取 GitHub README 失败（{repo}@{branch}）"}
+    prompt = (
+        "你是项目介绍页文案助手。根据下面的 README 内容，写一份项目「关于」页 Markdown（500-800 字，中文）。\n"
+        "结构：## 这个项目是什么（2-3 句）\n## 能做什么（5-8 条要点）\n## 技术栈\n## 怎么开始（精简 3-5 步）\n## 安全性说明（如有）\n"
+        "硬性要求：只写 README 里有的内容，不要编造；用第二人称「你拿它来做什么」的口吻；不要贴大段代码；不要出现真实 IP/密码/密钥（如有请替换为占位符）。\n\n"
+        f"【README】\n{readme[:6000]}"
+    )
+    text = _ai_chat(db, prompt, pid)
+    if not text:
+        return {"status": "失败", "message": "AI 未返回内容（检查模型配置）"}
+    _site_set(db, "about", "关于", text, "github")
+    if cfg.get("notify", True):
+        _notify(db, "关于页已同步", f"已根据 GitHub README 更新关于页（{len(text)} 字）")
+    return {"status": "成功", "message": f"已根据 GitHub README 更新关于页（{len(text)} 字）"}
+
 ACTIONS_IMPL: Dict[str, Callable[[Session, BizAutoJob, date], Dict[str, Any]]] = {
     "rest_fill": act_rest_fill,
     "daily_summary": act_daily_summary,
@@ -553,6 +686,8 @@ ACTIONS_IMPL: Dict[str, Callable[[Session, BizAutoJob, date], Dict[str, Any]]] =
     "plan_remind": act_plan_remind,
     "ai_daily_digest": act_ai_daily_digest,
     "ai_weekly_digest": act_ai_weekly_digest,
+    "ai_learn_sync": act_ai_learn_sync,
+    "ai_about_sync": act_ai_about_sync,
 }
 
 

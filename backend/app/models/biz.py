@@ -457,3 +457,17 @@ class BizAiTask(Base):
     create_time = Column(DateTime, index=True, comment="创建时间")
     finish_time = Column(DateTime, comment="结束时间")
     duration_ms = Column(Integer, comment="耗时毫秒")
+
+
+
+class BizSiteContent(Base):
+    """站点动态内容：学习中心概览 / 关于页（AI 定时同步写入，也允许手工改）"""
+
+    __tablename__ = "biz_site_content"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    key = Column(String(64), unique=True, index=True, nullable=False, comment="内容键：learn_overview / about")
+    title = Column(String(200), comment="标题")
+    content = Column(Text, comment="Markdown 正文")
+    source = Column(String(64), comment="来源：ai / github / manual")
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)

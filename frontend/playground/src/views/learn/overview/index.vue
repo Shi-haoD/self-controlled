@@ -3,9 +3,32 @@
  * 学习中心 —— 本项目概览
  * 面向「想快速看懂这个项目怎么搭的」读者：结构、技术栈、数据流、数据库、目录约定。
  */
+import { onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 
+import { MdPreview } from 'md-editor-v3';
+import 'md-editor-v3/lib/style.css';
+
+import { bizApi } from '#/api/biz';
+
 const router = useRouter();
+
+const overviewMd = ref('');
+const overviewMeta = ref<{ updateTime?: string }>({});
+
+async function loadOverview() {
+  try {
+    const res: any = await bizApi.siteContent('learn_overview');
+    overviewMd.value = res?.content || '';
+    overviewMeta.value = { updateTime: res?.updateTime };
+  } catch {
+    overviewMd.value = '';
+  }
+}
+
+onMounted(() => {
+  loadOverview();
+});
 
 const stats = [
   { k: '47', v: '张数据表', hint: 'PostgreSQL 16' },
@@ -235,6 +258,23 @@ function gotoDocs() {
       <div class="mt-4 flex flex-wrap gap-2">
         <el-button size="small" type="primary" @click="gotoDocs">看技术文档 →</el-button>
         <el-button size="small" @click="router.push('/learn/docs')">关键代码</el-button>
+      </div>
+    </div>
+
+    <!-- AI 同步的学习中心概览（每周五 22:00 自动更新） -->
+    <div
+      v-if="overviewMd"
+      class="overflow-hidden rounded-xl border bg-white shadow-sm dark:border-gray-700 dark:bg-gray-900"
+    >
+      <div class="flex flex-wrap items-center gap-2 border-b px-4 py-2 dark:border-gray-700">
+        <span class="text-sm font-medium">学习中心概览（AI 自动维护）</span>
+        <el-tag size="small" type="success">每周五 22:00 同步</el-tag>
+        <span class="ml-auto text-xs text-gray-400">
+          {{ overviewMeta.updateTime ? `更新于 ${overviewMeta.updateTime}` : '' }}
+        </span>
+      </div>
+      <div class="p-4">
+        <MdPreview :id="'overview-md'" :model-value="overviewMd" />
       </div>
     </div>
 
