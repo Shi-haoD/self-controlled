@@ -10,13 +10,14 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import time
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Body, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query, Request
 from sqlalchemy import inspect as sa_inspect, text
 from sqlalchemy.orm import Session
 
@@ -547,3 +548,104 @@ async def skill_check(current_user: User = Depends(get_current_user)):
             "checkedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
     )
+
+
+# ---------------------------------------------------------------- MCP 协议端点（给 octop 专家等外部 MCP 客户端用）
+MCP_KEY = os.environ.get("SC_MCP_KEY", "").strip()
+
+
+def _mcp_schema(tool: Dict[str, Any]) -> Dict[str, Any]:
+    props: Dict[str, Any] = {}
+    req: List[str] = []
+    for a in tool.get("args") or []:
+        props[a["name"]] = {
+            "type": "number" if a.get("type") == "number" else "string",
+            "description": a.get("desc") or "",
+        }
+        if a.get("required"):
+            req.append(a["name"])
+    return {
+        "name": tool["name"],
+        "description": ("%s：%s" % (tool.get("title") or tool["name"], tool.get("desc") or "")).strip(),
+        "inputSchema": {"type": "object", "properties": props, "required": req},
+    }
+
+
+def _mcp_auth(db: Session, request: Request) -> Optional[User]:
+    key = (request.headers.get("x-mcp-key") or "").strip()
+    if not key:
+        auth = (request.headers.get("authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            key = auth[7:].strip()
+    if not MCP_KEY or key != MCP_KEY:
+        return None
+    return db.query(User).order_by(User.id).first()
+
+
+@router.post("/ai-tools/mcp", summary="MCP 服务端（streamable HTTP / JSON-RPC 2.0）")
+async def mcp_rpc(request: Request, db: Session = Depends(get_db)):
+    from fastapi.responses import JSONResponse
+
+    user = _mcp_auth(db, request)
+    if not user:
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, status_code=200)
+    reqs = body if isinstance(body, list) else [body]
+    out: List[Dict[str, Any]] = []
+    for r in reqs:
+        if not isinstance(r, dict):
+            continue
+        mid = r.get("id")
+        method = str(r.get("method") or "")
+        params = r.get("params") or {}
+        if method == "initialize":
+            out.append({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "protocolVersion": params.get("protocolVersion") or "2025-03-26",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "self-controlled", "version": "2.0.0"},
+                },
+            })
+        elif method.startswith("notifications/"):
+            continue
+        elif method == "ping":
+            out.append({"jsonrpc": "2.0", "id": mid, "result": {}})
+        elif method == "tools/list":
+            out.append({"jsonrpc": "2.0", "id": mid, "result": {"tools": [_mcp_schema(t) for t in TOOLS]}})
+        elif method == "tools/call":
+            name = str(params.get("name") or "").strip()
+            args = params.get("arguments") or {}
+            if not isinstance(args, dict):
+                args = {}
+            started = time.time()
+            if name not in DISPATCH:
+                out.append({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "未知工具：%s" % name}], "isError": True}})
+                continue
+            try:
+                data = DISPATCH[name](db, user, args)
+                ms = int((time.time() - started) * 1000)
+                _audit(db, user, name, args, True, ms)
+                text = json.dumps(data, ensure_ascii=False, default=str)
+                out.append({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text[:60000]}], "isError": False}})
+            except PermissionError as e:
+                db.rollback()
+                ms = int((time.time() - started) * 1000)
+                _audit(db, user, name, args, False, ms, str(e))
+                out.append({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": str(e)}], "isError": True}})
+            except Exception as e:  # noqa: BLE001
+                db.rollback()
+                ms = int((time.time() - started) * 1000)
+                msg = "%s: %s" % (type(e).__name__, e)
+                _audit(db, user, name, args, False, ms, msg)
+                out.append({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": msg}], "isError": True}})
+        else:
+            out.append({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "Method not found"}})
+    if not out:
+        return JSONResponse({}, status_code=202)
+    payload: Any = out[0] if isinstance(body, dict) else out
+    return JSONResponse(payload)

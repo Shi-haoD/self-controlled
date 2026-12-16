@@ -657,6 +657,7 @@ async function openHistory(it: any) {
     try {
       const d: any = await pptApi.octopTask(tid);
       pptSteps.value = d?.steps || pptSteps.value;
+      if (d?.prompt) pptPrompt.value = String(d.prompt);
       pptRunning.value = String(d?.status || '') === 'running';
       const out = d?.output || {};
       const md = String(out.markdown || '');
@@ -1032,6 +1033,8 @@ onBeforeUnmount(() => {
   if (nowTimer) clearInterval(nowTimer);
 });
 const pptSteps = ref<any[]>([]);
+const pptPrompt = ref('');
+const promptOpen = ref(false);
 const pptTaskId = ref('');
 const pptDocId = ref<number | null>(null);
 const pptPages = ref<string[]>([]);
@@ -1112,6 +1115,7 @@ async function pollPpt() {
     const d = await pptApi.octopTask(pptTaskId.value);
     if (!pptStartAt.value && d?.startedAt) pptStartAt.value = Number(d.startedAt);
     pptSteps.value = d?.steps || [];
+    if (d?.prompt) pptPrompt.value = String(d.prompt);
     if (['done', 'failed', 'error'].includes(String(d?.status))) {
       clearInterval(pptTimer);
       pptTimer = null;
@@ -1201,7 +1205,7 @@ async function startOctopReport() {
   try {
     const r: any = await pptApi.octopReport({
       title: `${typeLabel.value} ${start.value} ~ ${end.value}`,
-      reportKind: type.value === 'weekly' ? 'weekly' : type.value === 'monthly' ? 'monthly' : 'yearly',
+      reportKind: type.value,
       year: Number((end.value || '').slice(0, 4)) || new Date().getFullYear(),
       period: `${start.value} ~ ${end.value}`,
       datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
@@ -1732,6 +1736,16 @@ onMounted(async () => {
             <div class="ml-auto text-[11px] text-gray-400">
               {{ pptTaskId ? '任务 ' + pptTaskId : '尚未开始' }}
             </div>
+          </div>
+          <div v-if="pptPrompt" class="border-b px-3 py-2 dark:border-gray-700">
+            <div class="flex items-center gap-2">
+              <span class="text-[11px] font-medium text-gray-600 dark:text-gray-300">发给专家的提示词</span>
+              <span class="text-[11px] text-gray-400">{{ pptPrompt.length }} 字</span>
+              <button class="ml-auto text-[11px] text-primary hover:underline" @click="promptOpen = !promptOpen">
+                {{ promptOpen ? '收起' : '展开查看全文' }}
+              </button>
+            </div>
+            <pre v-if="promptOpen" class="mt-1 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded bg-gray-50 p-2 text-[11px] leading-5 text-gray-600 dark:bg-gray-800 dark:text-gray-300">{{ pptPrompt }}</pre>
           </div>
           <div class="space-y-1 p-2">
             <div v-for="(s, i) in pptSteps" :key="i" class="flex items-start gap-2 rounded px-1.5 py-1 text-[11px] leading-5">

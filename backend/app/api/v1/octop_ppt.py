@@ -224,6 +224,33 @@ def ensure_agent(expert_id: str) -> Dict[str, Any]:
     raise RuntimeError("新建 expert agent 失败：%s" % str(created)[:120])
 
 
+
+PROMPT_KIND_CN = {
+    "weekly": "周报",
+    "monthly": "月报",
+    "yearly": "年终总结",
+    "述职": "述职报告",
+    "ppt_octop": "述职 PPT（octop 专家）",
+}
+
+
+def _prompt_lib(key: str) -> str:
+    """读「提示词管理」里用户改过的提示词（没改过则用内置默认，与 /report/prompts 同一份）。"""
+    try:
+        from app.api.v1.prompt import get_prompt_text
+        dbp = SessionLocal()
+        try:
+            return (get_prompt_text(dbp, key) or "").strip()
+        finally:
+            dbp.close()
+    except Exception:  # noqa: BLE001
+        try:
+            from app.api.v1.ai_task import DEFAULT_PROMPTS
+            return (DEFAULT_PROMPTS.get(key) or "").strip()
+        except Exception:  # noqa: BLE001
+            return ""
+
+
 def BUILD_FALLBACK_PROMPT(pages: int, work: str, has_tpl: bool, data_hint: str, output_hint: str, extra: str) -> str:
     from app.api.v1.ai_task import DEFAULT_PROMPTS
 
@@ -991,17 +1018,40 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             except Exception:  # noqa: BLE001
                 dims = ""
 
-        # 提示词只给「用户自己的要求 + 数据 + 模板 + 产物位置」，不再塞任何版式/结构规则
+        # 提示词：优先读「提示词管理 → 述职 PPT（octop 专家）」（用户改过就用用户的），
+        # 再拼上本次的 数据 / 模板 / 产物位置 / MCP 说明
         parts: List[str] = []
-        if extra:
-            parts.append(extra)
-        parts.append("数据：inbox/data.md —— 真实工作记录，数字必须原样使用，不许编造。")
-        if dims:
-            parts.append("数据维度：" + dims)
-        if tpl_path:
+        _lib = _prompt_lib("ppt_octop")
+        _tpl_desc = f"inbox/{os.path.basename(tpl_path)}" if tpl_path else "无模板（自行设计版式）"
+        if _lib:
+            parts.append(
+                _lib.replace("{work}", str(work))
+                .replace("{template}", _tpl_desc)
+                .replace("{data_hint}", "inbox/data.md（摘要）+ 可调 MCP 工具查真实数据库")
+                .replace("{pages}", "按模板页数；没有模板就 15-22 页")
+                .replace("{extra}", extra or "无")
+            )
+        else:
+            if extra:
+                parts.append(extra)
+            parts.append("数据：inbox/data.md —— 真实工作记录，数字必须原样使用，不许编造。")
+            if dims:
+                parts.append("数据维度：" + dims)
+            if tpl_path:
+                parts.append(f"模板：inbox/{os.path.basename(tpl_path)} —— 沿用它的版式与配色。")
+        if extra and "{extra}" not in (_lib or ""):
+            parts.append("补充要求：" + extra)
+        if tpl_path and "{template}" not in (_lib or ""):
             parts.append(f"模板：inbox/{os.path.basename(tpl_path)} —— 沿用它的版式与配色。")
-        parts.append(f"产物：{work}/outbox/result.pptx（写完只回一行 DONE）。")
+        parts.append(
+            "你已接入 self-controlled MCP 服务（工具：project_overview / list_tables / describe_table / "
+            "list_datasets / preview_dataset / report_history / query_readonly / api_routes）。"
+            "需要核对明细数据时请直接调用 MCP 工具查真实数据库，不要只依赖 data.md，也不要编造数字。"
+        )
         prompt = "\n\n".join(parts)
+        if "outbox/result.pptx" not in prompt:
+            prompt += f"\n\n产物：{work}/outbox/result.pptx（写完只回一行 DONE）。"
+        t["prompt"] = prompt
 
         year = int(body.get("year") or time.localtime().tm_year)
         author = "本人"
@@ -1337,15 +1387,37 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
             except Exception as _te2:  # noqa: BLE001
                 _step(tid, "投放模板", "warn", str(_te2)[:100])
 
-        prompt = (
-            f"请以「{expert}」的专业身份，基于 inbox/data.md 里的真实工作数据，"
-            f"写一份 {period or (str(year) + ' 年')} 的"
-            f"{('月度' if kind == 'monthly' else '周度' if kind == 'weekly' else '年度')}工作总结报告。\n"
-            "要求：Markdown 输出；结构 4-6 段（本月/本周期概览、项目进展、关键问题、数据洞察、下阶段计划）；"
-            "所有数字必须来自 data.md，不要编造；每段先用一句话给结论再给依据；总长 800-1500 字。"
-            + _tpl_note2 + "\n"
-            f"写完后把全文保存到 outbox/report.md。{('补充要求：' + extra) if extra else ''}"
-        )
+        _pkind = str(body.get("reportKind") or body.get("kind") or "monthly")
+        _period_txt = period or (str(year) + " 年")
+        _lib2 = _prompt_lib(_pkind)
+        try:
+            _tpl_name2 = os.path.basename(_dst2) if _tpl_note2 else "无"
+        except Exception:  # noqa: BLE001
+            _tpl_name2 = "无"
+        if _lib2:
+            prompt = _lib2
+            if extra:
+                prompt += "\n\n补充要求：" + extra
+            prompt += (
+                "\n\n数据：inbox/data.md —— 真实工作记录，数字必须原样使用，不许编造。"
+                "\n你已接入 self-controlled MCP 服务（工具：project_overview / list_tables / describe_table / "
+                "list_datasets / preview_dataset / report_history / query_readonly / api_routes），"
+                "需要明细数据请直接调用 MCP 工具查询真实数据库。"
+                "\n交付：Markdown 全文写到 outbox/report.md。"
+            )
+        else:
+            prompt = (
+                f"请以「{expert}」的专业身份，基于 inbox/data.md 里的真实工作数据，"
+                f"写一份 {_period_txt} 的{PROMPT_KIND_CN.get(_pkind, '工作总结报告')}。\n"
+                "要求：Markdown 输出；所有数字必须来自 data.md 或 MCP 查询，不要编造；"
+                "每段先用一句话给结论再给依据。"
+                + _tpl_note2 + "\n"
+                f"写完后把全文保存到 outbox/report.md。{('补充要求：' + extra) if extra else ''}"
+            )
+        if _tpl_note2 and _tpl_note2 not in prompt:
+            prompt += _tpl_note2
+        prompt = prompt.replace("{period}", _period_txt).replace("{template}", _tpl_name2)
+        t["prompt"] = prompt
         io.open(os.path.join(inbox, "task.md"), "w", encoding="utf-8").write(prompt)
 
         _mdl = str(body.get("model") or "").strip()
