@@ -20,6 +20,15 @@ const routes: RouteRecordRaw[] = [
         },
       },
       {
+        name: 'AiAgentCenter',
+        path: '/ai/agent',
+        component: () => import('#/views/ai/agent/index.vue'),
+        meta: {
+          icon: 'lucide:activity',
+          title: 'AI 运行中心',
+        },
+      },
+      {
         name: 'AiMyKey',
         path: '/ai/mykey',
         component: () => import('#/views/ai/mykey/index.vue'),

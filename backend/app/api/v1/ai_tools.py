@@ -18,12 +18,15 @@ from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Depends, Query, Request
-from sqlalchemy import inspect as sa_inspect, text
+from sqlalchemy import Date, DateTime, Text, and_, cast, inspect as sa_inspect, or_, text
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import require_perm
-from app.models.biz import BizAiTask
+from app.models.ai import AiKnowledgeDoc
+from app.models.biz import BizAiTask, BizIssue, SysDictItem
+from app.models.host import ManagedHost
+from app.models.system import SystemMonitorSample, SystemMonitorSetting
 from app.models.user import User
 from app.utils.response import fail_response, success_response
 
@@ -133,9 +136,80 @@ TOOLS: List[Dict[str, Any]] = [
         "kind": "disabled",
         "example": {"lines": 50},
     },
+    {
+        "name": "list_issues",
+        "title": "问题列表",
+        "desc": "查看问题 / Bug 台账（最多 20 条，按最新优先）。",
+        "kind": "read",
+        "args": [{"name": "limit", "type": "number", "desc": "条数，默认 10，最大 20"}],
+        "example": {"limit": 10},
+    },
+    {
+        "name": "search_knowledge",
+        "title": "搜索知识库",
+        "desc": "按可见范围检索知识库文档，返回摘要与 citations。",
+        "kind": "read",
+        "args": [
+            {"name": "query", "type": "string", "required": True, "desc": "关键词"},
+            {"name": "limit", "type": "number", "desc": "条数，默认 5，最大 5"},
+        ],
+        "example": {"query": "发布 流程", "limit": 3},
+    },
+    {
+        "name": "get_knowledge_doc",
+        "title": "读取知识文档",
+        "desc": "按 ID 读取当前用户可见且启用的知识库文档。",
+        "kind": "read",
+        "args": [{"name": "doc_id", "type": "integer", "required": True, "desc": "文档 ID"}],
+        "example": {"doc_id": 1},
+    },
+    {
+        "name": "list_hosts",
+        "title": "主机清单",
+        "desc": "查看受管主机（仅管理员；绝不返回密码、密钥等敏感字段）。",
+        "kind": "read",
+        "args": [],
+        "example": {},
+    },
+    {
+        "name": "host_monitor_status",
+        "title": "主机监控状态",
+        "desc": "查看最新服务器监控采样与采样设置（仅管理员）。",
+        "kind": "read",
+        "args": [],
+        "example": {},
+    },
+    {
+        "name": "create_issue",
+        "title": "创建问题",
+        "desc": "创建一条问题 / Bug 记录。需在对话中人工批准，写入后可回滚。",
+        "kind": "write",
+        "write": True,
+        "args": [
+            {"name": "title", "type": "string", "required": True, "desc": "问题标题"},
+            {"name": "category", "type": "string", "desc": "类别（默认 功能）"},
+            {"name": "severity", "type": "string", "desc": "严重度（默认 一般）"},
+            {"name": "project", "type": "string", "desc": "所属项目"},
+            {"name": "remark", "type": "string", "desc": "备注"},
+        ],
+        "example": {"title": "测试问题", "project": "示例项目"},
+    },
+    {
+        "name": "update_issue_status",
+        "title": "更新问题状态",
+        "desc": "更新一个问题 / Bug 的状态。需在对话中人工批准，写入后可回滚。",
+        "kind": "write",
+        "write": True,
+        "args": [
+            {"name": "issue_id", "type": "integer", "required": True, "desc": "问题 ID"},
+            {"name": "status", "type": "string", "required": True, "desc": "新状态"},
+        ],
+        "example": {"issue_id": 1, "status": "处理中"},
+    },
 ]
 
 TOOL_MAP = {t["name"]: t for t in TOOLS}
+WRITE_TOOL_NAMES = ("create_issue", "update_issue_status")
 
 
 # ---------------------------------------------------------------- 审计
@@ -357,6 +431,351 @@ def _overview(db: Session) -> Dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------- P1/P2 只读 / 写工具
+def _as_int(value: Any, default: int, low: int, high: int) -> int:
+    try:
+        n = int(value) if value is not None and value != "" else default
+    except (TypeError, ValueError):
+        n = default
+    return min(max(n, low), high)
+
+
+def _fmt_dt(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, date):
+        return value.isoformat()
+    return value
+
+
+def knowledge_visibility_condition(user: User, db: Session):
+    """知识库 SQL 级可见范围：管理员全见；其余 team/本人 private/同 role。"""
+    from app.core.perms import is_superuser
+
+    if is_superuser(user, db):
+        return None
+    clauses = [
+        AiKnowledgeDoc.visibility == "team",
+        and_(AiKnowledgeDoc.visibility == "private", AiKnowledgeDoc.owner_id == user.id),
+    ]
+    if getattr(user, "role_id", None) is not None:
+        clauses.append(
+            and_(AiKnowledgeDoc.visibility == "role", AiKnowledgeDoc.role_id == user.role_id)
+        )
+    return or_(*clauses)
+
+
+def _doc_tags(value: Any) -> List[str]:
+    if isinstance(value, list):
+        return [str(x) for x in value if x is not None]
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed if x is not None]
+        except Exception:  # noqa: BLE001
+            pass
+    return []
+
+
+def _doc_citation(doc: AiKnowledgeDoc) -> Dict[str, Any]:
+    return {"docId": doc.id, "title": doc.title, "source": doc.source or ""}
+
+
+def _list_issues(db: Session, a: Dict[str, Any]) -> Dict[str, Any]:
+    lim = _as_int(a.get("limit"), 10, 1, 20)
+    rows = db.query(BizIssue).order_by(BizIssue.id.desc()).limit(lim).all()
+    items = [
+        {
+            "id": r.id,
+            "title": r.title,
+            "category": r.category,
+            "severity": r.severity,
+            "status": r.status,
+            "project": r.project,
+            "reporter": r.reporter,
+            "assignee": r.assignee,
+            "foundDate": _fmt_dt(r.found_date),
+            "fixDate": _fmt_dt(r.fix_date),
+        }
+        for r in rows
+    ]
+    return {"items": items, "count": len(items)}
+
+
+def _search_knowledge(db: Session, user: User, a: Dict[str, Any]) -> Dict[str, Any]:
+    q = str(a.get("query") or "").strip()
+    if not q:
+        raise ValueError("query 不能为空")
+    lim = _as_int(a.get("limit"), 5, 1, 5)
+    query = db.query(AiKnowledgeDoc).filter(AiKnowledgeDoc.enabled.is_(True))
+    cond = knowledge_visibility_condition(user, db)
+    if cond is not None:
+        query = query.filter(cond)
+    like = "%" + q + "%"
+    rows = (
+        query.filter(
+            or_(
+                AiKnowledgeDoc.title.ilike(like),
+                AiKnowledgeDoc.source.ilike(like),
+                AiKnowledgeDoc.content.ilike(like),
+                cast(AiKnowledgeDoc.tags, Text).ilike(like),
+            )
+        )
+        .order_by(AiKnowledgeDoc.id.desc())
+        .limit(lim)
+        .all()
+    )
+    items = [
+        {
+            "docId": d.id,
+            "title": d.title,
+            "source": d.source or "",
+            "tags": _doc_tags(d.tags),
+            "preview": (d.content or "")[:300],
+        }
+        for d in rows
+    ]
+    return {"items": items, "citations": [_doc_citation(d) for d in rows]}
+
+
+def _get_knowledge_doc(db: Session, user: User, a: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        doc_id = int(a.get("doc_id"))
+    except (TypeError, ValueError):
+        raise ValueError("doc_id 必须是整数")
+    query = db.query(AiKnowledgeDoc).filter(AiKnowledgeDoc.id == doc_id, AiKnowledgeDoc.enabled.is_(True))
+    cond = knowledge_visibility_condition(user, db)
+    if cond is not None:
+        query = query.filter(cond)
+    d = query.first()
+    if not d:
+        raise ValueError("知识文档不存在或不可见")
+    return {
+        "docId": d.id,
+        "id": d.id,
+        "title": d.title,
+        "source": d.source or "",
+        "tags": _doc_tags(d.tags),
+        "content": d.content or "",
+        "citations": [_doc_citation(d)],
+    }
+
+
+def _list_hosts(db: Session, user: User) -> Dict[str, Any]:
+    from app.core.perms import is_superuser
+
+    if not is_superuser(user, db):
+        raise PermissionError("仅管理员可以查看主机清单")
+    rows = db.query(ManagedHost).order_by(ManagedHost.id.asc()).all()
+    items = [
+        {
+            "id": h.id,
+            "name": h.name,
+            "host": h.host,
+            "port": h.port,
+            "username": h.username,
+            "os_type": h.os_type,
+            "enabled": h.enabled,
+            "last_status": h.last_status,
+            "last_check_at": _fmt_dt(h.last_check_at),
+            "last_message": h.last_message,
+            "remark": h.remark,
+        }
+        for h in rows
+    ]
+    return {"items": items, "count": len(items)}
+
+
+def _host_monitor_status(db: Session, user: User) -> Dict[str, Any]:
+    from app.core.perms import is_superuser
+
+    if not is_superuser(user, db):
+        raise PermissionError("仅管理员可以查看主机监控状态")
+    sample = db.query(SystemMonitorSample).order_by(SystemMonitorSample.id.desc()).first()
+    try:
+        from app.api.v1.monitor import _load_settings
+
+        interval, retention = _load_settings(db)
+    except Exception:  # noqa: BLE001
+        interval, retention = 60, 7
+        for row in db.query(SystemMonitorSetting).all():
+            if row.key == "interval":
+                try:
+                    interval = int(row.value)
+                except Exception:  # noqa: BLE001
+                    pass
+            elif row.key == "retention_days":
+                try:
+                    retention = int(row.value)
+                except Exception:  # noqa: BLE001
+                    pass
+    if not sample:
+        return {"latest": None, "settings": {"intervalMinutes": interval, "retentionDays": retention}}
+    top = sample.top_json if isinstance(sample.top_json, list) else []
+    return {
+        "latest": {
+            "id": sample.id,
+            "ts": _fmt_dt(sample.ts),
+            "cpu": sample.cpu,
+            "memUsed": sample.mem_used,
+            "memTotal": sample.mem_total,
+            "swapUsed": sample.swap_used,
+            "swapTotal": sample.swap_total,
+            "load1": sample.load1,
+            "load5": sample.load5,
+            "load15": sample.load15,
+            "netUp": sample.net_up,
+            "netDown": sample.net_down,
+            "diskRead": sample.disk_read,
+            "diskWrite": sample.disk_write,
+            "diskUsed": sample.disk_used,
+            "diskTotal": sample.disk_total,
+            "top": top[:8],
+        },
+        "settings": {"intervalMinutes": interval, "retentionDays": retention},
+    }
+
+
+def _issue_statuses(db: Session) -> List[str]:
+    fallback = ["待处理", "处理中", "已解决", "已关闭", "重复"]
+    vals: List[str] = []
+    try:
+        rows = db.query(SysDictItem).filter(SysDictItem.dict_code == "issue_status").all()
+        for r in rows:
+            for v in (r.label, r.value):
+                if v and str(v) not in vals:
+                    vals.append(str(v))
+    except Exception:  # noqa: BLE001
+        pass
+    for v in fallback:
+        if v not in vals:
+            vals.append(v)
+    return vals
+
+
+_ISSUE_SNAPSHOT_FIELDS = (
+    "id", "title", "category", "severity", "status", "project", "reporter",
+    "assignee", "found_date", "fix_date", "root_cause", "measure", "effect",
+    "target", "remark", "create_time", "update_time",
+)
+
+
+def _issue_snapshot(issue: BizIssue) -> Dict[str, Any]:
+    """问题全部可回滚字段的 JSON 安全快照（日期用 ISO 文本参与比较）。"""
+    snap: Dict[str, Any] = {}
+    for col in _ISSUE_SNAPSHOT_FIELDS:
+        value = getattr(issue, col, None)
+        if isinstance(value, (datetime, date)):
+            value = value.isoformat()
+        snap[col] = value
+    return snap
+
+
+def _issue_snapshot_matches(issue: BizIssue, snapshot: Any) -> bool:
+    """逐字段核对快照；兼容早先只保存 status 的旧审批记录。"""
+    if not isinstance(snapshot, dict):
+        return False
+    current = _issue_snapshot(issue)
+    for col, expected in snapshot.items():
+        if col not in current or current[col] != expected:
+            return False
+    return True
+
+
+def _restore_issue_snapshot(issue: BizIssue, snapshot: Dict[str, Any]) -> None:
+    """按 JSON 快照恢复可回滚字段（含 update_time），供审批撤销使用。
+
+    若不恢复 update_time，SQLAlchemy 的 onupdate 会把它推进；这样先撤销
+    update、再撤销更早的 create 时，create 的 after 快照会因时间戳变化而被
+    冲突保护拒绝，导致栈式回滚无法完成。调用方须先确认当前行仍等于 after。
+    """
+    for col in _ISSUE_SNAPSHOT_FIELDS:
+        if col == "id" or col not in snapshot:
+            continue
+        value: Any = snapshot[col]
+        coltype = BizIssue.__table__.columns[col].type
+        if isinstance(coltype, DateTime) and isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        elif isinstance(coltype, Date) and isinstance(value, str):
+            value = date.fromisoformat(value)
+        setattr(issue, col, value)
+
+
+def _create_issue(db: Session, user: User, a: Dict[str, Any]) -> Dict[str, Any]:
+    title = str(a.get("title") or "").strip()
+    if not title:
+        raise ValueError("title 不能为空")
+    if len(title) > 200:
+        raise ValueError("title 过长（最多 200 字符）")
+    category = str(a.get("category") or "功能").strip() or "功能"
+    severity = str(a.get("severity") or "一般").strip() or "一般"
+    project = str(a.get("project") or "").strip() or None
+    remark = str(a.get("remark") or "").strip() or None
+    reporter = (
+        getattr(user, "real_name", None)
+        or getattr(user, "name", None)
+        or getattr(user, "username", None)
+        or ""
+    )
+    issue = BizIssue(
+        title=title,
+        category=category,
+        severity=severity,
+        status="待处理",
+        project=project,
+        reporter=reporter,
+        found_date=date.today(),
+        remark=remark,
+    )
+    db.add(issue)
+    db.flush()
+    db.refresh(issue)
+    after = _issue_snapshot(issue)
+    return {
+        "targetType": "issue",
+        "targetId": issue.id,
+        "before": None,
+        "after": after,
+        "issue": {
+            "id": issue.id, "title": issue.title, "category": issue.category,
+            "severity": issue.severity, "status": issue.status,
+            "project": issue.project, "reporter": issue.reporter,
+            "remark": issue.remark, "foundDate": _fmt_dt(issue.found_date),
+        },
+        "message": "已创建问题 #%s：%s" % (issue.id, issue.title),
+    }
+
+
+def _update_issue_status(db: Session, user: User, a: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        issue_id = int(a.get("issue_id"))
+    except (TypeError, ValueError):
+        raise ValueError("issue_id 必须是整数")
+    status = str(a.get("status") or "").strip()
+    if not status:
+        raise ValueError("status 不能为空")
+    issue = db.query(BizIssue).filter(BizIssue.id == issue_id).first()
+    if not issue:
+        raise ValueError("问题不存在：%s" % issue_id)
+    if status not in _issue_statuses(db):
+        raise ValueError("非法的问题状态：%s" % status)
+    old = issue.status
+    before = _issue_snapshot(issue)
+    issue.status = status
+    db.flush()
+    db.refresh(issue)
+    after = _issue_snapshot(issue)
+    return {
+        "targetType": "issue",
+        "targetId": issue.id,
+        "before": before,
+        "after": after,
+        "issue": {"id": issue.id, "title": issue.title, "status": issue.status},
+        "message": "问题 #%s 的状态已从「%s」改为「%s」" % (issue.id, old, issue.status),
+    }
+
+
 DISPATCH = {
     "project_overview": lambda db, user, a: _overview(db),
     "list_tables": lambda db, user, a: {"count": 0, "items": _tables(db)},
@@ -372,6 +791,13 @@ DISPATCH = {
     "tail_logs": lambda db, user, a: (_ for _ in ()).throw(
         PermissionError("容器日志需要在宿主机读取：用 MCP 客户端，配置 SC_SSH_HOST / SC_ALLOW_LOGS=1。")
     ),
+    "list_issues": lambda db, user, a: _list_issues(db, a),
+    "search_knowledge": lambda db, user, a: _search_knowledge(db, user, a),
+    "get_knowledge_doc": lambda db, user, a: _get_knowledge_doc(db, user, a),
+    "list_hosts": lambda db, user, a: _list_hosts(db, user),
+    "host_monitor_status": lambda db, user, a: _host_monitor_status(db, user),
+    "create_issue": lambda db, user, a: _create_issue(db, user, a),
+    "update_issue_status": lambda db, user, a: _update_issue_status(db, user, a),
 }
 
 
@@ -408,6 +834,8 @@ async def mcp_call(
         return fail_response(message="args 必须是对象", code=4000)
     if name not in DISPATCH:
         return fail_response(message="未知工具：%s" % name, code=4004)
+    if name in WRITE_TOOL_NAMES:
+        return fail_response(message="写工具必须经 AI 对话内人工审批执行", code=4003)
     started = time.time()
     try:
         data = DISPATCH[name](db, current_user, args)
@@ -629,6 +1057,9 @@ async def mcp_rpc(request: Request, db: Session = Depends(get_db)):
             started = time.time()
             if name not in DISPATCH:
                 out.append({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "未知工具：%s" % name}], "isError": True}})
+                continue
+            if name in WRITE_TOOL_NAMES:
+                out.append({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "写工具必须经 AI 对话内人工审批执行"}], "isError": True}})
                 continue
             try:
                 data = DISPATCH[name](db, user, args)

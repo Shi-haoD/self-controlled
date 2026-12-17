@@ -27,13 +27,25 @@ from app.models.plan import AnnualPlan, WorkProblem
 from app.models.notification import SysMessage, WorkTask
 from app.models.report import ReportTemplate
 from app.models.ai import (
+    AiApprovalLease,
+    AiApproval,
     AiConfig,
     AiConversation,
+    AiEvalAttempt,
+    AiEvalCase,
+    AiKnowledgeDoc,
     AiMessage,
     AiProvider,
     AiRun,
+    AiRunLease,
     AiRunStep,
+    AiSchedule,
+    AiScheduleRun,
+    AiSkill,
+    AiSkillVersion,
+    AiTeam,
     AiUsage,
+    AiWriteAction,
 )
 from app.models.biz import (
     BizDaily,

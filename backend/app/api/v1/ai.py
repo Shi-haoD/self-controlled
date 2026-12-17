@@ -23,8 +23,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
-from app.core.perms import require_perm
-from app.models.ai import AiConfig, AiConversation, AiMessage, AiProvider, AiRun, AiRunStep, AiUsage
+from app.core.perms import is_superuser, require_perm
+from app.models.ai import AiApproval, AiApprovalLease, AiConfig, AiConversation, AiMessage, AiProvider, AiRun, AiRunStep, AiUsage, AiWriteAction
 from app.models.user import User
 from app.utils.response import fail_response, success_response
 
@@ -611,6 +611,24 @@ async def _agent_chat_stream(
 
     model = body.get("model") or provider.model or cfg.model
 
+    skill = None
+    skill_id_input = body.get("skillId")
+    if skill_id_input not in (None, "", 0, "0"):
+        from app.models.ai import AiSkill
+
+        try:
+            skill_pk = int(skill_id_input)
+        except (TypeError, ValueError):
+            return fail_response(message="技能不存在或不可用", code=4004)
+        skill = db.get(AiSkill, skill_pk)
+        visible_skill = skill is not None and (
+            bool(skill.builtin)
+            or skill.owner_id == current_user.id
+            or is_superuser(current_user, db)
+        )
+        if not visible_skill or not skill.enabled:
+            return fail_response(message="技能不存在或不可用", code=4004)
+
     # 已有会话以 DB 历史为准；新会话（或 conversationId 无效）才用客户端 history。
     existing_conv = None
     requested_conv_id = body.get("conversationId")
@@ -648,6 +666,13 @@ async def _agent_chat_stream(
     payload = _build_payload(cfg, provider, messages, body.get("overrides"), True)
     payload["model"] = model
     user_content = messages[-1]["content"]
+    skill_allowed = list(skill.allowed_tools or []) if skill is not None else None
+    skill_instructions = skill.instructions if skill is not None else None
+    skill_meta = (
+        {"id": skill.id, "title": skill.title, "code": skill.code, "version": skill.version}
+        if skill is not None
+        else None
+    )
 
     async def event_generator():
         started = time.time()
@@ -663,6 +688,9 @@ async def _agent_chat_stream(
                 provider_id=provider_id,
                 provider_name=provider_name,
                 started=started,
+                extra_instructions=skill_instructions,
+                allowed_tool_names=skill_allowed,
+                skill_meta=skill_meta,
             ):
                 yield ai_agent.sse_event(event)
         except Exception as exc:  # noqa: BLE001
@@ -981,6 +1009,16 @@ def get_conversation(
         for step in all_steps:
             steps_by_run.setdefault(step.run_id, []).append(step)
 
+    from app.api.v1.ai_control import approval_dict
+    from app.services.ai_agent import extract_citations
+
+    approvals = (
+        db.query(AiApproval)
+        .filter(AiApproval.conversation_id == conv.id)
+        .order_by(AiApproval.id)
+        .all()
+    )
+    approval_by_step = {a.step_id: a.id for a in approvals if a.step_id is not None}
     messages_out: List[Dict[str, Any]] = []
     for m in msgs:
         item: Dict[str, Any] = {
@@ -988,6 +1026,7 @@ def get_conversation(
             "role": m.role,
             "content": m.content,
             "tokens": m.tokens,
+            "runId": None,
             "createTime": m.create_time.strftime("%H:%M:%S")
             if m.create_time
             else None,
@@ -995,6 +1034,7 @@ def get_conversation(
         if m.role == "assistant":
             run = run_by_message.get(m.id)
             if run is not None:
+                item["runId"] = run.id
                 item["steps"] = [
                     {
                         "id": s.id,
@@ -1005,6 +1045,8 @@ def get_conversation(
                         "ok": bool(s.ok),
                         "error": s.error,
                         "durationMs": int(s.duration_ms or 0),
+                        "citations": extract_citations(s.result),
+                        "approvalId": approval_by_step.get(s.id),
                     }
                     for s in steps_by_run.get(run.id, [])
                 ]
@@ -1022,6 +1064,7 @@ def get_conversation(
             "title": conv.title,
             "model": conv.model,
             "messages": messages_out,
+            "approvals": [approval_dict(a) for a in approvals],
         }
     )
 
@@ -1078,6 +1121,37 @@ def delete_conversation(
         return fail_response(message="会话正在生成回复，请先停止生成后再删除", code=409)
     run_ids = [row[0] for row in db.query(AiRun.id).filter(AiRun.conversation_id == conv.id).all()]
     if run_ids:
+        approval_ids = [
+            row[0]
+            for row in db.query(AiApproval.id).filter(AiApproval.conversation_id == conv.id).all()
+        ]
+        if approval_ids:
+            # 写操作/已执行审批是业务审计记录，删除会话不能把它们一起抹掉。
+            has_write_action = (
+                db.query(AiWriteAction.id)
+                .filter(AiWriteAction.approval_id.in_(approval_ids))
+                .first()
+                is not None
+            )
+            has_final_approval = (
+                db.query(AiApproval.id)
+                .filter(
+                    AiApproval.id.in_(approval_ids),
+                    AiApproval.status.in_(("executed", "rolled_back")),
+                )
+                .first()
+                is not None
+            )
+            if has_write_action or has_final_approval:
+                db.rollback()
+                return fail_response(
+                    message="该会话包含审批写记录不可删，请保留审计记录",
+                    code=409,
+                )
+            db.query(AiApprovalLease).filter(
+                AiApprovalLease.approval_id.in_(approval_ids)
+            ).delete(synchronize_session=False)
+            db.query(AiApproval).filter(AiApproval.id.in_(approval_ids)).delete(synchronize_session=False)
         db.query(AiRunStep).filter(AiRunStep.run_id.in_(run_ids)).delete(synchronize_session=False)
     db.query(AiRun).filter(AiRun.conversation_id == conv.id).delete(synchronize_session=False)
     db.query(AiMessage).filter(AiMessage.conversation_id == conv.id).delete(synchronize_session=False)

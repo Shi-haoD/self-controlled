@@ -1,0 +1,368 @@
+import { requestClient } from '#/api/request';
+
+/** 统一的列表信封（P1/P2 新接口除 /ai/agent/tools 外均使用）。 */
+export interface AiListResult<T> {
+  items: T[];
+  total: number;
+}
+
+export interface AiAgentTool {
+  name: string;
+  title: string;
+  description: string;
+  write: boolean;
+  requiresSuperuser: boolean;
+}
+
+export interface AiSkill {
+  id: number;
+  code?: string;
+  title: string;
+  description?: string;
+  instructions?: string;
+  allowedTools?: string[];
+  version?: number;
+  enabled?: boolean | number;
+  builtin?: boolean;
+  ownerId?: null | number;
+  editable?: boolean;
+  shared?: boolean;
+  createTime?: string;
+  updateTime?: string;
+}
+
+export interface AiSkillVersion {
+  id: number;
+  skillId?: number;
+  version?: number;
+  title?: string;
+  description?: string;
+  instructions?: string;
+  allowedTools?: string[];
+  createTime?: string;
+  createdBy?: null | number;
+  updateTime?: string;
+}
+
+export interface AiSkillPayload {
+  title: string;
+  description?: string;
+  instructions: string;
+  allowedTools: string[];
+  code?: string;
+  shared?: boolean;
+  enabled?: boolean;
+}
+
+export interface AiKnowledge {
+  id: number;
+  ownerId?: number;
+  title: string;
+  content?: string;
+  preview?: string;
+  source?: string;
+  tags?: string[] | string;
+  visibility?: string;
+  roleId?: null | number;
+  enabled?: boolean | number;
+  editable?: boolean;
+  createTime?: string;
+  updateTime?: string;
+}
+
+export interface AiKnowledgePayload {
+  title: string;
+  content: string;
+  source?: string;
+  tags?: string[];
+  visibility?: string;
+  roleId?: null | number;
+  enabled?: boolean;
+}
+
+export interface AiRun {
+  id: number;
+  conversationId?: null | number;
+  conversationTitle?: string;
+  status?: string;
+  mode?: string;
+  model?: string;
+  createTime?: string;
+  finishTime?: string;
+  error?: string;
+  latencyMs?: number;
+  stepCount?: number;
+  toolNames?: string[];
+  inputPreview?: string;
+  assistantPreview?: string;
+}
+
+export interface AiCitation {
+  docId?: number | string;
+  title?: string;
+  source?: string;
+  [key: string]: unknown;
+}
+
+export interface AiRunStep {
+  id: number | string;
+  name: string;
+  title?: string;
+  args?: unknown;
+  result?: unknown;
+  ok?: boolean;
+  error?: string;
+  durationMs?: number;
+  citations?: AiCitation[];
+  approvalId?: null | number;
+}
+
+export interface AiRunDetail extends AiRun {
+  steps?: AiRunStep[];
+  input?: string;
+  answer?: string;
+}
+
+export interface AiRunQuery {
+  status?: string;
+  model?: string;
+  q?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  limit?: number;
+  offset?: number;
+  scope?: string;
+}
+
+export interface AiEvalCase {
+  id: number;
+  ownerId?: number;
+  name: string;
+  prompt: string;
+  expectedContains?: string;
+  requiredTools?: string[];
+  model?: string;
+  skillId?: null | number;
+  createTime?: string;
+  updateTime?: string;
+}
+
+export interface AiEvalCasePayload {
+  name: string;
+  prompt: string;
+  expectedContains?: string;
+  requiredTools?: string[];
+  model?: string;
+  skillId?: null | number;
+}
+
+export interface AiEvalAttempt {
+  id: number;
+  caseId?: number;
+  ownerId?: number;
+  runId?: null | number;
+  conversationId?: null | number;
+  status?: string;
+  passed?: boolean;
+  score?: number;
+  output?: string;
+  detail?: Record<string, any> | string | null;
+  latencyMs?: number;
+  createTime?: string;
+}
+
+export interface AiTeamMember {
+  name: string;
+  role?: string;
+  instructions?: string;
+  allowedTools?: string[];
+}
+
+export interface AiTeam {
+  id: number;
+  name: string;
+  description?: string;
+  instructions?: string;
+  members?: AiTeamMember[];
+  builtin?: boolean;
+  ownerId?: null | number;
+  editable?: boolean;
+  enabled?: boolean | number;
+  createTime?: string;
+  updateTime?: string;
+}
+
+export interface AiTeamPayload {
+  name: string;
+  description?: string;
+  instructions?: string;
+  members: AiTeamMember[];
+  enabled?: boolean;
+}
+
+export interface AiApproval {
+  id: number;
+  runId?: null | number;
+  stepId?: null | number;
+  conversationId?: null | number;
+  userId?: number;
+  toolName?: string;
+  title?: string;
+  args?: unknown;
+  summary?: string;
+  riskLevel?: string;
+  status?: string;
+  decidedBy?: null | number;
+  decidedAt?: string;
+  expiresAt?: string;
+  reason?: string;
+  result?: unknown;
+  createTime?: string;
+  updateTime?: string;
+}
+
+export type AiScheduleType = 'daily' | 'interval' | 'weekly';
+
+export interface AiSchedule {
+  id: number;
+  userId?: number;
+  name: string;
+  prompt: string;
+  skillId?: null | number;
+  model?: string;
+  providerId?: null | number;
+  scheduleType?: AiScheduleType | string;
+  config?: Record<string, any>;
+  intervalMinutes?: null | number;
+  time?: string;
+  weekday?: null | number;
+  enabled?: boolean | number;
+  notify?: boolean | number;
+  lastRunAt?: string;
+  nextRunAt?: string;
+  lastStatus?: string;
+  lastMessage?: string;
+  createTime?: string;
+  updateTime?: string;
+}
+
+export interface AiSchedulePayload {
+  name: string;
+  prompt: string;
+  scheduleType: AiScheduleType;
+  intervalMinutes?: number;
+  time?: string;
+  weekday?: number;
+  skillId?: null | number;
+  model?: string;
+  providerId?: null | number;
+  notify?: boolean;
+  enabled?: boolean;
+}
+
+export interface AiScheduleRun {
+  id: number;
+  scheduleId?: number;
+  userId?: number;
+  conversationId?: null | number;
+  runId?: null | number;
+  status?: string;
+  summary?: string;
+  error?: string;
+  createTime?: string;
+}
+
+export interface AiScheduleRunNowResult {
+  run?: AiScheduleRun | null;
+  schedule?: AiSchedule | null;
+}
+
+export interface AiApprovalQuery {
+  status?: string;
+  scope?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/** 读取会话详情扩展字段（后端 P1 新增，老返回缺省时按空处理）。 */
+export interface AiConversationApproval extends AiApproval {}
+
+export const aiPlatformApi = {
+  // 可用工具
+  getAgentTools: () => requestClient.get<AiAgentTool[]>('/ai/agent/tools'),
+
+  // 技能
+  listSkills: (params: { includeDisabled?: number | boolean; scope?: string } = {}) =>
+    requestClient.get<AiListResult<AiSkill>>('/ai/skills', { params }),
+  createSkill: (data: AiSkillPayload) =>
+    requestClient.post<AiSkill>('/ai/skills', data),
+  updateSkill: (id: number, data: Partial<AiSkillPayload>) =>
+    requestClient.put<AiSkill>(`/ai/skills/${id}`, data),
+  deleteSkill: (id: number) => requestClient.delete(`/ai/skills/${id}`),
+  listSkillVersions: (id: number) =>
+    requestClient.get<AiListResult<AiSkillVersion>>(`/ai/skills/${id}/versions`),
+
+  // 知识库
+  listKnowledge: (params: { q?: string; limit?: number; offset?: number } = {}) =>
+    requestClient.get<AiListResult<AiKnowledge>>('/ai/knowledge', { params }),
+  getKnowledge: (id: number) => requestClient.get<AiKnowledge>(`/ai/knowledge/${id}`),
+  createKnowledge: (data: AiKnowledgePayload) =>
+    requestClient.post<AiKnowledge>('/ai/knowledge', data),
+  updateKnowledge: (id: number, data: Partial<AiKnowledgePayload>) =>
+    requestClient.put<AiKnowledge>(`/ai/knowledge/${id}`, data),
+  deleteKnowledge: (id: number) => requestClient.delete(`/ai/knowledge/${id}`),
+
+  // 运行记录
+  listRuns: (params: AiRunQuery = {}) =>
+    requestClient.get<AiListResult<AiRun>>('/ai/runs', { params }),
+  getRun: (id: number) => requestClient.get<AiRunDetail>(`/ai/runs/${id}`),
+
+  // 评测
+  listEvalCases: (params: { scope?: string } = {}) =>
+    requestClient.get<AiListResult<AiEvalCase>>('/ai/eval/cases', { params }),
+  createEvalCase: (data: AiEvalCasePayload) =>
+    requestClient.post<AiEvalCase>('/ai/eval/cases', data),
+  updateEvalCase: (id: number, data: Partial<AiEvalCasePayload>) =>
+    requestClient.put<AiEvalCase>(`/ai/eval/cases/${id}`, data),
+  deleteEvalCase: (id: number) => requestClient.delete(`/ai/eval/cases/${id}`),
+  listEvalAttempts: (caseId: number) =>
+    requestClient.get<AiListResult<AiEvalAttempt>>(`/ai/eval/cases/${caseId}/attempts`),
+  runEvalCase: (caseId: number, data: { model?: string; providerId?: number } = {}) =>
+    requestClient.post<AiEvalAttempt>(`/ai/eval/cases/${caseId}/run`, data, {
+      timeout: 600_000,
+    }),
+  createEvalCaseFromRun: (
+    runId: number,
+    data: { name: string; expectedContains?: string; requiredTools?: string[] },
+  ) => requestClient.post<AiEvalCase>(`/ai/eval/cases/from-run/${runId}`, data),
+
+  // 团队
+  listTeams: () => requestClient.get<AiListResult<AiTeam>>('/ai/teams'),
+  createTeam: (data: AiTeamPayload) => requestClient.post<AiTeam>('/ai/teams', data),
+  updateTeam: (id: number, data: Partial<AiTeamPayload>) =>
+    requestClient.put<AiTeam>(`/ai/teams/${id}`, data),
+  deleteTeam: (id: number) => requestClient.delete(`/ai/teams/${id}`),
+
+  // 审批
+  listApprovals: (params: AiApprovalQuery = {}) =>
+    requestClient.get<AiListResult<AiApproval>>('/ai/approvals', { params }),
+  decideApproval: (id: number, data: { decision: 'approved' | 'rejected'; reason?: string }) =>
+    requestClient.post<AiApproval>(`/ai/approvals/${id}/decision`, data),
+  rollbackApproval: (id: number) =>
+    requestClient.post<AiApproval>(`/ai/approvals/${id}/rollback`, {}),
+
+  // 定时任务
+  listSchedules: (params: { scope?: string } = {}) =>
+    requestClient.get<AiListResult<AiSchedule>>('/ai/schedules', { params }),
+  createSchedule: (data: AiSchedulePayload) =>
+    requestClient.post<AiSchedule>('/ai/schedules', data),
+  updateSchedule: (id: number, data: Partial<AiSchedulePayload>) =>
+    requestClient.put<AiSchedule>(`/ai/schedules/${id}`, data),
+  deleteSchedule: (id: number) => requestClient.delete(`/ai/schedules/${id}`),
+  runScheduleNow: (id: number) =>
+    requestClient.post<AiScheduleRunNowResult>(`/ai/schedules/${id}/run-now`, {}, {
+      timeout: 600_000,
+    }),
+  listScheduleRuns: (id: number) =>
+    requestClient.get<AiListResult<AiScheduleRun>>(`/ai/schedules/${id}/runs`),
+};

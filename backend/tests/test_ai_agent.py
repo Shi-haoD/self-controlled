@@ -21,13 +21,25 @@ def _compile_jsonb_for_sqlite(element, compiler, **kw):
 
 from app.api.v1 import ai_tools
 from app.models.ai import (
+    AiApproval,
+    AiApprovalLease,
     AiConfig,
     AiConversation,
+    AiEvalAttempt,
+    AiEvalCase,
+    AiKnowledgeDoc,
     AiMessage,
     AiProvider,
     AiRun,
+    AiRunLease,
     AiRunStep,
+    AiSchedule,
+    AiScheduleRun,
+    AiSkill,
+    AiSkillVersion,
+    AiTeam,
     AiUsage,
+    AiWriteAction,
 )
 from app.models.ai import AiRun as AgentRun
 from app.models.base import Base
@@ -44,6 +56,9 @@ READONLY_NAMES = [
     "preview_dataset",
     "report_history",
     "api_routes",
+    "list_issues",
+    "search_knowledge",
+    "get_knowledge_doc",
 ]
 
 
@@ -82,6 +97,18 @@ def env(tmp_path, monkeypatch):
             AiUsage.__table__,
             AiRun.__table__,
             AiRunStep.__table__,
+            AiApproval.__table__,
+            AiApprovalLease.__table__,
+            AiWriteAction.__table__,
+            AiRunLease.__table__,
+            AiEvalAttempt.__table__,
+            AiEvalCase.__table__,
+            AiKnowledgeDoc.__table__,
+            AiSchedule.__table__,
+            AiScheduleRun.__table__,
+            AiSkill.__table__,
+            AiSkillVersion.__table__,
+            AiTeam.__table__,
             BizAiTask.__table__,
         ],
     )
@@ -879,6 +906,8 @@ def test_get_conversation_steps_and_delete_cleans_runs(env):
             "ok": True,
             "error": None,
             "durationMs": 12,
+            "citations": [],
+            "approvalId": None,
         },
         {
             "id": ids[4],
@@ -889,6 +918,8 @@ def test_get_conversation_steps_and_delete_cleans_runs(env):
             "ok": False,
             "error": "失败原因",
             "durationMs": 3,
+            "citations": [],
+            "approvalId": None,
         },
     ]
     old_view = messages_by_id[ids[2]]

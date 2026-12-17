@@ -11,9 +11,21 @@ import {
   type AiMessageStep,
   type AiPublicProvider,
 } from '#/api/ai';
+import {
+  aiPlatformApi,
+  type AiApproval,
+  type AiCitation,
+  type AiSkill,
+} from '#/api/ai/platform';
 
 interface ChatStep extends AiMessageStep {
   running?: boolean;
+  citations?: AiCitation[];
+  approvalId?: null | number;
+}
+
+interface ChatApproval extends AiApproval {
+  status: string;
 }
 
 interface ChatMsg {
@@ -24,6 +36,8 @@ interface ChatMsg {
   steps?: ChatStep[];
   runStatus?: string;
   runError?: string;
+  runId?: number;
+  approvals?: ChatApproval[];
 }
 
 interface ModelGroup {
@@ -65,6 +79,13 @@ const showBackToBottom = ref(false);
 const autoFollow = ref(true);
 const toolsEnabled = ref(readToolsPreference());
 const closedStepGroups = ref<Set<number>>(new Set());
+const skillId = ref<null | number>(null);
+const skills = ref<AiSkill[]>([]);
+const skillsLoading = ref(false);
+const skillsError = ref('');
+const approvalBusyIds = ref<string[]>([]);
+const approvalNow = ref(Date.now());
+let approvalClock: number | undefined;
 
 const mobileQuery =
   typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -139,7 +160,10 @@ function saveToolsPreference(value: boolean) {
   }
 }
 
-watch(toolsEnabled, (value) => saveToolsPreference(value));
+watch(toolsEnabled, (value) => {
+  saveToolsPreference(value);
+  if (value) void loadSkills();
+});
 
 function fmtTime(t?: string) {
   if (!t) return '';
@@ -278,6 +302,12 @@ function stepsSummary(steps?: ChatStep[]) {
 }
 
 function pendingText(m: ChatMsg) {
+  const waiting = m.approvals?.find(
+    (approval) => approvalDisplayStatus(approval) === 'pending',
+  );
+  if (waiting) {
+    return '等待审批：' + (waiting.title || waiting.toolName || '写操作') + '…';
+  }
   const running = m.steps?.find((step) => step.running);
   if (running) {
     return '正在执行只读工具：' + (running.title || running.name) + '…';
@@ -324,10 +354,407 @@ function normalizeSteps(raw: unknown): ChatStep[] {
           Number.isFinite(value.durationMs)
             ? value.durationMs
             : undefined,
+        citations: extractCitations(value.citations, value.result),
+        approvalId: numberOrNull(value.approvalId),
         running: false,
       };
     });
 }
+
+function numberOrNull(value: unknown): null | number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function normalizeApproval(raw: unknown): ChatApproval | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  const id = numberOrNull(value.id);
+  if (id === null) return null;
+  return {
+    id,
+    runId: numberOrNull(value.runId),
+    stepId: numberOrNull(value.stepId),
+    conversationId: numberOrNull(value.conversationId),
+    userId: numberOrNull(value.userId) ?? undefined,
+    toolName: typeof value.toolName === 'string' ? value.toolName : undefined,
+    title: typeof value.title === 'string' ? value.title : undefined,
+    args: value.args,
+    summary: typeof value.summary === 'string' ? value.summary : undefined,
+    riskLevel: typeof value.riskLevel === 'string' ? value.riskLevel : undefined,
+    status:
+      typeof value.status === 'string' && value.status ? value.status : 'pending',
+    decidedBy: numberOrNull(value.decidedBy),
+    decidedAt: typeof value.decidedAt === 'string' ? value.decidedAt : undefined,
+    expiresAt: typeof value.expiresAt === 'string' ? value.expiresAt : undefined,
+    reason: typeof value.reason === 'string' ? value.reason : undefined,
+    result: value.result,
+    createTime: typeof value.createTime === 'string' ? value.createTime : undefined,
+    updateTime: typeof value.updateTime === 'string' ? value.updateTime : undefined,
+  };
+}
+
+function normalizeApprovals(raw: unknown): ChatApproval[] {
+  if (!Array.isArray(raw)) return [];
+  const list: ChatApproval[] = [];
+  for (const item of raw) {
+    const approval = normalizeApproval(item);
+    if (approval) list.push(approval);
+  }
+  return list;
+}
+
+function normalizeCitations(raw: unknown): AiCitation[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (item): item is Record<string, unknown> =>
+        !!item && typeof item === 'object',
+    )
+    .map((item) => ({ ...item }) as AiCitation)
+    .filter(
+      (item) =>
+        item.title !== undefined ||
+        item.source !== undefined ||
+        item.docId !== undefined,
+    );
+}
+
+function extractCitations(direct: unknown, result: unknown): AiCitation[] {
+  const fromDirect = normalizeCitations(direct);
+  if (fromDirect.length) return fromDirect;
+  if (typeof result === 'string' && result.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(result);
+      if (parsed && typeof parsed === 'object') {
+        return normalizeCitations((parsed as Record<string, unknown>).citations);
+      }
+    } catch {
+      /* result 不是 JSON，不包含 citations */
+    }
+    return [];
+  }
+  if (result && typeof result === 'object') {
+    return normalizeCitations((result as Record<string, unknown>).citations);
+  }
+  return [];
+}
+
+function stepCitations(step: ChatStep): AiCitation[] {
+  if (step.citations?.length) return step.citations;
+  return extractCitations(undefined, step.result);
+}
+
+function citationTitle(citation: AiCitation) {
+  if (citation.title) return citation.title;
+  if (citation.source) return citation.source;
+  if (citation.docId !== undefined && citation.docId !== null) {
+    return '知识 #' + citation.docId;
+  }
+  return '知识片段';
+}
+
+function citationMeta(citation: AiCitation) {
+  const parts: string[] = [];
+  if (citation.source) parts.push(citation.source);
+  if (citation.docId !== undefined && citation.docId !== null) {
+    parts.push('知识 #' + citation.docId);
+  }
+  return parts.join(' · ');
+}
+
+function approvalStatusLabel(status?: string) {
+  switch ((status || 'pending').toLowerCase()) {
+    case 'approved': {
+      return '已批准';
+    }
+    case 'cancelled': {
+      return '已取消';
+    }
+    case 'executed': {
+      return '已执行';
+    }
+    case 'executing': {
+      return '执行中';
+    }
+    case 'expired': {
+      return '已过期';
+    }
+    case 'failed': {
+      return '执行失败';
+    }
+    case 'pending': {
+      return '待批准';
+    }
+    case 'rejected': {
+      return '已拒绝';
+    }
+    case 'rolled_back': {
+      return '已撤销';
+    }
+    default: {
+      return status || '待批准';
+    }
+  }
+}
+
+function approvalStatusRank(status?: string) {
+  switch ((status || 'pending').toLowerCase()) {
+    case 'approved': {
+      return 1;
+    }
+    case 'executing': {
+      return 2;
+    }
+    case 'cancelled':
+    case 'executed':
+    case 'expired':
+    case 'failed':
+    case 'rejected': {
+      return 3;
+    }
+    case 'rolled_back': {
+      return 4;
+    }
+    default: {
+      return 0;
+    }
+  }
+}
+
+function approvalTimeMs(value?: string) {
+  if (!value) return 0;
+  const parsed = new Date(value.replace(' ', 'T')).getTime();
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function approvalDisplayStatus(approval: ChatApproval) {
+  const status = (approval.status || 'pending').toLowerCase();
+  if (
+    status === 'pending' &&
+    approvalTimeMs(approval.expiresAt) > 0 &&
+    approvalTimeMs(approval.expiresAt) <= approvalNow.value
+  ) {
+    return 'expired';
+  }
+  return status;
+}
+
+function canDecideApproval(message: ChatMsg, approval: ChatApproval) {
+  const runStatus = (message.runStatus || '').toLowerCase();
+  if (runStatus === 'cancelled' || runStatus === 'error') return false;
+  return approvalDisplayStatus(approval) === 'pending';
+}
+
+function approvalCountdown(approval: ChatApproval) {
+  const expiresAt = approvalTimeMs(approval.expiresAt);
+  if (!expiresAt) return '';
+  const remaining = expiresAt - approvalNow.value;
+  if (remaining <= 0) return '已到期';
+  const seconds = Math.ceil(remaining / 1000);
+  if (seconds < 60) return seconds + ' 秒后到期';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) {
+    return minutes + ' 分 ' + (seconds % 60) + ' 秒后到期';
+  }
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return hours + ' 小时 ' + (minutes % 60) + ' 分后到期';
+  return Math.floor(hours / 24) + ' 天后到期';
+}
+
+function approvalRiskLabel(riskLevel?: string) {
+  switch ((riskLevel || '').toLowerCase()) {
+    case 'high': {
+      return '高风险';
+    }
+    case 'low': {
+      return '低风险';
+    }
+    case 'medium': {
+      return '中风险';
+    }
+    default: {
+      return riskLevel || '风险未知';
+    }
+  }
+}
+
+function approvalStatusHint(approval: ChatApproval) {
+  switch (approvalDisplayStatus(approval)) {
+    case 'approved': {
+      return '已批准，等待工具执行结果…';
+    }
+    case 'cancelled': {
+      return '审批已取消，本次写操作不会执行。';
+    }
+    case 'executed': {
+      return '工具已执行完成。';
+    }
+    case 'executing': {
+      return '工具正在执行…';
+    }
+    case 'expired': {
+      return '审批已过期，本次写操作不会执行。';
+    }
+    case 'failed': {
+      return '工具执行失败。';
+    }
+    case 'rejected': {
+      return '已拒绝，本次写操作不会执行。';
+    }
+    case 'rolled_back': {
+      return '该写操作已撤销。';
+    }
+    default: {
+      return '该工具会修改数据，确认后才会继续执行。';
+    }
+  }
+}
+
+function approvalArgsText(approval: ChatApproval) {
+  const text = prettyValue(approval.args);
+  if (!text) return '（无参数）';
+  if (text.length <= 4000) return text;
+  return text.slice(0, 4000) + '\n…（已截断）';
+}
+
+function isApprovalBusy(id: number) {
+  return approvalBusyIds.value.includes(String(id));
+}
+
+function applyApprovalPatch(id: number, patch: Partial<ChatApproval>) {
+  for (const message of messages.value) {
+    for (const approval of message.approvals || []) {
+      if (approval.id !== id) continue;
+      const next: Partial<ChatApproval> = { ...patch };
+      if (
+        next.status &&
+        approvalStatusRank(next.status) < approvalStatusRank(approval.status)
+      ) {
+        delete next.status;
+      }
+      Object.assign(approval, next);
+    }
+  }
+}
+
+async function decideChatApproval(
+  approval: ChatApproval,
+  decision: 'approved' | 'rejected',
+) {
+  if (approval.status !== 'pending' || isApprovalBusy(approval.id)) return;
+  const owner = messages.value.find((message) =>
+    (message.approvals || []).some((item) => item.id === approval.id),
+  );
+  if (owner && !canDecideApproval(owner, approval)) return;
+  if (approvalDisplayStatus(approval) === 'expired') return;
+  approvalBusyIds.value = [...approvalBusyIds.value, String(approval.id)];
+  try {
+    const saved = normalizeApproval(
+      await aiPlatformApi.decideApproval(approval.id, { decision }),
+    );
+    if (saved) applyApprovalPatch(approval.id, saved);
+    approvalNow.value = Date.now();
+    ElMessage.success(
+      decision === 'approved' ? '已批准，继续执行工具…' : '已拒绝本次操作',
+    );
+    scrollToBottom();
+  } catch (error) {
+    const message = errorMessage(error, '审批操作失败');
+    if (message.includes('过期')) {
+      applyApprovalPatch(approval.id, { status: 'expired' });
+    }
+    ElMessage.error(message);
+  } finally {
+    approvalBusyIds.value = approvalBusyIds.value.filter(
+      (id) => id !== String(approval.id),
+    );
+  }
+}
+
+function attachHistoryApprovals(
+  list: ChatMsg[],
+  approvalList: ChatApproval[],
+) {
+  if (!approvalList.length) return;
+  const byStep = new Map<string, ChatMsg>();
+  for (const message of list) {
+    if (message.role !== 'assistant') continue;
+    for (const step of message.steps || []) {
+      byStep.set(String(step.id), message);
+    }
+  }
+  for (const approval of approvalList) {
+    let target: ChatMsg | undefined;
+    if (approval.stepId !== null && approval.stepId !== undefined) {
+      target = byStep.get(String(approval.stepId));
+    }
+    if (
+      !target &&
+      approval.runId !== null &&
+      approval.runId !== undefined
+    ) {
+      target = list.find(
+        (message) =>
+          message.role === 'assistant' &&
+          message.runId !== undefined &&
+          message.runId === approval.runId,
+      );
+    }
+    if (!target) {
+      target = [...list].reverse().find((message) => message.role === 'assistant');
+    }
+    if (!target) continue;
+    if (!target.approvals) target.approvals = [];
+    if (!target.approvals.some((item) => item.id === approval.id)) {
+      target.approvals.push(approval);
+    }
+    if (approval.stepId !== null && approval.stepId !== undefined) {
+      for (const step of target.steps || []) {
+        if (String(step.id) === String(approval.stepId)) {
+          step.approvalId = approval.id;
+        }
+      }
+    }
+  }
+}
+
+async function loadSkills() {
+  if (skillsLoading.value) return;
+  skillsLoading.value = true;
+  skillsError.value = '';
+  try {
+    const response = await aiPlatformApi.listSkills({ includeDisabled: 0 });
+    const rows: AiSkill[] = Array.isArray(response)
+      ? response
+      : Array.isArray((response as { items?: AiSkill[] }).items)
+        ? (response as { items: AiSkill[] }).items
+        : [];
+    const usable = rows.filter(
+      (skill) => skill.enabled !== false && skill.enabled !== 0,
+    );
+    skills.value = usable;
+    if (
+      skillId.value !== null &&
+      !usable.some((skill) => skill.id === skillId.value)
+    ) {
+      skillId.value = null;
+    }
+  } catch (error) {
+    skillsError.value = errorMessage(error, '加载技能失败');
+  } finally {
+    skillsLoading.value = false;
+  }
+}
+
+function skillLabel(skill: AiSkill) {
+  return skill.title + (skill.version ? ' · v' + skill.version : '');
+}
+
 
 function isStepsOpen(index: number) {
   return !closedStepGroups.value.has(index);
@@ -456,19 +883,29 @@ async function selectConversation(c: AiConversation) {
   loadingConv.value = true;
   try {
     const d = await aiApi.getConversation(c.id);
+    const approvals = normalizeApprovals(
+      (d as unknown as { approvals?: unknown }).approvals,
+    );
     conversationId.value = c.id;
     const restored: ChatMsg[] = (d.messages || [])
       .filter((m) => m.role === 'user' || m.role === 'assistant')
-      .map((m) => ({
-        role: m.role as 'assistant' | 'user',
-        content: m.content || '',
-        steps: normalizeSteps(m.steps),
-        runStatus: typeof m.runStatus === 'string' ? m.runStatus : undefined,
-        runError:
-          typeof m.runError === 'string' && m.runError
-            ? m.runError
-            : undefined,
-      }));
+      .map((m) => {
+        const raw = m as unknown as Record<string, unknown>;
+        const runId = numberOrNull(raw.runId);
+        return {
+          role: m.role as 'assistant' | 'user',
+          content: m.content || '',
+          steps: normalizeSteps(m.steps),
+          runStatus: typeof m.runStatus === 'string' ? m.runStatus : undefined,
+          runError:
+            typeof m.runError === 'string' && m.runError
+              ? m.runError
+              : undefined,
+          runId: runId !== null && runId > 0 ? runId : undefined,
+          approvals: [],
+        };
+      });
+    attachHistoryApprovals(restored, approvals);
     messages.value = restored;
     closedStepGroups.value = new Set();
     mobileHistoryOpen.value = false;
@@ -549,6 +986,7 @@ async function send() {
     content: '',
     pending: true,
     steps: [],
+    approvals: [],
   });
   input.value = '';
   nextTick(resizeInput);
@@ -568,6 +1006,9 @@ async function send() {
       mode,
     };
     if (conversationId.value) payload.conversationId = conversationId.value;
+    if (mode === 'agent' && skillId.value !== null) {
+      payload.skillId = skillId.value;
+    }
 
     const resp = await fetch(apiBase + '/ai/chat/stream', {
       method: 'POST',
@@ -665,7 +1106,11 @@ async function send() {
       switch (type) {
         case 'run_start': {
           const current = messages.value[aIdx];
-          if (current) current.runStatus = 'running';
+          if (current) {
+            current.runStatus = 'running';
+            const runId = numberOrNull(obj.runId);
+            if (runId !== null && runId > 0) current.runId = runId;
+          }
           break;
         }
         case 'delta': {
@@ -708,7 +1153,52 @@ async function send() {
           step.durationMs =
             typeof obj.durationMs === 'number' ? obj.durationMs : undefined;
           if (typeof obj.error === 'string') step.error = obj.error;
+          step.citations = extractCitations(obj.citations, step.result);
           scrollToBottom();
+          break;
+        }
+        case 'approval_required': {
+          const current = messages.value[aIdx];
+          if (!current) break;
+          const approval = normalizeApproval({
+            id: obj.approvalId,
+            stepId: obj.stepId,
+            runId: obj.runId ?? current.runId,
+            conversationId: obj.conversationId ?? conversationId.value,
+            toolName: obj.name,
+            title: obj.title,
+            args: obj.args,
+            summary: obj.summary,
+            riskLevel: obj.riskLevel,
+            expiresAt: obj.expiresAt,
+            status: 'pending',
+          });
+          if (!approval) break;
+          if (!current.approvals) current.approvals = [];
+          const existing = current.approvals.find(
+            (item) => item.id === approval.id,
+          );
+          if (existing) Object.assign(existing, approval);
+          else current.approvals.push(approval);
+          const approvalStep = current.steps?.find(
+            (item) => String(item.id) === String(obj.stepId),
+          );
+          if (approvalStep) approvalStep.approvalId = approval.id;
+          approvalNow.value = Date.now();
+          scrollToBottom();
+          break;
+        }
+        case 'approval_resolved': {
+          const approvalId = numberOrNull(obj.approvalId);
+          if (
+            approvalId === null ||
+            typeof obj.status !== 'string' ||
+            !obj.status
+          ) {
+            break;
+          }
+          applyApprovalPatch(approvalId, { status: obj.status });
+          approvalNow.value = Date.now();
           break;
         }
         case 'error': {
@@ -816,6 +1306,11 @@ async function send() {
       }
       if (aborted) {
         current.runStatus = 'cancelled';
+        for (const approval of current.approvals || []) {
+          if ((approval.status || 'pending').toLowerCase() === 'pending') {
+            approval.status = 'cancelled';
+          }
+        }
         if (!current.content) current.content = '已停止生成';
       } else {
         const message = errorMessage(e);
@@ -1044,6 +1539,7 @@ watch(open, async (visible) => {
   }
   await ensureLoaded();
   if (!open.value) return;
+  if (toolsEnabled.value) void loadSkills();
   await nextTick();
   autoFollow.value = true;
   scrollToBottom(true);
@@ -1061,12 +1557,16 @@ onMounted(() => {
     isMobile.value = mobileQuery.matches;
     mobileQuery.addEventListener('change', handleMobileQueryChange);
   }
+  approvalClock = window.setInterval(() => {
+    approvalNow.value = Date.now();
+  }, 1000);
 });
 
 onBeforeUnmount(() => {
   abortCtrl.value?.abort();
   stopOverlayObserver();
   mobileQuery?.removeEventListener('change', handleMobileQueryChange);
+  if (approvalClock !== undefined) window.clearInterval(approvalClock);
 });
 </script>
 
@@ -1254,6 +1754,42 @@ onBeforeUnmount(() => {
                   />
                 </el-option-group>
               </el-select>
+
+              <el-select
+                v-if="toolsEnabled"
+                v-model="skillId"
+                size="small"
+                class="sc-ai-model-select sc-ai-skill-select"
+                placeholder="选择技能"
+                popper-class="sc-ai-assist-popper"
+                :disabled="sending || loadingConv"
+                :title="skillsError || '技能（Agent 模式）'"
+              >
+                <el-option label="不使用技能" :value="null" />
+                <el-option
+                  v-for="s in skills"
+                  :key="s.id"
+                  :label="skillLabel(s)"
+                  :value="s.id"
+                />
+                <template #empty>
+                  <div class="sc-ai-skill-empty">
+                    <template v-if="skillsLoading">正在加载技能…</template>
+                    <template v-else-if="skillsError">{{
+                      skillsError
+                    }}</template>
+                    <template v-else>暂无可用技能</template>
+                  </div>
+                </template>
+              </el-select>
+              <span
+                v-if="toolsEnabled && skillsError"
+                class="sc-ai-skill-error"
+                :title="skillsError"
+              >
+                技能加载失败
+                <button type="button" @click="loadSkills">重试</button>
+              </span>
             </div>
 
             <div class="sc-ai-toolbar-actions">
@@ -1433,9 +1969,160 @@ onBeforeUnmount(() => {
                               </div>
                             </div>
                           </details>
+
+                          <div
+                            v-if="stepCitations(s).length"
+                            class="sc-ai-citations"
+                          >
+                            <div class="sc-ai-citations-title">引用来源</div>
+                            <ul class="sc-ai-citations-list">
+                              <li
+                                v-for="(citation, ci) in stepCitations(s)"
+                                :key="String(s.id) + '-citation-' + ci"
+                                class="sc-ai-citation"
+                              >
+                                <span class="sc-ai-citation-title">
+                                  {{ citationTitle(citation) }}
+                                </span>
+                                <span
+                                  v-if="citationMeta(citation)"
+                                  class="sc-ai-citation-meta"
+                                >
+                                  {{ citationMeta(citation) }}
+                                </span>
+                              </li>
+                            </ul>
+                          </div>
                         </li>
                       </ol>
                     </div>
+                  </section>
+
+                  <section
+                    v-if="m.role === 'assistant' && m.approvals?.length"
+                    class="sc-ai-approvals"
+                    aria-label="写操作审批"
+                  >
+                    <article
+                      v-for="approval in m.approvals || []"
+                      :key="'approval-' + approval.id"
+                      class="sc-ai-approval"
+                      :class="'is-' + approvalDisplayStatus(approval)"
+                    >
+                      <div class="sc-ai-approval-head">
+                        <span class="sc-ai-approval-mark" aria-hidden="true"
+                          >!</span
+                        >
+                        <div class="sc-ai-approval-heading">
+                          <div class="sc-ai-approval-title">
+                            {{
+                              approval.title ||
+                              approval.toolName ||
+                              '写操作审批'
+                            }}
+                          </div>
+                          <div class="sc-ai-approval-sub">
+                            <span
+                              v-if="approval.toolName"
+                              class="sc-ai-approval-tool"
+                              >{{ approval.toolName }}</span
+                            >
+                            <span
+                              class="sc-ai-approval-risk"
+                              :class="
+                                'is-' +
+                                (approval.riskLevel || 'unknown').toLowerCase()
+                              "
+                              >{{ approvalRiskLabel(approval.riskLevel) }}</span
+                            >
+                          </div>
+                        </div>
+                        <span class="sc-ai-approval-status">
+                          {{
+                            approvalStatusLabel(
+                              approvalDisplayStatus(approval),
+                            )
+                          }}
+                        </span>
+                      </div>
+
+                      <p
+                        v-if="approval.summary"
+                        class="sc-ai-approval-summary"
+                      >
+                        {{ approval.summary }}
+                      </p>
+                      <p class="sc-ai-approval-hint">
+                        {{ approvalStatusHint(approval) }}
+                      </p>
+                      <details
+                        v-if="
+                          approval.args !== undefined &&
+                          approval.args !== null
+                        "
+                        class="sc-ai-approval-details"
+                      >
+                        <summary>
+                          查看调用参数（{{ approval.toolName || '工具' }}）
+                        </summary>
+                        <pre class="sc-ai-approval-args">{{
+                          approvalArgsText(approval)
+                        }}</pre>
+                      </details>
+                      <div class="sc-ai-approval-meta">
+                        <span v-if="approval.expiresAt">
+                          有效期至 {{ fmtTime(approval.expiresAt) }}
+                          <template v-if="approvalCountdown(approval)">
+                            · {{ approvalCountdown(approval) }}
+                          </template>
+                        </span>
+                        <span v-if="approval.decidedAt">
+                          审批时间 {{ fmtTime(approval.decidedAt) }}
+                        </span>
+                        <span v-if="approval.decidedBy">
+                          审批人 #{{ approval.decidedBy }}
+                        </span>
+                      </div>
+                      <div
+                        v-if="approval.reason"
+                        class="sc-ai-approval-reason"
+                      >
+                        原因：{{ approval.reason }}
+                      </div>
+                      <div
+                        v-if="
+                          canDecideApproval(m, approval)
+                        "
+                        class="sc-ai-approval-actions"
+                      >
+                        <button
+                          type="button"
+                          class="sc-ai-approval-btn is-approve"
+                          :disabled="isApprovalBusy(approval.id)"
+                          :aria-busy="
+                            isApprovalBusy(approval.id) ? 'true' : 'false'
+                          "
+                          @click="decideChatApproval(approval, 'approved')"
+                        >
+                          {{
+                            isApprovalBusy(approval.id)
+                              ? '提交中…'
+                              : '批准执行'
+                          }}
+                        </button>
+                        <button
+                          type="button"
+                          class="sc-ai-approval-btn is-reject"
+                          :disabled="isApprovalBusy(approval.id)"
+                          :aria-busy="
+                            isApprovalBusy(approval.id) ? 'true' : 'false'
+                          "
+                          @click="decideChatApproval(approval, 'rejected')"
+                        >
+                          拒绝
+                        </button>
+                      </div>
+                    </article>
                   </section>
 
                   <div
@@ -3044,6 +3731,381 @@ html.dark .sc-ai-assist-popper {
 
 .sc-ai-side-backdrop {
   display: none;
+}
+
+
+/* 技能选择（AI Agent 模式） */
+.sc-ai-toolbar-main .sc-ai-skill-select {
+  flex: 1 1 130px;
+  max-width: 280px;
+}
+
+.sc-ai-skill-empty {
+  padding: 8px 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-muted);
+  text-align: center;
+}
+
+.sc-ai-skill-error {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 4px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--sc-ai-danger-ink);
+  white-space: nowrap;
+}
+
+.sc-ai-skill-error button {
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  background: none;
+  border: 0;
+}
+
+/* 知识库引用来源 */
+.sc-ai-citations {
+  padding-top: 8px;
+  margin-top: 8px;
+  border-top: 1px dashed var(--sc-ai-border);
+}
+
+.sc-ai-citations-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sc-ai-text-muted);
+  letter-spacing: 0.02em;
+}
+
+.sc-ai-citations-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0;
+  margin: 6px 0 0;
+  list-style: none;
+}
+
+.sc-ai-citation {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: 100%;
+  padding: 5px 8px;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border);
+  border-radius: 8px;
+}
+
+.sc-ai-citation-title,
+.sc-ai-citation-meta {
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.sc-ai-citation-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sc-ai-text);
+}
+
+.sc-ai-citation-meta {
+  font-size: 11px;
+  color: var(--sc-ai-text-muted);
+}
+
+/* 写操作审批卡片 */
+.sc-ai-approvals {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.sc-ai-approval {
+  padding: 10px 12px;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 12px;
+}
+
+.sc-ai-approval.is-pending {
+  background: color-mix(in srgb, var(--sc-ai-warning) 6%, var(--sc-ai-bg));
+  border-color: color-mix(
+    in srgb,
+    var(--sc-ai-warning) 45%,
+    var(--sc-ai-border)
+  );
+}
+
+.sc-ai-approval.is-approved,
+.sc-ai-approval.is-executing {
+  border-color: color-mix(
+    in srgb,
+    var(--sc-ai-primary) 32%,
+    var(--sc-ai-border)
+  );
+}
+
+.sc-ai-approval.is-executed {
+  background: color-mix(in srgb, var(--sc-ai-success) 5%, var(--sc-ai-bg));
+  border-color: color-mix(
+    in srgb,
+    var(--sc-ai-success) 35%,
+    var(--sc-ai-border)
+  );
+}
+
+.sc-ai-approval.is-failed,
+.sc-ai-approval.is-rejected {
+  border-color: color-mix(
+    in srgb,
+    var(--sc-ai-danger) 38%,
+    var(--sc-ai-border)
+  );
+}
+
+.sc-ai-approval-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  align-items: flex-start;
+}
+
+.sc-ai-approval-mark {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  font-size: 13px;
+  font-weight: 800;
+  color: color-mix(in srgb, var(--sc-ai-warning) 70%, var(--sc-ai-text));
+  background: var(--sc-ai-warning-soft);
+  border-radius: 50%;
+}
+
+.sc-ai-approval-heading {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.sc-ai-approval-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--sc-ai-text);
+  overflow-wrap: anywhere;
+}
+
+.sc-ai-approval-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+  margin-top: 3px;
+}
+
+.sc-ai-approval-tool {
+  padding: 1px 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--sc-ai-text-muted);
+  background: var(--sc-ai-soft);
+  border-radius: 5px;
+}
+
+.sc-ai-approval-risk {
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: color-mix(in srgb, var(--sc-ai-warning) 68%, var(--sc-ai-text));
+  background: var(--sc-ai-warning-soft);
+  border-radius: 999px;
+}
+
+.sc-ai-approval-risk.is-low {
+  color: var(--sc-ai-success-ink);
+  background: var(--sc-ai-success-soft);
+}
+
+.sc-ai-approval-risk.is-high {
+  color: var(--sc-ai-danger-ink);
+  background: var(--sc-ai-danger-soft);
+}
+
+.sc-ai-approval-status {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sc-ai-text-2);
+  white-space: nowrap;
+  background: var(--sc-ai-soft);
+  border-radius: 999px;
+}
+
+.sc-ai-approval.is-pending .sc-ai-approval-status,
+.sc-ai-approval.is-executing .sc-ai-approval-status {
+  color: color-mix(in srgb, var(--sc-ai-warning) 68%, var(--sc-ai-text));
+  background: var(--sc-ai-warning-soft);
+}
+
+.sc-ai-approval.is-approved .sc-ai-approval-status {
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-primary-soft);
+}
+
+.sc-ai-approval.is-executed .sc-ai-approval-status {
+  color: var(--sc-ai-success-ink);
+  background: var(--sc-ai-success-soft);
+}
+
+.sc-ai-approval.is-failed .sc-ai-approval-status,
+.sc-ai-approval.is-rejected .sc-ai-approval-status {
+  color: var(--sc-ai-danger-ink);
+  background: var(--sc-ai-danger-soft);
+}
+
+.sc-ai-approval-summary {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--sc-ai-text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.sc-ai-approval-hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--sc-ai-text-2);
+}
+
+.sc-ai-approval-details {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.sc-ai-approval-details > summary {
+  font-weight: 500;
+  color: var(--sc-ai-text-2);
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.sc-ai-approval-details > summary:hover {
+  color: var(--sc-ai-text);
+}
+
+.sc-ai-approval-details > summary:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
+}
+
+.sc-ai-approval-args {
+  padding: 8px 10px;
+  margin: 6px 0 0;
+  max-height: 220px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--sc-ai-text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  background: var(--sc-ai-code-bg);
+  border: 1px solid var(--sc-ai-border);
+  border-radius: 8px;
+}
+
+.sc-ai-approval-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-approval-reason {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--sc-ai-text-2);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.sc-ai-approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.sc-ai-approval-btn {
+  height: 30px;
+  padding: 0 12px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--sc-ai-text);
+  cursor: pointer;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 8px;
+  transition:
+    filter 0.14s ease,
+    background 0.14s ease;
+}
+
+.sc-ai-approval-btn.is-approve {
+  color: var(--sc-ai-on-primary);
+  background: var(--sc-ai-primary);
+  border-color: var(--sc-ai-primary);
+}
+
+.sc-ai-approval-btn.is-reject {
+  color: var(--sc-ai-danger-ink);
+  background: var(--sc-ai-bg);
+  border-color: color-mix(
+    in srgb,
+    var(--sc-ai-danger) 40%,
+    var(--sc-ai-border)
+  );
+}
+
+.sc-ai-approval-btn:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+
+.sc-ai-approval-btn:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
+}
+
+.sc-ai-approval-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+@media (max-width: 760px) {
+  .sc-ai-toolbar-main {
+    flex-wrap: wrap;
+  }
+
+  .sc-ai-approval {
+    padding: 10px;
+  }
 }
 
 @media (max-width: 760px) {

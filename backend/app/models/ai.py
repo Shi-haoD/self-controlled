@@ -230,3 +230,201 @@ class AiRunStep(Base):
     duration_ms = Column(Integer, default=0)
     seq = Column(Integer, default=0, comment="本次 run 内的递增序号")
     create_time = Column(DateTime, default=datetime.now)
+
+
+# ---------------------------------------------------------------------------
+# P1 / P2：技能、知识库、评测、审批与写入回滚、团队、定时任务
+# ---------------------------------------------------------------------------
+_AI_JSON = JSON().with_variant(JSONB, "postgresql")
+
+
+class AiSkill(Base):
+    __tablename__ = "ai_skill"
+
+    id = Column(Integer, primary_key=True, index=True)
+    code = Column(String(80), nullable=False, unique=True, index=True)
+    title = Column(String(200), nullable=False)
+    description = Column(Text, default="")
+    instructions = Column(Text, default="")
+    allowed_tools = Column(_AI_JSON, default=list)
+    version = Column(Integer, default=1)
+    enabled = Column(Boolean, default=True)
+    builtin = Column(Boolean, default=False)
+    owner_id = Column(Integer, ForeignKey("sys_user.id"), nullable=True, index=True)
+    create_time = Column(DateTime, default=datetime.now)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiSkillVersion(Base):
+    __tablename__ = "ai_skill_version"
+
+    id = Column(Integer, primary_key=True, index=True)
+    skill_id = Column(Integer, ForeignKey("ai_skill.id"), nullable=False, index=True)
+    version = Column(Integer, nullable=False)
+    title = Column(String(200))
+    description = Column(Text)
+    instructions = Column(Text)
+    allowed_tools = Column(_AI_JSON, default=list)
+    created_by = Column(Integer, nullable=True)
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiKnowledgeDoc(Base):
+    __tablename__ = "ai_knowledge_doc"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(200), nullable=False)
+    source = Column(String(255), default="")
+    tags = Column(_AI_JSON, default=list)
+    visibility = Column(String(20), default="private", index=True)
+    owner_id = Column(Integer, nullable=True, index=True)
+    role_id = Column(Integer, nullable=True, index=True)
+    enabled = Column(Boolean, default=True)
+    content = Column(Text, default="")
+    create_time = Column(DateTime, default=datetime.now)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiEvalCase(Base):
+    __tablename__ = "ai_eval_case"
+
+    id = Column(Integer, primary_key=True, index=True)
+    owner_id = Column(Integer, nullable=False, index=True)
+    name = Column(String(200), nullable=False)
+    prompt = Column(Text, nullable=False)
+    expected_contains = Column(Text, nullable=True)
+    required_tools = Column(_AI_JSON, default=list)
+    model = Column(String(100), nullable=True)
+    skill_id = Column(Integer, nullable=True)
+    enabled = Column(Boolean, default=True)
+    create_time = Column(DateTime, default=datetime.now)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiEvalAttempt(Base):
+    __tablename__ = "ai_eval_attempt"
+
+    id = Column(Integer, primary_key=True, index=True)
+    case_id = Column(Integer, ForeignKey("ai_eval_case.id"), nullable=False, index=True)
+    owner_id = Column(Integer, nullable=False, index=True)
+    run_id = Column(Integer, nullable=True)
+    conversation_id = Column(Integer, nullable=True)
+    status = Column(String(20), default="error")
+    passed = Column(Boolean, default=False)
+    score = Column(Float, default=0.0)
+    output = Column(Text, default="")
+    detail = Column(_AI_JSON, default=dict)
+    latency_ms = Column(Integer, default=0)
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiApproval(Base):
+    __tablename__ = "ai_approval"
+
+    id = Column(Integer, primary_key=True, index=True)
+    run_id = Column(Integer, ForeignKey("ai_run.id"), nullable=False, index=True)
+    step_id = Column(Integer, ForeignKey("ai_run_step.id"), nullable=True, index=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    conversation_id = Column(Integer, nullable=True, index=True)
+    tool_name = Column(String(64), nullable=False)
+    args = Column(_AI_JSON, default=dict)
+    summary = Column(String(500), default="")
+    risk_level = Column(String(20), default="medium")
+    status = Column(String(20), default="pending", index=True)
+    decided_by = Column(Integer, nullable=True)
+    decided_at = Column(DateTime, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
+    reason = Column(Text, nullable=True)
+    result = Column(Text, nullable=True)
+    create_time = Column(DateTime, default=datetime.now)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiWriteAction(Base):
+    __tablename__ = "ai_write_action"
+
+    id = Column(Integer, primary_key=True, index=True)
+    approval_id = Column(Integer, ForeignKey("ai_approval.id"), nullable=False, unique=True)
+    run_id = Column(Integer, nullable=True, index=True)
+    user_id = Column(Integer, nullable=True)
+    tool_name = Column(String(64), nullable=False)
+    target_type = Column(String(30), nullable=False)
+    target_id = Column(Integer, nullable=True)
+    before_json = Column(_AI_JSON, nullable=True)
+    after_json = Column(_AI_JSON, nullable=True)
+    undone = Column(Boolean, default=False)
+    undone_at = Column(DateTime, nullable=True)
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiTeam(Base):
+    __tablename__ = "ai_team"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(200), nullable=False)
+    description = Column(Text, default="")
+    instructions = Column(Text, default="")
+    members = Column(_AI_JSON, default=list)
+    builtin = Column(Boolean, default=False)
+    enabled = Column(Boolean, default=True)
+    owner_id = Column(Integer, nullable=True, index=True)
+    create_time = Column(DateTime, default=datetime.now)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiSchedule(Base):
+    __tablename__ = "ai_schedule"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    name = Column(String(200), nullable=False)
+    prompt = Column(Text, nullable=False)
+    skill_id = Column(Integer, nullable=True)
+    model = Column(String(100), nullable=True)
+    provider_id = Column(Integer, nullable=True)
+    schedule_type = Column(String(20), default="interval")
+    config = Column(_AI_JSON, default=dict)
+    enabled = Column(Boolean, default=True)
+    notify = Column(Boolean, default=True)
+    last_run_at = Column(DateTime, nullable=True)
+    next_run_at = Column(DateTime, nullable=True, index=True)
+    last_status = Column(String(20), nullable=True)
+    last_message = Column(Text, nullable=True)
+    create_time = Column(DateTime, default=datetime.now)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiScheduleRun(Base):
+    __tablename__ = "ai_schedule_run"
+
+    id = Column(Integer, primary_key=True, index=True)
+    schedule_id = Column(Integer, ForeignKey("ai_schedule.id"), nullable=False, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    conversation_id = Column(Integer, nullable=True)
+    run_id = Column(Integer, nullable=True)
+    status = Column(String(20), default="error")
+    summary = Column(Text, default="")
+    error = Column(Text, default="")
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiApprovalLease(Base):
+    """审批执行租约：写线程领取审批时签发，最终提交必须匹配该 token。"""
+
+    __tablename__ = "ai_approval_lease"
+
+    approval_id = Column(Integer, ForeignKey("ai_approval.id"), primary_key=True)
+    token = Column(String(64), nullable=False)
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiRunLease(Base):
+    """团队运行期间持有的用户级名额（数据库主键保证多 worker 互斥）。"""
+
+    __tablename__ = "ai_run_lease"
+
+    user_id = Column(Integer, primary_key=True)
+    token = Column(String(64), nullable=False, unique=True)
+    kind = Column(String(20), default="team")
+    create_time = Column(DateTime, default=datetime.now)
+    expires_at = Column(DateTime, nullable=False, index=True)
