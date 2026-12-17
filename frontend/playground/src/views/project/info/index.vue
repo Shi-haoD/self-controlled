@@ -62,7 +62,18 @@ const saving = ref(false);
 const uploading = ref(false);
 
 /* ---------------- 项目架构行内编辑 ---------------- */
+const ARCH_PREVIEW = 3;
+const archExpanded = ref<Record<number, boolean>>({});
 const archEditId = ref<number | null>(null);
+
+function archShown(row: any): ArchItem[] {
+  const list: ArchItem[] = row.architecture || [];
+  return archExpanded.value[row.projectId] ? list : list.slice(0, ARCH_PREVIEW);
+}
+
+function toggleArch(id: number) {
+  archExpanded.value[id] = !archExpanded.value[id];
+}
 const archDraft = ref<ArchItem[]>([]);
 const archSaving = ref(false);
 
@@ -452,8 +463,8 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="h-full w-full min-w-0 overflow-y-auto p-2">
-    <div class="flex min-w-0 flex-col gap-2">
+  <div class="flex h-[calc(100vh-88px)] w-full min-w-0 flex-col gap-2 overflow-hidden p-2">
+    <div class="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
       <!-- 工具栏 -->
       <div
         class="flex flex-wrap items-center gap-2 rounded-lg border bg-white px-3.5 py-2.5 text-sm dark:border-gray-700 dark:bg-gray-900"
@@ -473,12 +484,12 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- 表格：页面纵向滚动，表格内部横向滚动，操作列吸附右侧 -->
+      <!-- 表格：固定表头、内容区滚动，操作列吸附右侧 -->
       <div
         v-loading="loading"
-        class="w-full min-w-0 overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
+        class="flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
       >
-        <div class="overflow-x-auto">
+        <div class="min-h-0 flex-1 overflow-auto">
           <table class="w-full table-fixed text-sm" style="min-width: 1600px">
             <colgroup>
               <col style="width: 44px" />
@@ -495,18 +506,18 @@ onMounted(() => {
             </colgroup>
             <thead class="bg-gray-50 text-xs text-gray-500 dark:bg-gray-800">
               <tr>
-                <th class="border-b px-1 py-2 text-center font-normal dark:border-gray-700">排序</th>
-                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">项目名称</th>
-                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">本地文件名称</th>
-                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">线上地址</th>
-                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">svn 地址</th>
-                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">项目架构</th>
-                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">备注</th>
-                <th class="border-b px-1 py-2 text-center font-normal dark:border-gray-700">附件</th>
-                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">紧急度</th>
-                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">状态</th>
+                <th class="sticky top-0 z-20 border-b bg-gray-50 px-1 py-2 text-center font-normal dark:border-gray-700 dark:bg-gray-800">排序</th>
+                <th class="sticky top-0 z-20 border-b bg-gray-50 px-2 py-2 text-left font-normal dark:border-gray-700 dark:bg-gray-800">项目名称</th>
+                <th class="sticky top-0 z-20 border-b bg-gray-50 px-2 py-2 text-left font-normal dark:border-gray-700 dark:bg-gray-800">本地文件名称</th>
+                <th class="sticky top-0 z-20 border-b bg-gray-50 px-2 py-2 text-left font-normal dark:border-gray-700 dark:bg-gray-800">线上地址</th>
+                <th class="sticky top-0 z-20 border-b bg-gray-50 px-2 py-2 text-left font-normal dark:border-gray-700 dark:bg-gray-800">svn 地址</th>
+                <th class="sticky top-0 z-20 border-b bg-gray-50 px-2 py-2 text-left font-normal dark:border-gray-700 dark:bg-gray-800">项目架构</th>
+                <th class="sticky top-0 z-20 border-b bg-gray-50 px-2 py-2 text-left font-normal dark:border-gray-700 dark:bg-gray-800">备注</th>
+                <th class="sticky top-0 z-20 border-b bg-gray-50 px-1 py-2 text-center font-normal dark:border-gray-700 dark:bg-gray-800">附件</th>
+                <th class="sticky top-0 z-20 border-b bg-gray-50 px-2 py-2 text-left font-normal dark:border-gray-700 dark:bg-gray-800">紧急度</th>
+                <th class="sticky top-0 z-20 border-b bg-gray-50 px-2 py-2 text-left font-normal dark:border-gray-700 dark:bg-gray-800">状态</th>
                 <th
-                  class="sticky right-0 z-20 border-b bg-gray-50 px-2 py-2 text-right font-normal dark:border-gray-700 dark:bg-gray-800"
+                  class="sticky right-0 top-0 z-30 border-b bg-gray-50 px-2 py-2 text-right font-normal dark:border-gray-700 dark:bg-gray-800"
                 >
                   操作
                 </th>
@@ -533,12 +544,12 @@ onMounted(() => {
                   </div>
                 </td>
                 <td class="border-b px-2 py-1.5 align-top font-medium dark:border-gray-800">
-                  <div class="whitespace-pre-wrap break-words">{{ r.projectName }}</div>
+                  <div class="line-clamp-2 break-words" :title="r.projectName">{{ r.projectName }}</div>
                 </td>
                 <td
                   class="border-b px-2 py-1.5 align-top text-xs text-gray-600 dark:border-gray-800 dark:text-gray-300"
                 >
-                  <div class="whitespace-pre-wrap break-all">{{ r.localFile || '-' }}</div>
+                  <div class="truncate" :title="r.localFile || '-'">{{ r.localFile || '-' }}</div>
                 </td>
                 <td class="border-b px-2 py-1.5 align-top text-xs dark:border-gray-800">
                   <a
@@ -555,7 +566,7 @@ onMounted(() => {
                 <td
                   class="border-b px-2 py-1.5 align-top text-xs text-gray-500 dark:border-gray-800 dark:text-gray-400"
                 >
-                  <div class="whitespace-pre-wrap break-all">{{ r.svnUrl || '-' }}</div>
+                  <div class="truncate" :title="r.svnUrl || '-'">{{ r.svnUrl || '-' }}</div>
                 </td>
                 <td class="border-b px-2 py-1.5 align-top text-xs dark:border-gray-800">
                   <template v-if="archEditId === r.projectId">
@@ -585,15 +596,32 @@ onMounted(() => {
                     </div>
                   </template>
                   <template v-else>
-                    <div v-if="r.architecture?.length" class="space-y-0.5">
-                      <div v-for="(a, ai) in r.architecture" :key="ai" class="flex items-start gap-1">
-                        <span class="flex-none font-medium text-gray-500 dark:text-gray-400">
+                    <div v-if="r.architecture?.length" class="min-w-0 space-y-0.5">
+                      <div
+                        v-for="(a, ai) in archShown(r)"
+                        :key="ai"
+                        class="flex min-w-0 items-center gap-1"
+                        :title="(a.label || '字段') + '：' + (a.value || '-')"
+                      >
+                        <span class="flex-none max-w-[45%] truncate font-medium text-gray-500 dark:text-gray-400">
                           {{ a.label || '字段' }}：
                         </span>
-                        <span class="min-w-0 flex-1 whitespace-pre-wrap break-words text-gray-700 dark:text-gray-200">
+                        <span
+                          class="min-w-0 flex-1 text-gray-700 dark:text-gray-200"
+                          :class="archExpanded[r.projectId] ? 'whitespace-pre-wrap break-words' : 'truncate'"
+                        >
                           {{ a.value || '-' }}
                         </span>
                       </div>
+                      <el-button
+                        v-if="r.architecture.length > ARCH_PREVIEW"
+                        link
+                        size="small"
+                        type="primary"
+                        @click="toggleArch(r.projectId)"
+                      >
+                        {{ archExpanded[r.projectId] ? '收起' : '展开全部 (' + r.architecture.length + ')' }}
+                      </el-button>
                     </div>
                     <span v-else class="text-gray-400">未填写</span>
                     <div class="mt-1">
@@ -604,7 +632,7 @@ onMounted(() => {
                 <td
                   class="border-b px-2 py-1.5 align-top text-xs text-gray-500 dark:border-gray-800 dark:text-gray-400"
                 >
-                  <div class="whitespace-pre-wrap break-words">{{ r.remark || '-' }}</div>
+                  <div class="line-clamp-2 break-words" :title="r.remark || '-'">{{ r.remark || '-' }}</div>
                 </td>
                 <td class="border-b px-1 py-1.5 text-center align-top text-xs dark:border-gray-800">
                   <span v-if="r.attachments?.length" class="text-primary">{{ r.attachments.length }}</span>
