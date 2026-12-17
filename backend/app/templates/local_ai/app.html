@@ -1,0 +1,2983 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>本地 AI 平台</title>
+<link rel="stylesheet" href="/api/v1/local-ai/static/vendor/element-plus.css">
+<script src="/api/v1/local-ai/static/vendor/vue.js"></script>
+<script src="/api/v1/local-ai/static/vendor/element-plus.js"></script>
+<script src="/api/v1/local-ai/static/vendor/echarts.js"></script>
+<script src="/api/v1/local-ai/static/vendor/el-icons.js"></script>
+<style>
+  html,body{height:100%;margin:0;background:#f5f7fb;color:#0f172a;font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif}
+  #app{height:100%}
+  .aside{background:#fff;border-right:1px solid #e8eef7;display:flex;flex-direction:column}
+  .brand{display:flex;align-items:center;gap:10px;height:60px;padding:0 18px;border-bottom:1px solid #eef3fa}
+  .logo{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;color:#fff;font-weight:800;font-size:12px;background:linear-gradient(135deg,#2b6cf6,#8b3dff)}
+  .brand b{font-size:14.5px}.brand .v{font-size:10.5px;color:#94a3b8}
+  .el-menu{border-right:none;flex:1;padding:8px 10px}
+  .el-menu-item{border-radius:9px;height:42px;margin-bottom:2px;font-size:13.5px}
+  .el-menu-item.is-active{background:#eef4ff;color:#2b6cf6;font-weight:600}
+  .el-menu-item .el-icon{margin-right:9px}
+  .foot{padding:12px 16px;border-top:1px solid #eef3fa;font-size:11.5px;color:#94a3b8;display:flex;gap:7px;align-items:center}
+  .dot{width:7px;height:7px;border-radius:50%;background:#0e9f6e}.dot.off{background:#e5484d}
+  .top{background:#fff;border-bottom:1px solid #eef3fa;display:flex;align-items:center;gap:14px;padding:0 24px;height:60px}
+  .top .tt{font-size:16.5px;font-weight:650}.top .st{font-size:12px;color:#94a3b8}
+  .sp{flex:1}.main{padding:20px 24px;overflow:auto;background:#f5f7fb}
+  .grid{display:grid;gap:14px}.g4{grid-template-columns:repeat(auto-fit,minmax(210px,1fr))}
+  .card{border-radius:14px;border:1px solid #e8eef7}
+  .card .el-card__header{padding:14px 18px;border-color:#eef3fa}
+  .stat{display:flex;gap:12px;align-items:flex-start}
+  .stat .ic{width:40px;height:40px;border-radius:11px;display:grid;place-items:center;font-size:19px;color:#fff;flex:none}
+  .ic1{background:linear-gradient(135deg,#2b6cf6,#5b8dff)}.ic2{background:linear-gradient(135deg,#8b3dff,#b06bff)}
+  .ic3{background:linear-gradient(135deg,#0e9f6e,#2fc48d)}.ic4{background:linear-gradient(135deg,#f59e0b,#fbbf24)}
+  .num{font-size:24px;font-weight:680;letter-spacing:-.5px;line-height:1.25}
+  .sub{color:#94a3b8;font-size:12px}.mono{font-family:Consolas,monospace;font-size:12.5px}
+  .chart{width:100%;height:300px}
+  .hero{border-radius:16px;padding:24px 28px;color:#fff;background:linear-gradient(120deg,#2b6cf6,#6b4df6 55%,#8b3dff);box-shadow:0 18px 40px -22px rgba(43,108,246,.8)}
+  .hero h2{margin:0 0 6px;font-size:21px}.hero p{margin:0;opacity:.88;font-size:13px}.hero .row{margin-top:16px;display:flex;gap:10px}
+  .chat{display:flex;flex-direction:column;height:calc(100vh - 108px);background:#fff;border:1px solid #e8eef7;border-radius:14px;overflow:hidden}
+  .list{flex:1;overflow:auto;padding:22px 24px}
+  .msg{display:flex;margin-bottom:16px}.msg.user{justify-content:flex-end}
+  .bub{max-width:78%;padding:12px 15px;border-radius:13px;font-size:14px;line-height:1.72;white-space:pre-wrap;word-break:break-word}
+  .msg.user .bub{background:#2b6cf6;color:#fff;border-bottom-right-radius:5px}
+  .msg.assistant .bub{background:#f4f7fc;border-bottom-left-radius:5px}
+  .bub pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:9px;overflow:auto;font-size:12.5px}
+  .composer{border-top:1px solid #eef3fa;padding:12px 16px}
+  .composer .row{display:flex;align-items:center;gap:10px;margin-top:10px}
+
+  /* 表格美化 */
+  .card .el-table{border:1px solid #e6ecf5;border-radius:10px;overflow:hidden}
+  .card .el-table th.el-table__cell{background:#f7f9fd !important;color:#475569 !important;
+    font-weight:600;font-size:12.5px;border-bottom:1px solid #e3e9f3 !important}
+  .card .el-table td.el-table__cell{border-bottom:1px solid #eef2f8 !important;padding:9px 0}
+  .card .el-table__row:hover > td.el-table__cell{background:#f7faff !important}
+  .card .el-table__body tr:last-child td.el-table__cell{border-bottom:none !important}
+  .card .el-table::before,.card .el-table::after{display:none}
+  .card .el-table__empty-block{background:#fbfcfe}
+  /* 对话美化 */
+  .chat{box-shadow:0 4px 24px -18px rgba(15,23,42,.5)}
+  .list{background:linear-gradient(180deg,#fbfcff,#f7f9fd)}
+  .msg.assistant .bub{box-shadow:0 1px 2px rgba(15,23,42,.05);border:1px solid #eef2f8}
+  .composer{background:#fff}
+
+  .composer .ta{width:100%;box-sizing:border-box;border:1px solid #dfe6f1;border-radius:10px;
+    padding:10px 12px;font:inherit;color:#0f172a;outline:none;resize:none;background:#fff}
+  .composer .ta:focus{border-color:#2b6cf6;box-shadow:0 0 0 3px rgba(43,108,246,.12)}
+  .composer .sel{height:32px;border:1px solid #dfe6f1;border-radius:8px;padding:0 8px;
+    background:#fff;color:#0f172a;font-size:13px;outline:none;cursor:pointer}
+  .composer .sel:focus{border-color:#2b6cf6}
+  .btn2{height:32px;padding:0 14px;border-radius:8px;border:1px solid #dfe6f1;background:#fff;
+    color:#0f172a;font:inherit;font-size:13px;cursor:pointer}
+  .btn2:hover{border-color:#b9c6dd}
+  .btn2.primary{background:#2b6cf6;border-color:#2b6cf6;color:#fff;font-weight:600}
+  .btn2.danger{background:#fff1f1;border-color:#f3c2c4;color:#c0392b}
+
+  .composer .ta,.filter,.sel{font:inherit}
+  .ta{width:100%;box-sizing:border-box;border:1px solid #dfe6f1;border-radius:10px;padding:10px 12px;
+    color:#0f172a;outline:none;resize:vertical;background:#fff}
+  .filter{height:32px;border:1px solid #dfe6f1;border-radius:8px;padding:0 10px;background:#fff;
+    color:#0f172a;font-size:13px;outline:none}
+  .filter:focus{border-color:#2b6cf6}
+
+  /* v2 polish */
+  html{font-size:14px}
+  body{font-size:14px;line-height:1.6;-webkit-font-smoothing:antialiased;
+    font-family:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif}
+  .num{font-variant-numeric:tabular-nums}
+  .card{transition:transform .18s ease,box-shadow .18s ease,border-color .18s ease}
+  .card:hover{transform:translateY(-2px);box-shadow:0 12px 28px -18px rgba(15,23,42,.35);border-color:#dbe6f7}
+  .el-menu-item{transition:background .16s ease,color .16s ease,padding-left .16s ease}
+  .el-menu-item:hover{background:#f4f7fd}
+  .el-menu-item.is-active{position:relative}
+  .el-menu-item.is-active::before{content:'';position:absolute;left:0;top:10px;bottom:10px;width:3px;
+    border-radius:0 3px 3px 0;background:linear-gradient(180deg,#2b6cf6,#8b3dff)}
+  .el-button{transition:transform .12s ease,box-shadow .16s ease,background .16s ease}
+  .el-button:active{transform:scale(.97)}
+  .el-button--primary{box-shadow:0 6px 16px -10px rgba(43,108,246,.9)}
+  .el-main > div{animation:fadeUp .26s ease both}
+  @keyframes fadeUp{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  .hero{position:relative;overflow:hidden}
+  .hero::after{content:'';position:absolute;right:-60px;top:-80px;width:280px;height:280px;border-radius:50%;
+    background:radial-gradient(circle,rgba(255,255,255,.28),transparent 62%);animation:float 9s ease-in-out infinite}
+  @keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(14px)}}
+  .stat .ic{transition:transform .2s ease}
+  .card:hover .stat .ic{transform:scale(1.06) rotate(-3deg)}
+  .el-table__row{transition:background .14s ease}
+  .top{backdrop-filter:saturate(1.2);}
+  .top .tt{letter-spacing:.2px}
+  ::-webkit-scrollbar{width:9px;height:9px}
+  ::-webkit-scrollbar-thumb{background:#cfdaea;border-radius:6px}
+  ::-webkit-scrollbar-thumb:hover{background:#b6c6dd}
+  ::-webkit-scrollbar-track{background:transparent}
+  .quick{display:flex;gap:12px;flex-wrap:wrap}
+  .quick a{flex:1;min-width:150px;display:flex;align-items:center;gap:10px;padding:14px 16px;border-radius:12px;
+    border:1px solid #e8eef7;background:#fff;cursor:pointer;transition:transform .16s ease,box-shadow .16s ease,border-color .16s}
+  .quick a:hover{transform:translateY(-2px);border-color:#c9dbf8;box-shadow:0 10px 24px -18px rgba(43,108,246,.7)}
+  .quick .qi{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;color:#fff;font-size:16px}
+  .quick b{font-size:13.5px;display:block}
+  .quick span{font-size:11.5px;color:#94a3b8}
+
+  .opscol .cell{white-space:nowrap}
+  .opscol .el-button+.el-button{margin-left:6px}
+  .opscol .cell{padding-right:12px}
+  .opscol .el-button{padding:0;font-size:12px}
+
+  /* 等高卡片 */
+  .el-row{align-items:stretch}
+  .el-row > .el-col{display:flex}
+  .el-row > .el-col > .card{flex:1;display:flex;flex-direction:column}
+  .el-row > .el-col > .card > .el-card__body{flex:1;display:flex;flex-direction:column}
+  .quick a{align-self:stretch}
+  .grid.g4 > .card{height:100%}
+
+  .statval{font-size:20px;font-weight:680;line-height:1.35;margin-top:4px;white-space:nowrap;
+    overflow:hidden;text-overflow:ellipsis}
+
+  .el-row > .el-col{min-width:0}
+  .el-main pre{white-space:pre-wrap;word-break:break-all}
+
+  .el-card__body > .el-descriptions{width:100%}
+  .el-card__body > .el-space{margin-top:auto}
+  .el-card__body > pre{flex:1}
+
+  .doc{background:#0f172a;color:#cbd5e1;padding:14px 16px;border-radius:10px;font-size:12.5px;
+    line-height:1.7;overflow:auto;margin:8px 0 18px;white-space:pre-wrap;word-break:break-all}
+  .el-main strong{display:block;font-size:14px;color:#0f172a;margin-top:6px}
+
+  .docs-wrap{height:calc(100vh - 108px);display:flex}
+  .docs-frame{flex:1;width:100%;border:1px solid #e8eef7;border-radius:14px;background:#fff;
+    box-shadow:0 10px 30px -24px rgba(15,23,42,.5)}
+
+  .sub .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#0e9f6e;
+    margin-right:7px;vertical-align:middle;box-shadow:0 0 0 0 rgba(14,159,110,.5);
+    animation:pulse 2s infinite}
+  .sub .dot.off{background:#e5484d;box-shadow:0 0 0 0 rgba(229,72,77,.5);animation:pulse 2s infinite}
+  @keyframes pulse{
+    0%{box-shadow:0 0 0 0 rgba(14,159,110,.45)}
+    70%{box-shadow:0 0 0 6px rgba(14,159,110,0)}
+    100%{box-shadow:0 0 0 0 rgba(14,159,110,0)}
+  }
+
+  .ic5{background:linear-gradient(135deg,#0e9f6e,#34d399)}
+  .ic6{background:linear-gradient(135deg,#0891b2,#22d3ee)}
+  .alertbar{display:flex;align-items:center;gap:10px;padding:11px 16px;border-radius:11px;font-size:13px}
+  .alertbar.warn{background:#fffbeb;border:1px solid #fde68a;color:#92400e}
+  .alertbar.danger{background:#fef2f2;border:1px solid #fecaca;color:#991b1b}
+  .alertlink{cursor:pointer;font-weight:600;white-space:nowrap}
+  .alertbar.warn .alertlink{color:#b45309}
+  .alertbar.danger .alertlink{color:#b91c1c}
+
+  .sub .dot.unknown{background:#cbd5e1;animation:none;box-shadow:none}
+
+  .chatwrap{display:flex;gap:14px;height:calc(100vh - 108px)}
+  .sess{width:200px;flex:none;background:#fff;border:1px solid #e8eef7;border-radius:14px;
+    padding:12px 10px;overflow:auto;display:flex;flex-direction:column;gap:2px}
+  .sessitem{display:flex;align-items:center;gap:6px;padding:9px 10px;border-radius:9px;cursor:pointer;
+    font-size:13px;color:#4e5969;transition:background .14s}
+  .sessitem:hover{background:#f4f7fd}
+  .sessitem.on{background:#eef4ff;color:#2b6cf6;font-weight:600}
+  .sessitem .st{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .sessitem .sdel{opacity:0;color:#94a3b8;font-style:normal;font-size:15px;padding:0 2px}
+  .sessitem:hover .sdel{opacity:1}
+  .sessitem .sdel:hover{color:#e5484d}
+  .sysbar{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid #eef3fa;background:#fbfcfe}
+
+  .chatwrap{width:100%;align-items:stretch}
+  .chatwrap > .chat{flex:1;min-width:0;height:100%;display:flex;flex-direction:column}
+  .chatwrap > .sess{height:100%}
+
+  .dsec{margin-top:18px}
+  .dtitle{font-size:13.5px;font-weight:600;color:#0f172a;margin-bottom:8px;display:flex;align-items:center;gap:8px}
+  .dtitle .sub{font-weight:400;font-size:11.5px;color:#94a3b8}
+  .el-dialog .el-descriptions{margin-bottom:4px}
+  .el-dialog .el-table{margin-top:2px}
+  .el-dialog .el-progress__text{font-size:11px !important;min-width:34px}
+
+  .codeblock{background:#0f172a;color:#cbd5e1;padding:13px 15px;border-radius:10px;overflow:auto;
+    font-size:12.5px;line-height:1.7;margin:0;white-space:pre-wrap;word-break:break-all}
+
+  .flow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .fnode{flex:1;min-width:130px;border:1px solid #e8eef7;border-radius:11px;padding:12px 14px;background:#fbfcff}
+  .fnode b{display:block;font-size:13.5px}
+  .fnode span{font-size:11.5px;color:#94a3b8}
+  .farrow{color:#cbd5e1;font-size:18px}
+  .lvl{border:1px solid #e8eef7;border-radius:12px;padding:14px;height:100%;background:#fbfcff}
+  .lvl b{font-size:13.5px}
+  .lvl p{font-size:12.5px;color:#64748b;margin:6px 0}
+  .lvl .sub{font-size:11.5px}
+  .labpre{background:#0f172a;color:#cbd5e1;padding:12px 14px;border-radius:10px;font-size:12.5px;
+    line-height:1.7;margin:8px 0;overflow:auto;white-space:pre-wrap;word-break:break-all}
+  .ver{background:#f6fdf9;border-left:3px solid #0e9f6e;padding:10px 14px;border-radius:0 8px 8px 0;
+    font-size:12.5px;color:#166534;line-height:1.9}
+  .strow{display:flex;align-items:center;padding:9px 0;border-bottom:1px solid #f2f6fb}
+  .strow:last-child{border-bottom:none}
+
+  .learnwrap{display:flex;gap:14px;align-items:flex-start}
+  .learnnav{width:186px;flex:none;background:#fff;border:1px solid #e8eef7;border-radius:14px;
+    padding:10px 8px;position:sticky;top:12px;display:flex;flex-direction:column;gap:2px}
+  .learnitem{display:flex;align-items:center;gap:9px;padding:9px 10px;border:none;background:none;
+    border-radius:9px;font:inherit;font-size:13px;color:#4e5969;cursor:pointer;text-align:left;transition:background .14s}
+  .learnitem:hover{background:#f4f7fd}
+  .learnitem.on{background:#eef4ff;color:#2b6cf6;font-weight:600}
+  .lnum{font-size:11px;color:#94a3b8;width:14px}
+  .learnbody{flex:1;min-width:0}
+  .concept{border-bottom:1px solid #f2f6fb;padding:12px 0}
+  .concept:last-child{border-bottom:none;padding-bottom:0}
+  .concept b{font-size:14px}
+  .concept p{font-size:12.5px;color:#475569;margin:6px 0;line-height:1.9}
+
+  .wkcard{border:1px solid #e8eef7;border-radius:12px;margin-bottom:12px;overflow:hidden;background:#fff;transition:border-color .16s}
+  .wkcard:last-child{margin-bottom:0}
+  .wkcard.done{border-color:#b7e6d0;background:#fbfefc}
+  .wkhead{display:flex;align-items:center;gap:10px;padding:12px 16px;background:#fbfcfe;border-bottom:1px solid #eef3fa}
+  .wkcard.done .wkhead{background:#f2fbf7;border-bottom-color:#e2f4ec}
+  .wkhead b{font-size:14px}
+  .wknum{font-size:11.5px;color:#2b6cf6;background:#eef4ff;border-radius:20px;padding:2px 10px;font-weight:600;white-space:nowrap}
+  .wkcard.done .wknum{color:#0e9f6e;background:#e8f8f0}
+  .wkbody{padding:14px 16px}
+  .wklabel{font-size:12px;color:#94a3b8;font-weight:600;margin-bottom:4px}
+  .wkbody p{margin:0 0 10px;font-size:13px;color:#334155;line-height:1.8}
+  .wkul{margin:0 0 10px;padding-left:20px;font-size:13px;color:#475569;line-height:1.95}
+  .wkgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:6px}
+  .wkgrid > div{background:#f8fafd;border-radius:9px;padding:10px 12px;font-size:12.5px;color:#475569;line-height:1.7}
+  .wkcard.done .wkgrid > div{background:#f2fbf7}
+  @media(max-width:820px){.wkgrid{grid-template-columns:1fr}}
+
+  .stage{border-bottom:1px solid #f2f6fb;padding:14px 0}
+  .stage:last-child{border-bottom:none}
+  .stagehead{display:flex;align-items:center;gap:9px;margin-bottom:6px}
+  .stagehead b{font-size:14px}
+  .stagenum{font-size:11.5px;color:#2b6cf6;background:#eef4ff;border-radius:6px;padding:2px 8px;font-weight:700}
+  .stage a,.wkbody a,.learnbody a{color:#2b6cf6;text-decoration:none}
+  .stage a:hover,.learnbody a:hover{text-decoration:underline}
+  .logrow{border-bottom:1px solid #f2f6fb;padding:12px 0}
+  .logrow:last-of-type{border-bottom:none}
+  .loghead{display:flex;align-items:center;gap:9px;margin-bottom:8px}
+  .loghead b{font-size:13.5px}
+</style>
+</head>
+<body>
+<div id="app">
+  <el-container style="height:100%">
+    <el-aside width="212px" class="aside">
+      <div class="brand"><div class="logo">AI</div><div><b>本地 AI 平台</b><div class="v">v1.0 · 本地部署</div></div></div>
+      <el-menu :default-active="route" @select="go">
+        <el-menu-item index="dashboard"><el-icon><Odometer></Odometer></el-icon><span>概览</span></el-menu-item>
+        <el-menu-item v-if="can('chat')" index="chat"><el-icon><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 8.9 8.9 0 0 1-3.9-.9L3 21l1.9-4.6A8.4 8.4 0 0 1 4 11.5a8.4 8.4 0 0 1 8.5-8.4 8.4 8.4 0 0 1 8.5 8.4z"/></svg></el-icon><span>对话</span></el-menu-item>
+        <el-menu-item v-if="isAdmin" index="keys"><el-icon><Key></Key></el-icon><span>密钥管理</span></el-menu-item>
+        <el-menu-item v-if="isAdmin" index="usage"><el-icon><Histogram></Histogram></el-icon><span>用量统计</span></el-menu-item>
+        <el-menu-item v-if="isAdmin" index="logs"><el-icon><Tickets></Tickets></el-icon><span>请求日志</span></el-menu-item>
+        <el-menu-item v-if="isAdmin" index="api"><el-icon><Promotion></Promotion></el-icon><span>API 测试</span></el-menu-item>
+        <el-menu-item v-if="isAdmin" index="settings"><el-icon><Setting></Setting></el-icon><span>系统设置</span></el-menu-item>
+        <el-menu-item v-if="isAdmin" index="model"><el-icon><Cpu></Cpu></el-icon><span>模型信息</span></el-menu-item>
+        <el-menu-item v-if="can('ops')" index="ops"><el-icon><Monitor></Monitor></el-icon><span>运行监控</span></el-menu-item>
+        <el-menu-item index="learn"><el-icon><Reading></Reading></el-icon><span>AI 学习</span></el-menu-item>
+        <el-menu-item index="docs"><el-icon><Document></Document></el-icon><span>使用文档</span></el-menu-item>
+      </el-menu>
+      <div class="foot"><i class="dot" :class="{off:!online}"></i>{{ online ? '服务正常' : '服务离线' }}</div>
+    </el-aside>
+
+    <el-container>
+      <el-header class="top" height="60px">
+        <div><div class="tt">{{ titleOf(route) }}</div><div class="st">{{ subOf(route) }}</div></div>
+        <div class="sp"></div>
+        <el-button size="small" @click="openDocs">使用文档</el-button>
+        <el-button size="small" @click="openChatUI">模型界面</el-button>
+        <el-dropdown @command="onUserCmd">
+          <el-button size="small" text><el-icon style="margin-right:4px"><User></User></el-icon>{{ roleText }}<el-icon style="margin-left:4px"><ArrowDown></ArrowDown></el-icon></el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="docs">使用文档</el-dropdown-item>
+              <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </el-header>
+
+      <el-main class="main">
+        <div v-if="route==='dashboard'">
+          <div class="hero">
+            <h2>{{ isAdmin ? '控制台' : ('你好，' + (ov.keyName || '用户')) }}</h2>
+            <p>{{ isAdmin ? '本机显卡运行 Qwen3-8B，网关负责登录、密钥、计费与限流。数据全部留在你自己的机器上。' : '你的密钥已绑定本机模型，所有推理在本机完成，数据不出机器。' }}</p>
+            <div class="row">
+              <el-button @click="go('chat')">开始对话</el-button>
+              <el-button v-if="isAdmin" text style="color:#fff" @click="go('keys')">管理密钥 →</el-button>
+            </div>
+          </div>
+          <el-row v-if="isAdmin" :gutter="14" style="margin-top:14px">
+            <el-col :span="8"><el-card class="card" shadow="never"><div class="sub"><i class="dot" :class="{off: ops.known && !ops.up, unknown: !ops.known}"></i>模型引擎</div>
+              <div class="num statval" :style="{color: ops.known ? (ops.up ? '#0e9f6e' : '#e5484d') : '#94a3b8'}">{{ ops.known ? (ops.up ? '运行中' : '已停止') : '—' }}</div></el-card></el-col>
+            <el-col :span="8"><el-card class="card" shadow="never"><div class="sub">显存占用</div>
+              <div class="num statval">{{ ops.known ? ops.vram + ' MB' : '—' }}</div></el-card></el-col>
+            <el-col :span="8"><el-card class="card" shadow="never"><div class="sub"><i class="dot" :class="{off: sys.loaded && !(sys.gateway && sys.frp), unknown: !sys.loaded}"></i>网关 / 隧道</div>
+              <div class="num statval" :style="{color: !sys.loaded ? '#94a3b8' : (sys.gateway && sys.frp) ? '#0e9f6e' : '#e5484d'}">
+                {{ !sys.loaded ? '—' : (sys.gateway ? '网关在线' : '网关离线') + ' · ' + (sys.frp ? '隧道在线' : '隧道离线') }}
+              </div></el-card></el-col>
+          </el-row>
+
+          <div v-if="isAdmin && ov.alerts && ov.alerts.length" style="margin-top:14px;display:flex;flex-direction:column;gap:8px">
+            <div v-for="(a, i) in ov.alerts" :key="i"
+              :class="['alertbar', a.level === 'danger' ? 'danger' : 'warn']">
+              <el-icon><WarningFilled></WarningFilled></el-icon>
+              <span>{{ a.text }}</span>
+              <div class="sp"></div>
+              <a class="alertlink" @click="go('keys')">去处理 →</a>
+            </div>
+          </div>
+
+          <div class="quick" style="margin-top:14px">
+            <a @click="go('chat')"><div class="qi ic1"><el-icon><ChatLineSquare></ChatLineSquare></el-icon></div><div><b>开始对话</b><span>与本机模型聊天</span></div></a>
+            <a v-if="isAdmin" @click="go('keys')"><div class="qi ic2"><el-icon><Key></Key></el-icon></div><div><b>密钥管理</b><span>创建与查看 API Key</span></div></a>
+            <a v-if="isAdmin" @click="go('usage')"><div class="qi ic3"><el-icon><Histogram></Histogram></el-icon></div><div><b>用量统计</b><span>近 7 天调用趋势</span></div></a>
+            <a v-if="isAdmin" @click="go('api')"><div class="qi ic4"><el-icon><Promotion></Promotion></el-icon></div><div><b>API 测试</b><span>直接发请求调试</span></div></a>
+            <a v-if="!isAdmin" @click="go('docs')"><div class="qi ic2"><el-icon><Document></Document></el-icon></div><div><b>使用文档</b><span>接口与计费说明</span></div></a>
+
+          </div>
+
+          <div class="grid g4" style="margin-top:16px">
+            <el-card class="card" shadow="hover"><div class="stat"><div class="ic ic1"><el-icon><DataLine></DataLine></el-icon></div><div><div class="sub">今日请求</div><div class="num">{{ ov.today.reqs }}</div></div></div></el-card>
+            <el-card class="card" shadow="hover"><div class="stat"><div class="ic ic2"><el-icon><Coin></Coin></el-icon></div><div><div class="sub">今日 Tokens</div><div class="num">{{ num(ov.today.inTok + ov.today.outTok) }}</div></div></div></el-card>
+            <el-card class="card" shadow="hover"><div class="stat"><div class="ic ic3"><el-icon><Wallet></Wallet></el-icon></div><div><div class="sub">今日费用</div><div class="num">{{ money(ov.today.cost) }}</div></div></div></el-card>
+            <el-card class="card" shadow="hover"><div class="stat"><div class="ic ic4"><el-icon><CreditCard></CreditCard></el-icon></div><div><div class="sub">{{ isAdmin ? '密钥总余额' : '账户余额' }}</div><div class="num">{{ money(ov.balance) }}</div></div></div></el-card>
+            <el-card v-if="isAdmin" class="card" shadow="hover">
+              <div class="stat"><div class="ic ic5"><el-icon><CircleCheck></CircleCheck></el-icon></div>
+                <div><div class="sub">成功率</div>
+                  <div class="num" :style="{color: ov.successRate >= 98 ? '#0e9f6e' : ov.successRate >= 95 ? '#f59e0b' : '#e5484d'}">{{ ov.successRate != null ? ov.successRate + '%' : '—' }}</div>
+                  <div class="sub" style="font-size:11px">{{ ov.samples || 0 }} 次采样</div>
+                </div></div>
+            </el-card>
+            <el-card v-if="isAdmin" class="card" shadow="hover">
+              <div class="stat"><div class="ic ic6"><el-icon><Timer></Timer></el-icon></div>
+                <div><div class="sub">P95 延迟</div>
+                  <div class="num">{{ ov.p95 ? (ov.p95 >= 1000 ? (ov.p95/1000).toFixed(1) + 's' : ov.p95 + 'ms') : '—' }}</div>
+                  <div class="sub" style="font-size:11px">平均 {{ ov.avgMs ? ov.avgMs + 'ms' : '—' }}</div>
+                </div></div>
+            </el-card>
+          </div>
+          <el-row :gutter="14" style="margin-top:14px">
+            <el-col :xs="24" :md="16">
+              <el-card class="card" shadow="never">
+                <template #header><div style="display:flex;align-items:center"><b>近 14 天用量</b><div class="sp"></div><span class="sub">tokens</span></div></template>
+                <div ref="chartDash" class="chart"></div>
+              </el-card>
+            </el-col>
+            <el-col :xs="24" :md="8">
+              <el-card class="card" shadow="never">
+                <template #header><b>最近请求</b></template>
+                <el-table :data="recent" size="small" empty-text="暂无记录">
+                  <el-table-column label="时间" width="86"><template #default="{row}">{{ new Date(row.t).toLocaleTimeString('zh-CN').slice(0,8) }}</template></el-table-column>
+                  <el-table-column label="Tokens"><template #default="{row}">{{ num(row.inTok + row.outTok) }}</template></el-table-column>
+                </el-table>
+              </el-card>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="14" style="margin-top:14px">
+            <el-col :xs="24" :md="12">
+              <el-card class="card" shadow="never">
+                <template #header><b>周期汇总</b></template>
+                <div class="grid g4" style="gap:10px">
+                  <div><div class="sub">近 7 天 Tokens</div><div class="num" style="font-size:19px">{{ num(weekTokens) }}</div></div>
+                  <div><div class="sub">近 7 天请求</div><div class="num" style="font-size:19px">{{ num(weekReqs) }}</div></div>
+                  <div><div class="sub">日均 Tokens</div><div class="num" style="font-size:19px">{{ num(avgTokens) }}</div></div>
+                  <div><div class="sub">近 7 天费用</div><div class="num" style="font-size:19px">{{ money(weekCost) }}</div></div>
+                </div>
+                <div class="sub" style="margin-top:12px">峰值：{{ peakDate }} · {{ num(peakTokens) }} tokens</div>
+              </el-card>
+            </el-col>
+            <el-col :xs="24" :md="12">
+              <el-card v-if="isAdmin" class="card" shadow="never">
+                <template #header><b>运行概况</b></template>
+                <el-descriptions :column="1" size="small" border>
+                  <el-descriptions-item label="当前模型">{{ (models.find(m => m.active) || {}).name || '—' }}</el-descriptions-item>
+                  <el-descriptions-item label="显存占用">{{ ops.vram }} MB</el-descriptions-item>
+                  <el-descriptions-item label="CPU 温度">{{ sensors.cpu != null ? sensors.cpu + ' °C' : '—' }}</el-descriptions-item>
+                  <el-descriptions-item label="开机时长">{{ sys.uptimeHours }} 小时</el-descriptions-item>
+                </el-descriptions>
+              </el-card>
+            </el-col>
+          </el-row>
+        </div>
+
+        <div v-else-if="route==='chat'" class="chatwrap">
+          <aside class="sess">
+            <button class="btn2 primary" style="width:100%;margin-bottom:10px" @click="newSession">＋ 新会话</button>
+            <div v-for="s in sessions" :key="s.id" class="sessitem" :class="{ on: s.id === curSid }" @click="openSession(s.id)">
+              <span class="st">{{ s.title || '未命名会话' }}</span>
+              <i class="sdel" @click.stop="delSession(s.id)">×</i>
+            </div>
+            <div v-if="!sessions.length" class="sub" style="padding:10px;text-align:center">还没有会话</div>
+          </aside>
+
+          <div class="chat">
+            <div class="sysbar">
+              <span class="sub" style="white-space:nowrap">系统提示词</span>
+              <input class="filter" v-model="sysPrompt" placeholder="例如：你是一个简洁的助手，回答不超过三句话" style="flex:1" />
+              <span class="sub" style="white-space:nowrap">
+                上下文 {{ ctxUsed }} / {{ ctxMax }}
+                <b :style="{color: ctxPct > 85 ? '#e5484d' : ctxPct > 60 ? '#f59e0b' : '#0e9f6e'}">{{ ctxPct }}%</b>
+              </span>
+            </div>
+
+            <div class="list" ref="chatList">
+              <div v-if="!msgs.length" style="text-align:center;padding:60px 0;color:#94a3b8">
+                <div style="font-size:20px;font-weight:650;color:#0f172a;margin-bottom:6px">你好</div>
+                <div>开始和本地模型对话，数据不出本机</div>
+              </div>
+              <div v-for="(m,i) in msgs" :key="i" :class="['msg', m.role]">
+                <div class="bub" v-html="m.role==='user' ? esc(m.text) : md(m.text)"></div>
+              </div>
+            </div>
+
+            <div class="composer">
+              <el-input v-model="draft" type="textarea" :rows="2" resize="none" placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+                @keydown.enter.exact.prevent="sendChat"></el-input>
+              <div class="row">
+                <el-select v-model="chatCfg.temp" size="small" style="width:120px">
+                  <el-option v-for="x in [0.2,0.5,0.7,0.9,1.1]" :key="x" :label="'温度 ' + x" :value="x"></el-option>
+                </el-select>
+                <el-select v-model="switchTo" size="small" style="width:210px" placeholder="切换模型" @change="switchModelFromChat">
+                  <el-option v-for="m in models" :key="m.name"
+                    :label="m.name.replace('.gguf','')" :value="m.name" :disabled="m.active"></el-option>
+                </el-select>
+                <span class="sp"></span>
+                <el-button size="small" @click="clearChat">清空</el-button>
+                <el-button v-if="chatting" type="danger" size="small" @click="stopChat">停止</el-button>
+                <el-button v-else type="primary" size="small" @click="sendChat">发送</el-button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div v-else-if="route==='keys'">
+          <el-card class="card" shadow="never">
+            <template #header>
+              <div style="display:flex;align-items:center"><b>API 密钥</b><span class="sub" style="margin-left:10px">程序调用凭据</span><div class="sp"></div>
+                <el-button type="primary" size="small" @click="openCreate">新建密钥</el-button></div>
+            </template>
+            <el-table :data="keys" size="small" empty-text="还没有密钥">
+              <el-table-column label="名称" min-width="120"><template #default="{row}">{{ row.name }}</template></el-table-column>
+              <el-table-column label="密钥前缀" min-width="190">
+                <template #default="{row}">
+                  <span class="mono">{{ row.prefix }}…</span>
+                  <el-button size="small" link type="primary" @click="copyPrefix(row)">复制</el-button>
+                </template>
+              </el-table-column>
+              <el-table-column label="日额度" width="96">
+                <template #default="{row}">{{ row.dailyTokenLimit > 0 ? num(row.dailyTokenLimit) : '不限' }}</template>
+              </el-table-column>
+              <el-table-column label="余额" width="96"><template #default="{row}"><b>{{ money(row.balance) }}</b></template></el-table-column>
+              <el-table-column label="今日用量" width="140"><template #default="{row}">{{ num(row.today.inTok + row.today.outTok) }} tok · {{ row.today.req }} 次</template></el-table-column>
+              <el-table-column label="权限" min-width="150">
+                <template #default="{row}">
+                  <span v-if="row.internal" class="sub">全部</span>
+                  <span v-else class="sub">{{ (row.scopes || []).map(s => ({chat:'对话',models:'模型',usage:'用量',ops:'运维'})[s] || s).join(' / ') || '无' }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="过期" width="118">
+                <template #default="{row}">
+                  <span v-if="!row.expiresAt" class="sub">永久</span>
+                  <span v-else :style="{color: (row.expiresAt < nowTs) ? '#e5484d' : '#475569'}">
+                    {{ ymd(new Date(row.expiresAt)) }}
+                  </span>
+                </template>
+              </el-table-column>
+              <el-table-column label="状态" width="78"><template #default="{row}"><el-tag :type="row.enabled ? 'success' : 'danger'" size="small">{{ row.enabled ? '启用' : '停用' }}</el-tag></template></el-table-column>
+              <el-table-column label="操作" width="316" align="right" class-name="opscol">
+                <template #default="{row}">
+                  <el-button size="small" link type="primary" @click="toggleKey(row)">{{ row.enabled ? '停用' : '启用' }}</el-button>
+                  <el-button size="small" link type="primary" @click="openDetail(row)">明细</el-button>
+                  <el-button size="small" link type="primary" @click="viewKey(row)">查看</el-button>
+                  <el-button size="small" link type="primary" @click="openEdit(row)">编辑</el-button>
+                  <el-button size="small" link type="primary" @click="openTopup(row)">充值</el-button>
+                  <el-button size="small" link type="danger" @click="delKey(row)">删除</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+          </el-card>
+        </div>
+
+        <div v-else-if="route==='usage'">
+          <el-card class="card" shadow="never">
+            <template #header><div style="display:flex;align-items:center"><b>用量趋势</b><div class="sp"></div><el-button size="small" @click="downloadCsv">导出 CSV</el-button></div></template>
+            <div style="display:flex;gap:10px;align-items:center;margin-bottom:12px">
+              <el-date-picker v-model="usageFrom" type="date" value-format="YYYY-MM-DD" placeholder="开始日期" size="small" style="width:150px"></el-date-picker>
+              <span class="sub">至</span>
+              <el-date-picker v-model="usageTo" type="date" value-format="YYYY-MM-DD" placeholder="结束日期" size="small" style="width:150px"></el-date-picker>
+              <el-button-group>
+                <el-button v-for="d in [1, 7, 14, 30]" :key="d" size="small"
+                  :type="usagePreset === d ? 'primary' : ''" @click="setUsagePreset(d)">
+                  {{ d === 1 ? '今天' : d + ' 天' }}
+                </el-button>
+              </el-button-group>
+              <el-button-group>
+                <el-button size="small" :type="usageMode === 'day' ? 'primary' : ''" @click="setUsageMode('day')">按天</el-button>
+                <el-button size="small" :type="usageMode === 'hour' ? 'primary' : ''" @click="setUsageMode('hour')">按小时</el-button>
+              </el-button-group>
+            </div>
+            <div ref="chartUsage" class="chart" style="height:320px"></div>
+            <el-table :data="filteredUsage" size="small" style="margin-top:14px">
+              <el-table-column label="日期" width="140"><template #default="{row}">{{ row.date }}</template></el-table-column>
+              <el-table-column label="Tokens"><template #default="{row}">{{ num(row.tokens) }}</template></el-table-column>
+              <el-table-column label="费用"><template #default="{row}">{{ money(row.cost) }}</template></el-table-column>
+              <el-table-column label="请求"><template #default="{row}">{{ row.reqs }}</template></el-table-column>
+            </el-table>
+          </el-card>
+
+          <el-row :gutter="14" style="margin-top:14px">
+            <el-col :xs="24" :md="12">
+              <el-card class="card" shadow="never">
+                <template #header><b>按密钥拆分</b><span class="sub" style="margin-left:8px">近 {{ usagePreset }} 天</span></template>
+                <el-table :data="breakdown.keys" size="small" empty-text="暂无数据">
+                  <el-table-column label="密钥"><template #default="{row}">{{ row.name }}</template></el-table-column>
+                  <el-table-column label="Tokens" width="110"><template #default="{row}">{{ num(row.tokens) }}</template></el-table-column>
+                  <el-table-column label="请求" width="80"><template #default="{row}">{{ row.reqs }}</template></el-table-column>
+                  <el-table-column label="费用" width="110"><template #default="{row}">{{ money(row.cost) }}</template></el-table-column>
+                </el-table>
+              </el-card>
+            </el-col>
+            <el-col :xs="24" :md="12">
+              <el-card class="card" shadow="never">
+                <template #header><b>按模型拆分</b><span class="sub" style="margin-left:8px">近 {{ usagePreset }} 天</span></template>
+                <el-table :data="breakdown.models" size="small" empty-text="暂无数据">
+                  <el-table-column label="模型"><template #default="{row}">{{ row.model }}</template></el-table-column>
+                  <el-table-column label="Tokens" width="110"><template #default="{row}">{{ num(row.tokens) }}</template></el-table-column>
+                  <el-table-column label="请求" width="80"><template #default="{row}">{{ row.reqs }}</template></el-table-column>
+                </el-table>
+              </el-card>
+            </el-col>
+          </el-row>
+          <el-card v-if="false" class="card">
+          </el-card>
+        </div>
+
+        <div v-else-if="route==='logs'">
+          <el-card class="card" shadow="never">
+            <template #header><div style="display:flex;align-items:center"><b>请求日志</b><div class="sp"></div><el-button size="small" @click="loadLogs">刷新</el-button></div></template>
+            <div style="display:flex;gap:10px;margin-bottom:12px">
+              <el-input v-model="logFilter" size="small" placeholder="按密钥 ID 过滤" clearable style="width:240px"></el-input>
+              <el-date-picker v-model="logFrom" type="date" value-format="YYYY-MM-DD" placeholder="开始日期" size="small" style="width:150px"></el-date-picker>
+              <el-date-picker v-model="logTo" type="date" value-format="YYYY-MM-DD" placeholder="结束日期" size="small" style="width:150px"></el-date-picker>
+              <el-button-group>
+                <el-button v-for="d in [1, 7, 30]" :key="d" size="small"
+                  :type="logPreset === d ? 'primary' : ''" @click="setLogPreset(d)">
+                  {{ d === 1 ? '今天' : d + ' 天' }}
+                </el-button>
+              </el-button-group>
+            </div>
+            <el-table :data="filteredLogs" size="small" empty-text="暂无记录">
+              <el-table-column label="时间" width="130"><template #default="{row}">{{ new Date(row.t).toLocaleTimeString('zh-CN') }}</template></el-table-column>
+              <el-table-column label="密钥"><template #default="{row}">{{ row.keyId }}</template></el-table-column>
+              <el-table-column label="Tokens"><template #default="{row}">{{ num(row.inTok) }} + {{ num(row.outTok) }}</template></el-table-column>
+            </el-table>
+          </el-card>
+        </div>
+
+        <div v-else-if="route==='settings'">
+          <el-row :gutter="14">
+            <el-col :xs="24" :md="14">
+              <el-card class="card" shadow="never">
+                <template #header><b>计费与限流</b></template>
+                <el-form label-width="170px">
+                  <el-form-item label="输入单价 / 1K"><el-input-number v-model="form.p_in" :step="0.0005" :precision="4" :min="0"></el-input-number></el-form-item>
+                  <el-form-item label="输出单价 / 1K"><el-input-number v-model="form.p_out" :step="0.0005" :precision="4" :min="0"></el-input-number></el-form-item>
+                  <el-form-item label="新密钥默认余额"><el-input-number v-model="form.d_bal" :step="1" :min="0"></el-input-number></el-form-item>
+                  <el-form-item label="默认日额度"><el-input-number v-model="form.d_limit" :step="10000" :min="0"></el-input-number></el-form-item>
+                  <el-form-item label="每分钟请求上限"><el-input-number v-model="form.rate" :step="10" :min="0"></el-input-number></el-form-item>
+                  <el-form-item><el-button type="primary" @click="saveSettings">保存设置</el-button></el-form-item>
+                </el-form>
+              </el-card>
+            </el-col>
+            <el-col :xs="24" :md="10">
+              <el-card class="card" shadow="never" style="margin-bottom:14px">
+                <template #header>
+                  <div style="display:flex;align-items:center"><b>嵌入到其他系统</b>
+                    <div class="sp"></div>
+                    <el-button size="small" @click="loadEmbed">刷新令牌</el-button></div>
+                </template>
+                <div class="sub" style="margin-bottom:8px">用下面的地址做 iframe src，打开即免登录（等同于管理员权限，勿外泄）：</div>
+                <el-input :model-value="embed.url" readonly size="small">
+                  <template #append><el-button @click="copyEmbed">复制</el-button></template>
+                </el-input>
+                <div class="sub" style="margin:10px 0 6px">示例代码：</div>
+                <pre style="background:#0f172a;color:#cbd5e1;padding:12px;border-radius:9px;font-size:12px;line-height:1.6;margin:0;overflow:auto">&lt;iframe src="{{ embed.url }}" style="width:100%;height:900px;border:0"&gt;&lt;/iframe&gt;</pre>
+              </el-card>
+
+              <el-card class="card" shadow="never">
+                <template #header><b>修改密码</b></template>
+                <el-form label-width="90px">
+                  <el-form-item label="原密码"><el-input v-model="pw.old" type="password" ></el-input></el-form-item>
+                  <el-form-item label="新密码"><el-input v-model="pw.new" type="password" show-password></el-input></el-form-item>
+                  <el-form-item><el-button @click="changePw">修改密码</el-button></el-form-item>
+                </el-form>
+              </el-card>
+            </el-col>
+          </el-row>
+        </div>
+
+        <div v-else-if="route==='model'">
+          <div class="grid g4">
+            <el-card class="card" shadow="hover"><div class="sub">模型</div><div class="num" style="font-size:17px">{{ model.id || '–' }}</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">最大上下文</div><div class="num">{{ model.ctx || '–' }}</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">默认温度</div><div class="num">{{ model.temp || '–' }}</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">默认 Top P</div><div class="num">{{ model.topP || '–' }}</div></el-card>
+          </div>
+          <el-row :gutter="14" style="margin-top:14px">
+            <el-col :xs="24" :md="12">
+              <el-card class="card" shadow="never">
+                <template #header>
+                  <div style="display:flex;align-items:center"><b>本地模型</b>
+                    <span class="sub" style="margin-left:8px">C:\AI\models</span>
+                    <div class="sp"></div>
+                    <el-button size="small" @click="loadModelFiles">刷新</el-button></div>
+                </template>
+                <el-table :data="modelFiles" size="small" empty-text="目录里没有 .gguf">
+                  <el-table-column label="文件" show-overflow-tooltip><template #default="{row}">{{ row.name }}</template></el-table-column>
+                  <el-table-column label="大小" width="86"><template #default="{row}">{{ row.sizeGB }}G</template></el-table-column>
+                  <el-table-column label="显存估算" width="96"><template #default="{row}"><span class="sub">{{ row.estVRAM }}G</span></template></el-table-column>
+                  <el-table-column label="状态" width="80">
+                    <template #default="{row}">
+                      <el-tag v-if="row.active" type="success" size="small">使用中</el-tag>
+                      <el-tag v-else size="small" type="info">备选</el-tag>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="操作" width="120" align="right">
+                    <template #default="{row}">
+                      <el-button v-if="!row.active" size="small" link type="primary" @click="switchModel(row)">切换</el-button>
+                      <el-button size="small" link type="danger" :disabled="row.active" @click="delModel(row)">删除</el-button>
+                    </template>
+                  </el-table-column>
+                </el-table>
+
+                <div class="sub" style="margin:14px 0 6px">下载新模型</div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <input class="filter" style="flex:2;min-width:220px" v-model="dlUrl" placeholder="https://…/model.gguf" />
+                  <input class="filter" style="flex:1;min-width:150px" v-model="dlName" placeholder="保存文件名（可留空）" />
+                  <el-button size="small" type="primary" @click="startDl">开始下载</el-button>
+                </div>
+                <div v-for="j in dlJobs" :key="j.id" style="margin-top:10px">
+                  <div style="display:flex;justify-content:space-between;font-size:12px;color:#475569">
+                    <span>{{ j.name }}</span>
+                    <span>
+                      <template v-if="j.status === 'running'">{{ j.total ? Math.round(j.received / j.total * 100) + '%' : (j.received/1048576).toFixed(0) + ' MB' }}</template>
+                      <template v-else-if="j.status === 'done'">完成</template>
+                      <template v-else>失败：{{ j.error }}</template>
+                    </span>
+                  </div>
+                  <el-progress :percentage="j.total ? Math.min(100, Math.round(j.received / j.total * 100)) : 0"
+                    :status="j.status === 'done' ? 'success' : j.status === 'failed' ? 'exception' : ''" :stroke-width="6" ></el-progress>
+                </div>
+              </el-card>
+            </el-col>
+            <el-col :xs="24" :md="12">
+              <el-card class="card" shadow="never">
+                <template #header>
+                  <div style="display:flex;align-items:center"><b>采样参数</b><span class="sub" style="margin-left:8px">保存后需重启引擎</span>
+                    <div class="sp"></div>
+                    <el-button size="small" type="primary" @click="saveGen">保存并重启</el-button></div>
+                </template>
+                <el-form label-width="140px" size="small">
+                  <el-row :gutter="12">
+                    <el-col :span="12"><el-form-item label="温度（temp）"><el-input-number v-model="genForm.temp" :step="0.05" :min="0" :max="2" :precision="2"></el-input-number></el-form-item></el-col>
+                    <el-col :span="12"><el-form-item label="Top K"><el-input-number v-model="genForm.topK" :step="5" :min="1" :max="200"></el-input-number></el-form-item></el-col>
+                    <el-col :span="12"><el-form-item label="Top P"><el-input-number v-model="genForm.topP" :step="0.05" :min="0" :max="1" :precision="2"></el-input-number></el-form-item></el-col>
+                    <el-col :span="12"><el-form-item label="Min P"><el-input-number v-model="genForm.minP" :step="0.01" :min="0" :max="1" :precision="2"></el-input-number></el-form-item></el-col>
+                    <el-col :span="12"><el-form-item label="重复惩罚"><el-input-number v-model="genForm.repeatPenalty" :step="0.05" :min="1" :max="2" :precision="2"></el-input-number></el-form-item></el-col>
+                    <el-col :span="12"><el-form-item label="重复窗口"><el-input-number v-model="genForm.repeatLastN" :step="64" :min="0" :max="4096"></el-input-number></el-form-item></el-col>
+                  </el-row>
+                </el-form>
+              </el-card>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="14" style="margin-top:14px">
+            <el-col :xs="24" :md="24">
+              <el-card class="card" shadow="never">
+                <template #header>
+                  <div style="display:flex;align-items:center"><b>推理参数默认值</b><span class="sub" style="margin-left:10px">当前引擎实际生效的采样参数</span></div>
+                </template>
+                <el-table :data="paramRows" size="small" max-height="720" stripe>
+                  <el-table-column label="参数" width="300"><template #default="{row}">{{ cnOf(row.k) }}</template></el-table-column>
+                  <el-table-column label="值"><template #default="{row}">{{ row.v }}</template></el-table-column>
+                </el-table>
+              </el-card>
+            </el-col>
+          </el-row>
+        </div>
+
+        <div v-else-if="route==='api'">
+          <el-row :gutter="14">
+            <el-col :xs="24" :md="12">
+              <el-card class="card" shadow="never">
+                <template #header><b>请求</b></template>
+                <div style="display:flex;gap:8px;margin-bottom:12px">
+                  <el-select v-model="apiReq.method" size="small" style="width:110px">
+                    <el-option label="POST" value="POST"></el-option><el-option label="GET" value="GET"></el-option>
+                  </el-select>
+                  <el-input v-model="apiReq.path" size="small" placeholder="/v1/chat/completions"></el-input>
+                </div>
+                <div style="display:flex;gap:8px;margin-bottom:12px">
+                  <el-input v-model="apiReq.key" size="small" placeholder="API Key（已自动填入）"></el-input>
+                  <span class="sub" style="white-space:nowrap;line-height:32px">密钥走请求头，不放进 JSON</span>
+                </div>
+                <el-input v-model="apiReq.body" type="textarea" :rows="8" resize="vertical"
+                  placeholder='{"model":"qwen3-8b","messages":[{"role":"user","content":"你好"}]}'></el-input>
+                <div style="display:flex;gap:10px;margin-top:12px;align-items:center">
+                  <el-button type="primary" size="small" :disabled="apiBusy" @click="runApi">{{ apiBusy ? '请求中…' : '发送请求' }}</el-button>
+                  <el-button size="small" @click="copyBody">复制 JSON</el-button>
+                  <el-button size="small" @click="copyCurl">复制 curl</el-button>
+                  <span class="sub">{{ apiMs ? apiMs + ' ms' : '' }}</span>
+                </div>
+              </el-card>
+            </el-col>
+            <el-col :xs="24" :md="12">
+              <el-card class="card" shadow="never">
+                <template #header><b>响应</b></template>
+                <pre style="max-height:420px;overflow:auto;background:#0f172a;color:#cbd5e1;
+                  padding:14px;border-radius:10px;font-size:12px;line-height:1.6;margin:0">{{ apiResp || '还没有请求' }}</pre>
+              </el-card>
+            </el-col>
+          </el-row>
+        </div>
+
+        <div v-if="route==='api'" style="margin-top:14px">
+          <el-card class="card" shadow="never">
+            <template #header>
+              <div style="display:flex;align-items:center"><b>外部调用示例</b>
+                <span class="sub" style="margin-left:8px">在其他服务/脚本里调用</span>
+                <div class="sp"></div>
+                <el-button size="small" @click="copyExample('curl')">复制 curl</el-button></div>
+            </template>
+            <el-descriptions :column="2" size="small" border style="margin-bottom:12px">
+              <el-descriptions-item label="接口地址">{{ extBase }}/v1</el-descriptions-item>
+              <el-descriptions-item label="鉴权">Authorization: Bearer 你的密钥</el-descriptions-item>
+              <el-descriptions-item label="模型名">qwen3-8b</el-descriptions-item>
+              <el-descriptions-item label="对话接口">POST {{ extBase }}/v1/chat/completions</el-descriptions-item>
+            </el-descriptions>
+
+            <div class="sub" style="margin:10px 0 6px">curl</div>
+            <pre class="codeblock">{{ extCurl }}</pre>
+
+            <div class="sub" style="margin:14px 0 6px">Python（OpenAI SDK）</div>
+            <pre class="codeblock">{{ extPython }}</pre>
+
+            <div class="sub" style="margin:14px 0 6px">Node.js / 浏览器 fetch</div>
+            <pre class="codeblock">{{ extNode }}</pre>
+
+            <div class="sub" style="margin:14px 0 6px">iframe 嵌入（免登录）</div>
+            <pre class="codeblock">{{ extIframe }}</pre>
+            <div class="sub" style="font-size:11.5px">令牌可在「系统设置 → 嵌入到其他系统」里获取。</div>
+          </el-card>
+        </div>
+
+        <div v-else-if="route==='ops'">
+          <div class="grid g4">
+            <el-card class="card" shadow="hover"><div class="sub">引擎</div><div style="margin-top:6px"><el-tag :type="ops.up?'success':'danger'" size="small">{{ ops.up?'运行中':'已停止' }}</el-tag></div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">显存</div><div class="num">{{ ops.vram }}<small style="font-size:12px"> MB</small></div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">并发请求</div>
+              <div class="num" :style="{color: metrics.active > 0 ? '#2b6cf6' : '#0f172a'}">{{ metrics.active }}</div></el-card>
+
+            <el-card class="card" shadow="hover"><div class="sub">运行时长</div><div class="num" style="font-size:18px">{{ ops.uptime }}</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">CPU 核心温度</div>
+              <div class="num" style="font-size:20px">{{ sensors.cpuMax != null ? sensors.cpuMax + ' °C' : '—' }}</div>
+              <div class="sub" style="font-size:11px">Core Max</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">CPU 封装温度</div>
+              <div class="num" style="font-size:20px">{{ sensors.cpu != null ? sensors.cpu + ' °C' : '—' }}</div>
+              <div class="sub" style="font-size:11px">CPU Package</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">显卡核心温度</div>
+              <div class="num" style="font-size:20px">{{ sensors.gpu != null ? sensors.gpu + ' °C' : '—' }}</div>
+              <div class="sub" style="font-size:11px">GPU Core</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">显存温度</div>
+              <div class="num" style="font-size:20px">{{ sensors.vram != null ? sensors.vram + ' °C' : '—' }}</div>
+              <div class="sub" style="font-size:11px">{{ sensors.vram != null ? 'GPU Memory' : '该显卡不提供' }}</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">硬盘温度</div>
+              <div class="num" style="font-size:20px">{{ sensors.disk != null ? sensors.disk + ' °C' : '—' }}</div>
+              <div class="sub" style="font-size:11px">最高盘温</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">内存温度</div>
+              <div class="num" style="font-size:20px">{{ sensors.mem != null ? sensors.mem + ' °C' : '—' }}</div>
+              <div class="sub" style="font-size:11px">{{ sensors.mem != null ? 'DIMM' : '主板无传感器' }}</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">CPU 占用</div>
+              <div class="num" style="font-size:20px">{{ sensors.cpuLoad != null ? sensors.cpuLoad + '%' : '—' }}</div>
+              <div class="sub" style="font-size:11px">CPU Total</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">显卡占用</div>
+              <div class="num" style="font-size:20px">{{ sensors.activity != null ? sensors.activity + '%' : '—' }}</div>
+              <div class="sub" style="font-size:11px">GPU Activity</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">风扇转速</div>
+              <div class="num" style="font-size:20px">{{ sensors.fanGpu != null ? sensors.fanGpu : '—' }}<small style="font-size:12px"> RPM</small></div>
+              <div class="sub" style="font-size:11px">显卡风扇</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">显存占用率</div>
+              <div class="num" style="font-size:20px">{{ ops.vram && sensors.vramTotal ? Math.round(ops.vram / sensors.vramTotal * 100) + '%' : '—' }}</div>
+              <div class="sub" style="font-size:11px">{{ ops.vram }} / {{ sensors.vramTotal }} MB</div></el-card>
+            <el-card class="card" shadow="hover"><div class="sub">内存占用</div>
+              <div class="num" style="font-size:20px">{{ sensors.ramPct != null ? sensors.ramPct + '%' : '—' }}</div>
+              <div class="sub" style="font-size:11px">{{ sensors.ramUsed }} / {{ sensors.ramTotal }} GB</div></el-card>
+          </div>
+          <el-card class="card" shadow="never" style="margin-top:14px">
+            <template #header><b>引擎控制</b></template>
+            <el-space wrap>
+              <el-button type="primary" :disabled="ops.up" @click="opsAct('start')">启动</el-button>
+              <el-button :disabled="!ops.up" @click="opsAct('restart')">重启（快速）</el-button>
+              <el-button :disabled="!ops.up" @click="opsAct('think')">重启（思考）</el-button>
+              <el-button type="danger" plain :disabled="!ops.up" @click="opsAct('stop')">停止</el-button>
+              <el-divider direction="vertical"></el-divider>
+              <el-button @click="opsAct('restart-gateway')">重启网关</el-button>
+              <el-button @click="opsAct('restart-frp')">重启隧道</el-button>
+            </el-space>
+          </el-card>
+          <el-card class="card" shadow="never" style="margin-top:14px">
+            <template #header>
+              <div style="display:flex;align-items:center"><b>显存与温度趋势</b>
+                <span class="sub" style="margin-left:8px">每 30 秒采样</span>
+                <div class="sp"></div>
+                <span class="sub">共 {{ metrics.series.length }} 个采样点</span></div>
+            </template>
+            <div ref="chartOps" class="chart" style="height:260px"></div>
+          </el-card>
+
+          <el-card class="card" shadow="never" style="margin-top:14px">
+            <template #header><b>推理参数</b><span class="sub" style="margin-left:10px">保存后需重启引擎</span></template>
+            <el-form label-width="140px" style="max-width:600px">
+              <el-row :gutter="16">
+                <el-col :span="12"><el-form-item label="上下文长度"><el-input-number v-model="cfgForm.contextSize" :step="1024" :min="2048" :max="131072"></el-input-number></el-form-item></el-col>
+                <el-col :span="12"><el-form-item label="GPU 层数"><el-input-number v-model="cfgForm.gpuLayers" :min="0" :max="99"></el-input-number></el-form-item></el-col>
+                <el-col :span="12"><el-form-item label="KV 精度"><el-select v-model="cfgForm.kvCacheType"><el-option label="f16" value="f16"></el-option><el-option label="q8_0" value="q8_0"></el-option><el-option label="q4_0" value="q4_0"></el-option></el-select></el-form-item></el-col>
+                <el-col :span="12"><el-form-item label="Flash Attention"><el-switch v-model="cfgForm.flashAttention"></el-switch></el-form-item></el-col>
+                <el-col :span="12"><el-form-item label="CPU 线程"><el-input-number v-model="cfgForm.threads" :min="1" :max="32"></el-input-number></el-form-item></el-col>
+                <el-col :span="12"><el-form-item label="服务端口"><el-input-number v-model="cfgForm.port" :min="1024" :max="65535"></el-input-number></el-form-item></el-col>
+              </el-row>
+              <el-form-item><el-space><el-button @click="saveCfg">保存配置</el-button><el-button type="primary" @click="saveRestart">保存并重启</el-button></el-space></el-form-item>
+            </el-form>
+          </el-card>
+          <el-row :gutter="14" style="margin-top:14px">
+            <el-col :xs="24" :md="9">
+              <el-card class="card" shadow="never">
+                <template #header><b>运行环境</b></template>
+                <el-descriptions :column="1" size="small" border>
+                  <el-descriptions-item label="主机名">{{ sys.host || '–' }}</el-descriptions-item>
+                  <el-descriptions-item label="处理器">{{ sys.cpuName || '–' }}</el-descriptions-item>
+                  <el-descriptions-item label="核心 / 线程">{{ sys.cpuCores }} 核 / {{ sys.cpuThreads }} 线程 · {{ sys.cpuMhz }} MHz</el-descriptions-item>
+                  <el-descriptions-item label="内存">{{ (sys.ramTotalGB - sys.ramFreeGB).toFixed(1) }} / {{ sys.ramTotalGB }} GB 已用</el-descriptions-item>
+                  <el-descriptions-item label="显卡">{{ sys.gpu || '–' }}</el-descriptions-item>
+                  <el-descriptions-item label="驱动">{{ sys.driver || '–' }}</el-descriptions-item>
+                  <el-descriptions-item label="系统">{{ sys.os }} ({{ sys.osBuild }})</el-descriptions-item>
+                  <el-descriptions-item label="开机时长">{{ sys.uptimeHours }} 小时</el-descriptions-item>
+                  <el-descriptions-item label="C 盘">{{ sys.diskTotalGB }} GB 总 / {{ sys.diskFreeGB }} GB 可用</el-descriptions-item>
+                  <el-descriptions-item label="网关">{{ sys.gateway ? '在线' : '离线' }}</el-descriptions-item>
+                  <el-descriptions-item label="隧道">{{ sys.frp ? '在线' : '离线' }}</el-descriptions-item>
+                </el-descriptions>
+                <el-space style="margin-top:12px">
+                  <el-button size="small" @click="openExport">导出配置</el-button>
+                  <el-button size="small" @click="downloadLog">下载日志</el-button>
+                </el-space>
+              </el-card>
+            </el-col>
+            <el-col :xs="24" :md="15">
+              <el-card class="card" shadow="never">
+                <template #header><div style="display:flex;align-items:center"><b>运行日志</b><div class="sp"></div><el-button size="small" @click="loadOpsLogs">刷新</el-button></div></template>
+                <pre style="flex:1;min-height:320px;max-height:520px;overflow:auto;background:#0f172a;color:#cbd5e1;padding:14px;border-radius:10px;font-size:12px;line-height:1.6;margin:0">{{ opsLogs.join('\n') || '暂无日志' }}</pre>
+              </el-card>
+            </el-col>
+          </el-row>
+        </div>
+
+        <div v-else-if="route==='learn'" class="learn">
+          <div class="learnwrap">
+            <aside class="learnnav">
+              <button v-for="s in learnTabs" :key="s.k" class="learnitem" :class="{ on: learnTab === s.k }" @click="learnTab = s.k">
+                <span class="lnum">{{ s.n }}</span>
+                <span>{{ s.t }}</span>
+              </button>
+            </aside>
+
+            <div class="learnbody">
+
+              <!-- 1 全景 -->
+              <div v-if="learnTab === 'overview'">
+                <el-card class="card" shadow="never">
+                  <template #header><div style="display:flex;align-items:center"><b>AI 是怎么运行的</b><span class="sub" style="margin-left:8px">用你这台机器当教材</span></div></template>
+                  <div class="flow">
+                    <div class="fnode"><b>1 用户输入</b><span>浏览器 / 脚本 / iframe</span></div>
+                    <div class="farrow">→</div>
+                    <div class="fnode"><b>2 前端</b><span>app.html 组请求</span></div>
+                    <div class="farrow">→</div>
+                    <div class="fnode"><b>3 网关</b><span>server.js 鉴权·计费·转发</span></div>
+                    <div class="farrow">→</div>
+                    <div class="fnode"><b>4 推理引擎</b><span>llama-server :8080</span></div>
+                    <div class="farrow">→</div>
+                    <div class="fnode"><b>5 模型</b><span>GGUF 权重 · GPU 计算</span></div>
+                  </div>
+                  <el-alert type="info" :closable="false" show-icon style="margin-top:14px"
+                    title="一句话：前端只负责收发消息，网关负责人和钱，引擎负责用模型算 token；模型本身只会做一件事——预测下一个 token。"></el-alert>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>五个组件，各自在哪</b></template>
+                  <el-table :data="compRows" size="small">
+                    <el-table-column label="组件" width="150"><template #default="{row}"><b>{{ row.name }}</b></template></el-table-column>
+                    <el-table-column label="进程 / 端口" width="150"><template #default="{row}">{{ row.port }}</template></el-table-column>
+                    <el-table-column label="负责什么"><template #default="{row}">{{ row.duty }}</template></el-table-column>
+                    <el-table-column label="源码" width="240"><template #default="{row}">{{ row.src }}</template></el-table-column>
+                  </el-table>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>一次对话被拆成 6 步</b></template>
+                  <el-steps :active="6" align-center finish-status="success" style="margin-bottom:16px">
+                    <el-step title="组请求" description="messages 数组 + 采样参数"></el-step>
+                    <el-step title="鉴权" description="校验会话或 API Key"></el-step>
+                    <el-step title="限额" description="余额 / 日额度 / 每分钟限流"></el-step>
+                    <el-step title="转发" description="网关 → 引擎 /v1/chat/completions"></el-step>
+                    <el-step title="推理" description="分词 → 前向计算 → 采样下一个 token"></el-step>
+                    <el-step title="回传" description="SSE 流式或一次性 JSON"></el-step>
+                  </el-steps>
+                  <el-table :data="flowRows" size="small">
+                    <el-table-column label="环节" width="110"><template #default="{row}">{{ row.step }}</template></el-table-column>
+                    <el-table-column label="发生了什么"><template #default="{row}">{{ row.what }}</template></el-table-column>
+                    <el-table-column label="在你机器上的位置" width="250"><template #default="{row}">{{ row.where }}</template></el-table-column>
+                  </el-table>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>一个请求长什么样</b></template>
+                  <div class="sub" style="margin-bottom:8px">前端发给网关（也是你直接调接口时发的）：</div>
+                  <pre class="labpre">{{ reqSample }}</pre>
+                  <div class="sub" style="margin:10px 0 8px">引擎返回（非流式，节选）：</div>
+                  <pre class="labpre">{{ respSample }}</pre>
+                  <div class="sub" style="margin:10px 0 8px">流式（stream: true）返回的是多行 SSE，每行一个 JSON 片段：</div>
+                  <pre class="labpre">{{ sseSample }}</pre>
+                  <div class="ver">
+                    <b>看点</b>：① messages 里角色分工（system 定规矩、user 是问题、assistant 是历史回答）<br>
+                    ② usage 里 prompt_tokens / completion_tokens 就是计费用的量<br>
+                    ③ finish_reason 为 stop 表示正常结束，length 表示被 max_tokens 截断
+                  </div>
+                </el-card>
+              </div>
+
+              <!-- 2 核心概念 -->
+              <div v-if="learnTab === 'basics'">
+                <el-card class="card" shadow="never">
+                  <template #header><b>八个必须先搞懂的概念</b></template>
+                  <div v-for="c in concepts" :key="c.t" class="concept">
+                    <b>{{ c.t }}</b>
+                    <p>{{ c.d }}</p>
+                    <div class="sub">在你这台机器上：{{ c.here }}</div>
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>模型规模对比（你机器上的真实数据）</b></template>
+                  <el-table :data="modelRows" size="small">
+                    <el-table-column label="模型" width="260"><template #default="{row}">{{ row.name }}</template></el-table-column>
+                    <el-table-column label="文件大小" width="100"><template #default="{row}">{{ row.size }}</template></el-table-column>
+                    <el-table-column label="显存估算" width="100"><template #default="{row}">{{ row.vram }}</template></el-table-column>
+                    <el-table-column label="速度" width="90"><template #default="{row}">{{ row.speed }}</template></el-table-column>
+                    <el-table-column label="适合"><template #default="{row}">{{ row.good }}</template></el-table-column>
+                  </el-table>
+                  <div class="ver" style="margin-top:12px">
+                    <b>结论</b>：参数量越大越聪明但越慢、越吃显存。8B 适合复杂问题，4B 平衡，1.5B 适合简单任务。
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>上下文窗口与显存的关系</b></template>
+                  <div class="sub" style="line-height:2">
+                    上下文窗口（config.json 的 contextSize，当前 32768）是模型一次能看到的 token 上限。它越大，需要的 KV cache 越大：<br>
+                    · KV cache 存放每一层的注意力计算结果，避免重复计算，但每多 1 个 token 都要占显存<br>
+                    · 本机把 KV 量化成 q4_0（启动参数 -ctk/-ctv），所以 32K 还能塞进 8G 显存<br>
+                    · 上下文越长，显存占用越高、速度越慢；对话页顶部的「上下文 x / y」就是当前会话的占用<br>
+                    · 超长对话变慢、显存吃紧时，可以先切小上下文或换小模型
+                  </div>
+                </el-card>
+              </div>
+
+              <!-- 3 学习路线 -->
+              <div v-if="learnTab === 'roadmap'">
+                <el-card class="card" shadow="never">
+                  <template #header><b>四层学习路线</b></template>
+                  <el-row :gutter="14">
+                    <el-col :xs="24" :sm="12" :md="6">
+                      <div class="lvl"><b>第 1 层 · 模型与应用</b>
+                        <p>训练 vs 推理、参数规模、token、上下文窗口。</p>
+                        <span class="sub">1 周 · 先建立直觉，不碰公式</span></div>
+                    </el-col>
+                    <el-col :xs="24" :sm="12" :md="6">
+                      <div class="lvl"><b>第 2 层 · API 与提示</b>
+                        <p>messages 角色、采样参数、流式 SSE、工具调用。</p>
+                        <span class="sub">1–2 周 · 用 API 测试页反复试</span></div>
+                    </el-col>
+                    <el-col :xs="24" :sm="12" :md="6">
+                      <div class="lvl"><b>第 3 层 · 推理与部署</b>
+                        <p>GGUF、量化、KV cache、显存与并发、llama.cpp 参数。</p>
+                        <span class="sub">2–3 周 · 看监控曲线</span></div>
+                    </el-col>
+                    <el-col :xs="24" :sm="12" :md="6">
+                      <div class="lvl"><b>第 4 层 · 真实应用</b>
+                        <p>RAG 检索增强、Agent / MCP、微调、评测。</p>
+                        <span class="sub">进阶 · 做一个自己的小项目</span></div>
+                    </el-col>
+                  </el-row>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header>
+                    <div style="display:flex;align-items:center"><b>8 周学习计划</b>
+                      <span class="sub" style="margin-left:8px">点每周下面的按钮可标记完成，进度存在本地</span>
+                      <div class="sp"></div>
+                      <span class="sub">已完成 {{ weekDoneCount }} / 8</span></div>
+                  </template>
+                  <el-progress :percentage="weekPct" :stroke-width="8"
+                    :status="weekPct === 100 ? 'success' : ''" style="margin-bottom:16px"></el-progress>
+
+                  <div v-for="(w, i) in weekPlan" :key="w.w" class="wkcard" :class="{ done: weekDone[i] }">
+                    <div class="wkhead">
+                      <span class="wknum">第 {{ w.w }} 周</span>
+                      <b>{{ w.topic }}</b>
+                      <div class="sp"></div>
+                      <el-button size="small" :type="weekDone[i] ? 'success' : ''" plain @click="toggleWeek(i)">
+                        {{ weekDone[i] ? '已完成' : '标记完成' }}
+                      </el-button>
+                    </div>
+                    <div class="wkbody">
+                      <div class="wklabel">目标</div>
+                      <p>{{ w.goal }}</p>
+
+                      <div class="wklabel">学习要点</div>
+                      <ul class="wkul">
+                        <li v-for="(pt, j) in w.points" :key="j">{{ pt }}</li>
+                      </ul>
+
+                      <div class="wklabel">动手任务</div>
+                      <ul class="wkul">
+                        <li v-for="(tk, j) in w.tasks" :key="j">{{ tk }}</li>
+                      </ul>
+
+                      <div class="wkgrid">
+                        <div><span class="wklabel">产出</span>{{ w.output }}</div>
+                        <div><span class="wklabel">验收标准</span>{{ w.check }}</div>
+                      </div>
+                      <div class="sub" style="margin-top:8px">推荐资源：{{ w.resource }}</div>
+                    </div>
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>学完能做什么</b></template>
+                  <div class="sub" style="line-height:2">
+                    第 1 层：能解释「为什么 32K 上下文会吃显存」「temperature 是干嘛的」<br>
+                    第 2 层：能自己写个调用接口的小程序，支持流式输出和多轮对话<br>
+                    第 3 层：能调 llama.cpp 参数、切换模型、看懂监控曲线<br>
+                    第 4 层：能做一个文档问答（RAG）或让模型调用本地工具的应用
+                  </div>
+                </el-card>
+              </div>
+
+              <!-- 4 实验手册 -->
+              <div v-if="learnTab === 'labs'">
+                <el-card class="card" shadow="never">
+                  <template #header>
+                    <div style="display:flex;align-items:center"><b>实验手册</b>
+                      <span class="sub" style="margin-left:8px">点开每一项照着做；都有「预期」和「怎么验证」</span></div>
+                  </template>
+                  <el-collapse v-model="activeLab">
+                    <el-collapse-item name="1">
+                      <template #title><b>实验 1 · 一次最小调用，看返回值</b></template>
+                      <p class="sub">目标：搞清请求和响应里每个字段是什么。</p>
+                      <div class="sub">用 API 测试页发送，或直接 curl：</div>
+                      <pre class="labpre">{{ lab1 }}</pre>
+                      <div class="ver">
+                        <b>预期</b>：choices[0].message.content 是回答；usage 里有 prompt_tokens / completion_tokens；model 是 qwen3-8b。<br>
+                        <b>验证</b>：把 max_tokens 改成 8，再发一次，看 finish_reason 变成 length，回答被截断。
+                      </div>
+                      <div class="sub" style="margin-top:8px">思考：为什么 prompt_tokens 每次不是你输入的字数？</div>
+                    </el-collapse-item>
+
+                    <el-collapse-item name="2">
+                      <template #title><b>实验 2 · 采样参数：temperature / top_p / top_k</b></template>
+                      <p class="sub">目标：感受随机性参数对输出的影响。</p>
+                      <pre class="labpre">{{ lab2 }}</pre>
+                      <div class="ver">
+                        <b>预期</b>：temperature=0.2 时答案稳定、几乎每次一样；1.1 时用词发散、偶尔跑题。<br>
+                        <b>验证</b>：同一个问题发 3 次，对比内容差异；再把 top_p 降到 0.5 看是否更保守。
+                      </div>
+                      <div class="sub" style="margin-top:8px">思考：写代码时温度该用多少？写文案呢？</div>
+                    </el-collapse-item>
+
+                    <el-collapse-item name="3">
+                      <template #title><b>实验 3 · 流式输出 SSE</b></template>
+                      <p class="sub">目标：理解「边生成边显示」是怎么实现的。</p>
+                      <pre class="labpre">{{ lab3 }}</pre>
+                      <div class="ver">
+                        <b>预期</b>：一行行 data: {...}，每行带一小段 content，最后一行 data: [DONE]。<br>
+                        <b>验证</b>：在 API 测试页把 stream 设为 true 点发送，看响应是一行行出现的；或浏览器 F12 → Network → EventStream。
+                      </div>
+                      <div class="sub" style="margin-top:8px">思考：流式模式下，usage 什么时候才统计到？</div>
+                    </el-collapse-item>
+
+                    <el-collapse-item name="4">
+                      <template #title><b>实验 4 · 系统提示词（system）的作用</b></template>
+                      <p class="sub">目标：理解 system 消息如何控制模型行为。</p>
+                      <pre class="labpre">{{ lab4 }}</pre>
+                      <div class="ver">
+                        <b>预期</b>：加了 system「你是一个简洁的助手，回答不超过三句话」后，回答明显变短。<br>
+                        <b>验证</b>：对话页顶部的「系统提示词」栏填这句话，再发问；清空后再发问对比。
+                      </div>
+                    </el-collapse-item>
+
+                    <el-collapse-item name="5">
+                      <template #title><b>实验 5 · 多轮对话：messages 数组</b></template>
+                      <p class="sub">目标：理解模型本身无记忆，对话靠把历史一起发过去。</p>
+                      <div class="ver">
+                        <b>步骤</b>：先发「我叫小明」，再发一条请求，messages 里带上上一轮问答，问「我叫什么」；然后故意不带历史再问一次。<br>
+                        <b>预期</b>：带历史能答出「小明」，不带历史答不出来。<br>
+                        <b>验证</b>：看请求体 messages 的长度；对话页的「上下文 x / y」会随轮数增长。
+                      </div>
+                    </el-collapse-item>
+
+                    <el-collapse-item name="6">
+                      <template #title><b>实验 6 · 上下文与显存</b></template>
+                      <p class="sub">目标：看到上下文窗口如何影响显存和速度。</p>
+                      <div class="ver">
+                        <b>步骤</b>：运行监控 → 推理参数 → 把「上下文长度」改成 8192 → 保存并重启 → 看「显存」卡；再改回 32768 对比。<br>
+                        <b>预期</b>：上下文越大，KV cache 越大，显存占用越高。<br>
+                        <b>验证</b>：对比两次重启后的显存数字；看「显存与温度趋势」曲线。
+                      </div>
+                    </el-collapse-item>
+
+                    <el-collapse-item name="7">
+                      <template #title><b>实验 7 · 网关与计费：一次调用留下了什么</b></template>
+                      <p class="sub">目标：看清网关的鉴权、记账、日志链路。</p>
+                      <pre class="labpre">{{ lab5 }}</pre>
+                      <div class="ver">
+                        <b>预期</b>：发一次请求后，概览的「今日请求 / Tokens / 费用」各加一点；密钥管理 → 明细能看到那条调用；请求日志多一行。<br>
+                        <b>验证</b>：点「验证流程」页的「运行自检」，或手动刷新概览。
+                      </div>
+                    </el-collapse-item>
+
+                    <el-collapse-item name="8">
+                      <template #title><b>实验 8 · 切换模型与速度对比</b></template>
+                      <p class="sub">目标：理解参数量、显存、速度的取舍。</p>
+                      <div class="ver">
+                        <b>步骤</b>：模型信息 → 切换到 4B（或 1.5B）→ 同样问一句 → 看回答速度和显存占用；再切回 8B。<br>
+                        <b>预期</b>：小模型更快、显存更少，但复杂问题答得更粗糙。<br>
+                        <b>验证</b>：看模型页的显存估算、运行监控的显存和并发；记录每次回答耗时。
+                      </div>
+                    </el-collapse-item>
+
+                    <el-collapse-item name="9">
+                      <template #title><b>实验 9 · 用 Python 调你的接口</b></template>
+                      <p class="sub">目标：脱离页面，用代码调用。</p>
+                      <pre class="labpre">{{ labPython }}</pre>
+                      <div class="ver">
+                        <b>预期</b>：终端打印出模型回答。<br>
+                        <b>验证</b>：把 api_key 换成你的密钥，base_url 用 http://127.0.0.1:8081/v1；把 stream=True 改成逐块打印。
+                      </div>
+                    </el-collapse-item>
+
+                    <el-collapse-item name="10">
+                      <template #title><b>实验 10 · 读网关代码：一个请求的完整生命周期</b></template>
+                      <p class="sub">目标：把「网关」从黑盒变成白盒。</p>
+                      <div class="ver">
+                        <b>步骤</b>：打开 C:\AI\gateway\server.js，按顺序读：<br>
+                        ① getSession / extractKey（鉴权）② allowRate / todayUsage（限额）③ proxy()（转发与计时）④ addUsage / logReq（记账与日志）<br>
+                        <b>验证</b>：对照前 9 个实验的现象，说出每个现象对应哪段代码。
+                      </div>
+                    </el-collapse-item>
+                  </el-collapse>
+                </el-card>
+              </div>
+
+              <!-- 5.5 深入教程 -->
+              <div v-if="learnTab === 'deep'">
+                <el-alert type="success" :closable="false" show-icon style="margin-bottom:14px"
+                  title="本页所有代码和输出都是在你机器上真实跑过的结果，不是示例。每一节都按「概念 → 真实请求 → 真实返回 → 练习」组织。"></el-alert>
+
+                <el-card class="card" shadow="never">
+                  <template #header><b>第 1 课 · 一次非流式调用，每个字段都解释</b></template>
+                  <div class="sub" style="margin-bottom:6px">请求（POST /v1/chat/completions）：</div>
+                  <pre class="labpre">{{ d1req }}</pre>
+                  <div class="sub" style="margin:10px 0 6px">真实返回（节选，字段都来自引擎）：</div>
+                  <pre class="labpre">{{ d1res }}</pre>
+                  <el-table :data="d1fields" size="small" style="margin-top:10px">
+                    <el-table-column label="字段" width="190"><template #default="{row}"><code>{{ row.k }}</code></template></el-table-column>
+                    <el-table-column label="含义"><template #default="{row}">{{ row.v }}</template></el-table-column>
+                  </el-table>
+                  <div class="ver" style="margin-top:10px">
+                    <b>本次的真实数字</b>：prompt_tokens 15、completion_tokens 8、total_tokens 23、cached_tokens 3、finish_reason = length。<br>
+                    <b>练习</b>：把 max_tokens 改成 200 再发，看到 finish_reason 变成 stop；把 messages 换成英文问题，比较 prompt_tokens 变化。
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>第 2 课 · Token、上下文与显存（带本机真实参数）</b></template>
+                  <div class="sub" style="line-height:2">
+                    引擎的 /v1/models 返回的模型元信息里写着：<br>
+                    · n_ctx = 32768（上下文窗口）<br>
+                    · n_vocab = 151936（词表大小，决定 token 的可能性数量）<br>
+                    · n_params = 8,190,735,360（约 8.2B 参数）<br>
+                    · size = 5,021,827,072 字节（约 4.68 GB，Q4_K 量化后）<br>
+                    · ftype = "Q4_K - Medium"（量化格式）
+                  </div>
+                  <pre class="labpre">显存粗略估算：
+  权重 ≈ 文件大小（4.68 GB）
+  KV Cache ≈ 上下文/1024 × 每 1K 的 KV 占用
+             （本机用 -ctk q4_0 -ctv q4_0 量化 KV，比 f16 省一半以上）
+  合计 ≈ 6–7 GB（运行监控里看到的 6400–7000 MB 就是这个）</pre>
+                  <div class="ver">
+                    <b>怎么看</b>：对话页顶部的「上下文 x / y」是当前会话占用；运行监控的「显存」是整机占用。<br>
+                    <b>练习（实验 6）</b>：在运行监控把「最大上下文」改成 8192，保存并重启，对比显存变化——你会直接看到 KV Cache 的代价。
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>第 3 课 · 流式输出：SSE 长什么样，怎么读</b></template>
+                  <div class="sub" style="margin-bottom:6px">真实返回（curl -N，前几行）：</div>
+                  <pre class="labpre">{{ d3sse }}</pre>
+                  <div class="sub" style="line-height:2">
+                    · 每行以 data: 开头，后面是一个 JSON；<br>
+                    · delta.content 是这一小块新增的文字（可能是一个字、一个词或空）；<br>
+                    · 最后一行是 data: [DONE]；<br>
+                    · 流式下 usage/timings 出现在最后一块或末尾，计费在请求结束时结算。
+                  </div>
+                  <div class="sub" style="margin:10px 0 6px">用 Python 读流（OpenAI SDK）：</div>
+                  <pre class="labpre">{{ d3py }}</pre>
+                  <div class="ver">
+                    <b>练习</b>：把 max_tokens 设 10，观察流式只返回 10 个 token 就停；再改成非流式对比总耗时。
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>第 4 课 · 工具调用（Function Calling）——实测可用的完整流程</b></template>
+                  <div class="sub" style="margin-bottom:6px">请求里带上 tools 定义：</div>
+                  <pre class="labpre">{{ d4req }}</pre>
+                  <div class="sub" style="margin:10px 0 6px">模型不会直接回答，而是返回要调用的工具和参数（实测输出）：</div>
+                  <pre class="labpre">{{ d4res }}</pre>
+                  <div class="sub" style="margin:10px 0 6px">你的代码执行工具，把结果以 role=tool 回传，再请求一次：</div>
+                  <pre class="labpre">{{ d4py }}</pre>
+                  <div class="ver">
+                    <b>关键理解</b>：模型只负责「决定调用哪个函数、传什么参数」；真正执行的是你的代码。参数是 JSON 字符串，要自己解析；工具调用失败要有超时和重试。<br>
+                    <b>练习</b>：把工具换成 get_time（返回当前时间）或 read_file（读本地文件），跑通完整两轮。
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>第 5 课 · 多轮对话、系统提示词与上下文管理</b></template>
+                  <div class="sub" style="line-height:2">
+                    模型没有记忆。所谓多轮对话，就是每一轮都把历史消息一起发过去：
+                  </div>
+                  <pre class="labpre">{{ d5msg }}</pre>
+                  <div class="sub" style="line-height:2">
+                    · system：定规矩（角色、风格、限制），放在最前面；<br>
+                    · user：用户说的话；<br>
+                    · assistant：模型之前说过的话；<br>
+                    · 历史越长，prompt_tokens 越大、越慢、越贵（看 usage 就知道）；<br>
+                    · 长对话要压缩：只保留最近 N 轮、或把前面的对话总结成一段放进 system。
+                  </div>
+                  <div class="ver">
+                    <b>本平台怎么做</b>：对话页左侧的会话列表把消息存在服务端 data/sessions.json；对话页顶部「系统提示词」栏会把内容作为 system 消息发送；「上下文 x / y」提示你离窗口上限还有多远。当百分比变黄/变红就该清空或新建会话了。
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>第 6 课 · 网关代码导读：一个请求从进来到返回</b></template>
+                  <div class="sub" style="margin-bottom:6px">在 C:\AI\gateway\server.js 里按顺序看：</div>
+                  <el-table :data="d6steps" size="small">
+                    <el-table-column label="顺序" width="60"><template #default="{row}">{{ row.n }}</template></el-table-column>
+                    <el-table-column label="做什么" width="220"><template #default="{row}">{{ row.what }}</template></el-table-column>
+                    <el-table-column label="代码位置 / 函数"><template #default="{row}">{{ row.code }}</template></el-table-column>
+                  </el-table>
+                  <div class="ver" style="margin-top:10px">
+                    <b>错误码对照</b>：401 密钥无效；402 余额不足；403 密钥停用/权限不足；429 限流或超日额度；502 引擎不可用。<br>
+                    <b>练习</b>：故意把密钥改错一位发请求，看返回的 code；再停掉引擎发一次，看 502。
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>第 7 课 · RAG 最小实现（可运行）</b></template>
+                  <div class="sub" style="line-height:2">
+                    思路：把文档切成小段 → 每段转成向量 → 提问时找最相似的几段 → 拼进提示词让模型回答。<br>
+                    本机暂无 embedding 模型，下面用 Python 的 sentence-transformers（一次下载，之后离线）。
+                  </div>
+                  <pre class="labpre">{{ d7rag }}</pre>
+                  <div class="ver">
+                    <b>练习</b>：准备 5 篇 txt 文档，跑通后对比「检索」与「不检索」的回答；再调 chunk 大小（300/500/800 字）看效果差异。
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>第 8 课 · 评测：怎么证明模型回答得好</b></template>
+                  <div class="sub" style="line-height:2">
+                    不要凭感觉「好像变好了」。建一个小测试集，自动跑、自动打分：
+                  </div>
+                  <pre class="labpre">{{ d8eval }}</pre>
+                  <div class="ver">
+                    <b>指标</b>：通过率（命中关键词/格式正确）、平均耗时、失败样例。<br>
+                    <b>练习</b>：准备 10 个问题，分别跑 8B 和 4B，记录通过率和耗时；再改一条 system 提示词对比。
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>第 9 课 · 本机的引擎启动参数（实际命令）</b></template>
+                  <div class="sub" style="margin-bottom:6px">C:\AI\launch.ps1 拼出来的命令大致是：</div>
+                  <pre class="labpre">{{ d9cmd }}</pre>
+                  <el-table :data="d9args" size="small">
+                    <el-table-column label="参数" width="170"><template #default="{row}"><code>{{ row.k }}</code></template></el-table-column>
+                    <el-table-column label="作用"><template #default="{row}">{{ row.v }}</template></el-table-column>
+                  </el-table>
+                  <div class="ver" style="margin-top:10px">
+                    <b>练习</b>：改 config.json 里的 threads / kvCacheType，重启后对比速度与显存；看启动日志确认参数生效。
+                  </div>
+                </el-card>
+              </div>
+
+              <!-- 5 验证流程 -->
+              <div v-if="learnTab === 'verify'">
+                <el-card class="card" shadow="never">
+                  <template #header>
+                    <div style="display:flex;align-items:center"><b>一键自检</b>
+                      <span class="sub" style="margin-left:8px">检查整条链路是否通</span>
+                      <div class="sp"></div>
+                      <el-button size="small" type="primary" :loading="testing" @click="runSelfTest">{{ testing ? '检查中…' : '运行自检' }}</el-button></div>
+                  </template>
+                  <div v-if="!selfTests.length" class="sub">点右上角「运行自检」，会依次检查：网关会话 → 模型列表 → 引擎健康 → 一次真实对话 → 用量记账 → 日志记录。</div>
+                  <div v-for="(s, i) in selfTests" :key="i" class="strow">
+                    <el-tag :type="s.ok === true ? 'success' : s.ok === false ? 'danger' : 'info'" size="small">
+                      {{ s.ok === true ? '通过' : s.ok === false ? '失败' : '跳过' }}
+                    </el-tag>
+                    <b style="margin-left:10px">{{ s.name }}</b>
+                    <span class="sub" style="margin-left:10px">{{ s.detail }}</span>
+                    <div class="sp"></div>
+                    <span class="sub" v-if="s.ms">{{ s.ms }} ms</span>
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>手工验证清单（从下到上逐层确认）</b></template>
+                  <el-table :data="verifyRows" size="small">
+                    <el-table-column label="检查点" width="150"><template #default="{row}">{{ row.point }}</template></el-table-column>
+                    <el-table-column label="怎么做/看什么" width="260"><template #default="{row}">{{ row.how }}</template></el-table-column>
+                    <el-table-column label="通过的标准"><template #default="{row}">{{ row.pass }}</template></el-table-column>
+                  </el-table>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>出错时怎么排查</b></template>
+                  <el-table :data="errorRows" size="small">
+                    <el-table-column label="现象" width="220"><template #default="{row}">{{ row.sym }}</template></el-table-column>
+                    <el-table-column label="可能原因" width="260"><template #default="{row}">{{ row.cause }}</template></el-table-column>
+                    <el-table-column label="处理"><template #default="{row}">{{ row.fix }}</template></el-table-column>
+                  </el-table>
+                </el-card>
+              </div>
+
+              <!-- 5.5 完整路线（2026） -->
+              <div v-if="learnTab === 'full'">
+                <el-card class="card" shadow="never">
+                  <template #header>
+                    <div style="display:flex;align-items:center"><b>完整学习路线（2026 版）</b>
+                      <span class="sub" style="margin-left:8px">从会用 AI 到能做 AI 应用，按阶段推进</span></div>
+                  </template>
+                  <el-alert type="info" :closable="false" show-icon style="margin-bottom:14px"
+                    title="主线目标：能独立做出并讲清楚一个 RAG 项目和一个 Agent 项目。下面的阶段可按需跳读，先做再补理论。"></el-alert>
+                  <div v-for="st in stages" :key="st.k" class="stage">
+                    <div class="stagehead"><span class="stagenum">{{ st.k }}</span><b>{{ st.t }}</b>
+                      <span class="sub" style="margin-left:8px">{{ st.dur }}</span></div>
+                    <div class="sub" style="margin-bottom:6px">{{ st.goal }}</div>
+                    <ul class="wkul"><li v-for="(x, j) in st.points" :key="j">{{ x }}</li></ul>
+                    <div class="sub"><b>资源：</b><span v-for="(r, j) in st.res" :key="j">{{ j ? ' · ' : '' }}<a :href="r.u" target="_blank" rel="noreferrer">{{ r.n }}</a></span></div>
+                  </div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>2026 年必须知道的 7 个新概念</b></template>
+                  <el-table :data="fresh" size="small">
+                    <el-table-column label="概念" width="170"><template #default="{row}"><b>{{ row.t }}</b></template></el-table-column>
+                    <el-table-column label="是什么"><template #default="{row}">{{ row.d }}</template></el-table-column>
+                    <el-table-column label="和本机的关系" width="240"><template #default="{row}">{{ row.here }}</template></el-table-column>
+                  </el-table>
+                </el-card>
+              </div>
+
+              <!-- 5.6 学习记录 -->
+              <div v-if="learnTab === 'log'">
+                <el-card class="card" shadow="never">
+                  <template #header>
+                    <div style="display:flex;align-items:center"><b>我的学习记录</b>
+                      <span class="sub" style="margin-left:8px">每周写几句心得，自动保存在本机浏览器</span>
+                      <div class="sp"></div>
+                      <el-button size="small" @click="exportLog">导出记录</el-button>
+                      <el-button size="small" type="primary" @click="saveNotes">保存</el-button></div>
+                  </template>
+                  <el-alert type="info" :closable="false" show-icon style="margin-bottom:14px"
+                    title="建议每完成一周就写下：学到什么、卡在哪、下一步做什么。记录下来再看，进步会非常明显。"></el-alert>
+                  <div v-for="(w, i) in weekPlan" :key="w.w" class="logrow">
+                    <div class="loghead">
+                      <span class="wknum">第 {{ w.w }} 周</span>
+                      <b>{{ w.topic }}</b>
+                      <div class="sp"></div>
+                      <el-tag v-if="weekDone[i]" type="success" size="small">已完成</el-tag>
+                      <el-tag v-else size="small" type="info">进行中</el-tag>
+                    </div>
+                    <el-input v-model="logNotes[i]" type="textarea" :rows="2" resize="vertical"
+                      :placeholder="'记录第 ' + w.w + ' 周：学到什么、做了什么实验、遇到什么问题…'"></el-input>
+                  </div>
+                  <div class="sub" style="margin-top:12px">提示：「学习记录」只保存在这个浏览器里；要长期保存建议把内容复制到你的笔记软件。</div>
+                </el-card>
+              </div>
+
+              <!-- 6 术语 -->
+              <div v-if="learnTab === 'glossary'">
+                <el-card class="card" shadow="never">
+                  <template #header><b>术语速查</b></template>
+                  <el-table :data="glossary" size="small">
+                    <el-table-column label="术语" width="160"><template #default="{row}"><b>{{ row.term }}</b></template></el-table-column>
+                    <el-table-column label="含义"><template #default="{row}">{{ row.mean }}</template></el-table-column>
+                    <el-table-column label="在你机器上的位置" width="260"><template #default="{row}">{{ row.here }}</template></el-table-column>
+                  </el-table>
+                </el-card>
+              </div>
+
+              <!-- 7 资源 -->
+              <div v-if="learnTab === 'resources'">
+                <el-card class="card" shadow="never">
+                  <template #header><b>资源推荐</b></template>
+                  <el-table :data="resources" size="small">
+                    <el-table-column label="资源" width="260"><template #default="{row}">{{ row.name }}</template></el-table-column>
+                    <el-table-column label="适合" width="130"><template #default="{row}">{{ row.level }}</template></el-table-column>
+                    <el-table-column label="说明"><template #default="{row}">{{ row.note }}</template></el-table-column>
+                  </el-table>
+                  <div class="sub" style="margin-top:10px">建议顺序：先看李宏毅建立直觉，再看 Karpathy 动手写，最后读 llama.cpp 文档对应自己的机器。</div>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>2026 年新增重点资源</b></template>
+                  <el-table :data="res2026" size="small">
+                    <el-table-column label="主题" width="150"><template #default="{row}"><b>{{ row.t }}</b></template></el-table-column>
+                    <el-table-column label="资源"><template #default="{row}"><a :href="row.u" target="_blank" rel="noreferrer">{{ row.n }}</a></template></el-table-column>
+                    <el-table-column label="为什么看" width="240"><template #default="{row}">{{ row.why }}</template></el-table-column>
+                  </el-table>
+                </el-card>
+
+                <el-card class="card" shadow="never" style="margin-top:14px">
+                  <template #header><b>下一步可以动手的项目</b></template>
+                  <div class="sub" style="line-height:2">
+                    ① <b>文档问答（RAG）</b>：把本地一批文档切块，用 embedding 建索引，问题→检索→拼进提示词→回答<br>
+                    ② <b>本地工具调用</b>：让模型调用一个查询天气/查询文件的本地脚本（function calling / 工具调用）<br>
+                    ③ <b>对话记忆</b>：把会话摘要存起来，让长对话不超上下文<br>
+                    ④ <b>评测脚本</b>：准备 20 个问题，自动跑一遍不同模型/参数，比较速度和回答质量
+                  </div>
+                </el-card>
+              </div>
+
+            </div>
+          </div>
+        </div>
+
+        <div v-else-if="route==='docs'" class="docs-wrap">
+          <iframe src="/api/v1/local-ai/static/docs.html" class="docs-frame" title="使用文档"></iframe>
+        </div>
+      </el-main>
+    </el-container>
+  </el-container>
+
+  <el-dialog v-model="dlgNew" title="新建 API Key" width="470px">
+    <el-alert type="info" :closable="false" show-icon title="完整密钥只显示一次，请立即保存" style="margin-bottom:16px"></el-alert>
+    <el-form label-width="110px">
+      <el-form-item label="名称"><el-input v-model="nw.name" placeholder="例如：测试环境"></el-input></el-form-item>
+      <el-form-item label="初始余额"><el-input-number v-model="nw.balance" :min="0" :step="1"></el-input-number></el-form-item>
+      <el-form-item label="日额度"><el-input-number v-model="nw.limit" :min="0" :step="10000"></el-input-number></el-form-item>
+      <el-form-item label="权限">
+        <el-checkbox-group v-model="nw.scopes">
+          <el-checkbox label="chat">对话</el-checkbox>
+          <el-checkbox label="models">模型信息</el-checkbox>
+          <el-checkbox label="usage">用量明细</el-checkbox>
+          <el-checkbox label="ops">运行监控</el-checkbox>
+        </el-checkbox-group>
+      </el-form-item>
+      <el-form-item label="过期日期"><el-date-picker v-model="nw.expires" type="date" value-format="YYYY-MM-DD" placeholder="留空表示永久"></el-date-picker></el-form-item>
+    </el-form>
+    <div v-if="newKey">
+      <el-alert type="success" :closable="false" show-icon title="创建成功" style="margin-bottom:10px"></el-alert>
+      <el-input v-model="newKey" readonly><template #append><el-button @click="copyKey">复制</el-button></template></el-input>
+    </div>
+    <template #footer>
+      <el-button @click="dlgNew=false">关闭</el-button>
+      <el-button type="primary" :disabled="!!newKey" @click="createKey">创建</el-button>
+    </template>
+  </el-dialog>
+
+  <el-dialog v-model="dlgDetail" title="密钥用量明细" width="860px" top="6vh">
+    <div v-if="detail">
+      <el-descriptions :column="3" size="small" border>
+        <el-descriptions-item label="名称">{{ detail.name }}</el-descriptions-item>
+        <el-descriptions-item label="余额">{{ money(detail.balance) }}</el-descriptions-item>
+        <el-descriptions-item label="过期">{{ detail.expiresAt ? ymd(new Date(detail.expiresAt)) : '永久' }}</el-descriptions-item>
+        <el-descriptions-item label="近 14 天请求">{{ num(detail.total.reqs) }}</el-descriptions-item>
+        <el-descriptions-item label="近 14 天 Tokens">{{ num(detail.total.tokens) }}</el-descriptions-item>
+        <el-descriptions-item label="近 14 天费用">{{ money(detail.total.cost) }}</el-descriptions-item>
+      </el-descriptions>
+
+      <div class="dsec">
+        <div class="dtitle">按模型</div>
+        <el-table :data="detail.models" size="small" empty-text="近 14 天没有调用记录">
+          <el-table-column label="模型" min-width="200"><template #default="{row}">{{ row.model }}</template></el-table-column>
+          <el-table-column label="Tokens" width="130" align="right"><template #default="{row}">{{ num(row.tokens) }}</template></el-table-column>
+          <el-table-column label="请求" width="100" align="right"><template #default="{row}">{{ row.reqs }}</template></el-table-column>
+          <el-table-column label="占比" width="180">
+            <template #default="{row}">
+              <el-progress :percentage="detail.total.tokens ? Math.round(row.tokens / detail.total.tokens * 100) : 0"
+                :stroke-width="6" :show-text="true"></el-progress>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+
+      <div class="dsec">
+        <div class="dtitle">最近调用<span class="sub">最近 {{ detail.recent.length }} 条</span></div>
+        <el-table :data="detail.recent" size="small" max-height="230" empty-text="暂无记录">
+          <el-table-column label="时间" width="170">
+            <template #default="{row}">{{ new Date(row.t).toLocaleString('zh-CN').slice(5, 19) }}</template>
+          </el-table-column>
+          <el-table-column label="Tokens" width="110" align="right">
+            <template #default="{row}">{{ num((row.inTok || 0) + (row.outTok || 0)) }}</template>
+          </el-table-column>
+          <el-table-column label="耗时" width="110" align="right">
+            <template #default="{row}">{{ row.ms ? row.ms + ' ms' : '—' }}</template>
+          </el-table-column>
+          <el-table-column label="状态" width="100">
+            <template #default="{row}">
+              <el-tag v-if="row.ok === false" type="danger" size="small">失败</el-tag>
+              <el-tag v-else type="success" size="small">成功</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="密钥" min-width="120">
+            <template #default="{row}"><span class="sub">{{ row.keyId }}</span></template>
+          </el-table-column>
+        </el-table>
+      </div>
+
+      <div class="dsec">
+        <div class="dtitle">近 14 天</div>
+        <el-table :data="detail.days.slice().reverse()" size="small" max-height="240">
+          <el-table-column label="日期" width="140"><template #default="{row}">{{ row.date }}</template></el-table-column>
+          <el-table-column label="Tokens" align="right"><template #default="{row}">{{ num(row.tokens) }}</template></el-table-column>
+          <el-table-column label="请求" width="110" align="right"><template #default="{row}">{{ row.reqs }}</template></el-table-column>
+          <el-table-column label="费用" width="130" align="right"><template #default="{row}">{{ money(row.cost) }}</template></el-table-column>
+        </el-table>
+      </div>
+    </div>
+    <template #footer><el-button @click="dlgDetail=false">关闭</el-button></template>
+  </el-dialog>
+
+  <el-dialog v-model="dlgEdit" title="编辑密钥" width="420px">
+    <el-form label-width="100px">
+      <el-form-item label="名称"><el-input v-model="editForm.name" placeholder="给这把密钥起个名字"></el-input></el-form-item>
+      <el-form-item label="日额度"><el-input-number v-model="editForm.dailyTokenLimit" :min="0" :step="10000"></el-input-number></el-form-item>
+      <el-form-item label="权限">
+        <el-checkbox-group v-model="editForm.scopes">
+          <el-checkbox label="chat">对话</el-checkbox>
+          <el-checkbox label="models">模型信息</el-checkbox>
+          <el-checkbox label="usage">用量明细</el-checkbox>
+          <el-checkbox label="ops">运行监控</el-checkbox>
+        </el-checkbox-group>
+      </el-form-item>
+      <el-form-item label="过期日期"><el-date-picker v-model="editForm.expires" type="date" value-format="YYYY-MM-DD" placeholder="留空表示永久"></el-date-picker></el-form-item>
+    </el-form>
+    <template #footer>
+      <el-button @click="dlgEdit=false">取消</el-button>
+      <el-button type="primary" @click="doEdit">保存</el-button>
+    </template>
+  </el-dialog>
+
+  <el-dialog v-model="dlgTopup" title="充值" width="380px">
+    <el-form label-width="90px"><el-form-item label="金额"><el-input-number v-model="topupAmount" :min="0.01" :step="1" :precision="2"></el-input-number></el-form-item></el-form>
+    <template #footer><el-button @click="dlgTopup=false">取消</el-button><el-button type="primary" @click="doTopup">确认充值</el-button></template>
+  </el-dialog>
+</div>
+
+<script>
+/* Self Controlled 集成：令牌由父页面通过 postMessage 下发，接口经 self 后端代理 */
+(function () {
+  var qs = new URLSearchParams(location.search);
+  var isEmbed = qs.get('embed') === '1' || qs.has('embed');
+  window.__LOCAL_AI_EMBED__ = isEmbed;
+  var publicBase = __LOCAL_AI_BASE_JSON__ || '';
+  window.__LOCAL_AI_PUBLIC_BASE__ = publicBase;
+  if (isEmbed) {
+    document.documentElement.classList.add('embed');
+    var bs = document.createElement('style');
+    bs.textContent = 'html.embed .aside{display:none!important}';
+    document.head.appendChild(bs);
+  }
+  var selfToken = '';
+  var tokenWaiters = [];
+  function setToken(t) {
+    if (!t || selfToken === t) return;
+    selfToken = t;
+    tokenWaiters.splice(0).forEach(function (fn) { try { fn(t); } catch (e) {} });
+  }
+  window.addEventListener('message', function (e) {
+    if (e.origin !== location.origin) return;
+    var d = e.data;
+    if (d && typeof d === 'object' && d.type === 'self-token' && typeof d.token === 'string') setToken(d.token);
+  });
+  function requestToken() {
+    if (!isEmbed) return;
+    try { window.parent.postMessage({ type: 'self-token-request' }, location.origin); } catch (e) {}
+  }
+  if (isEmbed) {
+    requestToken();
+    var tries = 0;
+    var timer = setInterval(function () {
+      if (selfToken || ++tries > 20) { clearInterval(timer); return; }
+      requestToken();
+    }, 1000);
+  }
+  function waitToken() {
+    if (!isEmbed) return Promise.resolve('');
+    if (selfToken) return Promise.resolve(selfToken);
+    return new Promise(function (resolve, reject) {
+      var done = false;
+      function onToken(t) { if (done) return; done = true; clearTimeout(to); resolve(t); }
+      tokenWaiters.push(onToken);
+      requestToken();
+      var to = setTimeout(function () {
+        if (done) return;
+        done = true;
+        var i = tokenWaiters.indexOf(onToken);
+        if (i >= 0) tokenWaiters.splice(i, 1);
+        reject(new Error('无法获取登录凭证，请刷新页面重试'));
+      }, 15000);
+    });
+  }
+  var GATEWAY_PREFIX = '/api/v1/local-ai/gateway';
+  function mapUrl(input) {
+    try {
+      var raw = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+      if (!raw) return input;
+      var u = new URL(raw, location.href);
+      if (u.origin !== location.origin) return input;
+      var p = u.pathname;
+      if (p.indexOf('/api/v1/local-ai/') === 0) return input;
+      var target = null;
+      if (p === '/props') target = GATEWAY_PREFIX + '/props';
+      else if (/^\/(api|admin\/api|ops-api|v1)(\/|$)/.test(p)) target = GATEWAY_PREFIX + p;
+      if (!target) return input;
+      return target + u.search;
+    } catch (e) { return input; }
+  }
+  var _fetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    var mapped = mapUrl(input);
+    if (mapped === input) return _fetch(input, init);
+    return waitToken().then(function (token) {
+      var opts = init ? Object.assign({}, init) : {};
+      var headers = new Headers(opts.headers || (input && input.headers) || {});
+      var gatewayAuth = headers.get('Authorization');
+      if (gatewayAuth) headers.set('X-Gateway-Authorization', gatewayAuth);
+      if (token) headers.set('Authorization', 'Bearer ' + token);
+      opts.headers = headers;
+      if (input && typeof Request !== 'undefined' && input instanceof Request) {
+        var method = opts.method || input.method || 'GET';
+        var reqOpts = { method: method, headers: headers };
+        if (opts.body != null) reqOpts.body = opts.body;
+        else if (input.body && method !== 'GET' && method !== 'HEAD') reqOpts.body = input.body;
+        Object.keys(opts).forEach(function (k) {
+          if (k !== 'headers' && k !== 'method' && k !== 'body') reqOpts[k] = opts[k];
+        });
+        return _fetch(mapped, reqOpts);
+      }
+      return _fetch(mapped, opts);
+    });
+  };
+  function downloadFromOpen(url) {
+    return waitToken().then(function (token) {
+      return _fetch(mapUrl(url), { headers: token ? { Authorization: 'Bearer ' + token } : {} });
+    }).then(function (r) {
+      if (!r.ok) throw new Error('下载失败（' + r.status + '）');
+      var cd = r.headers.get('content-disposition') || '';
+      var name = 'download';
+      var m = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+      if (m) { try { name = decodeURIComponent(m[1]); } catch (e) {} }
+      else { var m2 = /filename="?([^";]+)"?/i.exec(cd); if (m2) name = m2[1]; }
+      return r.blob().then(function (blob) {
+        var a = document.createElement('a');
+        var obj = URL.createObjectURL(blob);
+        a.href = obj; a.download = name;
+        document.body.appendChild(a); a.click();
+        setTimeout(function () { URL.revokeObjectURL(obj); a.remove(); }, 1500);
+      });
+    });
+  }
+  var _open = window.open;
+  window.open = function (url, target, features) {
+    if (typeof url === 'string' && mapUrl(url) !== url) {
+      downloadFromOpen(url).catch(function (e) {
+        try { ElMessage.error(e.message || '下载失败'); } catch (x) {}
+      });
+      return null;
+    }
+    return _open.call(window, url, target, features);
+  };
+  window.__selfLocalAiDownload = downloadFromOpen;
+})();
+
+const { createApp, ref, computed, onMounted, nextTick, watch } = Vue;
+const { ElMessage, ElMessageBox } = ElementPlus;
+
+const app = createApp({
+  setup() {
+    const route = ref((location.hash || '#/dashboard').replace('#/', '') || 'dashboard');
+    const role = ref((typeof window !== 'undefined' && window.__ROLE__) || 'admin');
+    const scopes = ref((typeof window !== 'undefined' && window.__SCOPES__) || ['chat', 'models', 'usage', 'ops']);
+    const can = s => role.value === 'admin' || scopes.value.indexOf(s) >= 0;
+    const online = ref(true);
+    const ov = ref({ today: { reqs: 0, inTok: 0, outTok: 0, cost: 0 }, balance: 0, successRate: 100, p95: 0, avgMs: 0, samples: 0, alerts: [] });
+    const keys = ref([]), usage = ref([]), logs = ref([]), recent = ref([]);
+    const models = ref([]), paramRows = ref([]);
+    const modelFiles = ref([]), dlUrl = ref(''), dlName = ref(''), dlJobs = ref([]);
+    let dlTimer = null;
+
+    async function loadModelFiles() {
+      try {
+        const d = await api('models');
+        const active = await fetch('/ops-api/models').then(r => r.json()).catch(() => null);
+        let activeName = '';
+        if (active) {
+          const arr = Array.isArray(active) ? active : (active.models || []);
+          const hit = arr.find(x => x.active);
+          if (hit) activeName = hit.name;
+        }
+        modelFiles.value = (d.models || []).map(m => Object.assign({}, m, {
+          active: activeName ? m.name === activeName : m.active
+        }));
+      } catch (e) { modelFiles.value = []; }
+    }
+    async function startDl() {
+      if (!dlUrl.value.trim()) { ElMessage.warning('请填写下载地址'); return; }
+      try {
+        await api('models/download', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: dlUrl.value.trim(), name: dlName.value.trim() }) });
+        ElMessage.success('已开始下载');
+        dlUrl.value = ''; dlName.value = '';
+        if (dlTimer) clearInterval(dlTimer);
+        dlTimer = setInterval(async () => {
+          try {
+            const js = await api('models/jobs');
+            dlJobs.value = js;
+            if (js.every(x => x.status !== 'running')) {
+              clearInterval(dlTimer); dlTimer = null; loadModelFiles();
+            }
+          } catch (e) {}
+        }, 1500);
+      } catch (e) { ElMessage.error('下载启动失败'); }
+    }
+    async function delModel(row) {
+      try {
+        await ElMessageBox.confirm('确定删除 ' + row.name + '（' + row.sizeGB + ' GB）？', '删除模型',
+          { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' });
+      } catch (e) { return; }
+      const r = await api('models/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: row.name }) });
+      if (r.ok) { ElMessage.success('已删除'); loadModelFiles(); }
+      else ElMessage.error((r.error && r.error.message) || '删除失败');
+    }
+    const model = ref({ id: '', ctx: '', temp: '', topP: '' });
+    const form = ref({ p_in: 0.002, p_out: 0.006, d_bal: 10, d_limit: 200000, rate: 60 });
+    const pw = ref({ old: '', new: '' });
+    const dlgNew = ref(false), nw = ref({ name: '', balance: 10, limit: 200000 }), newKey = ref('');
+    const dlgTopup = ref(false), topupTarget = ref(null), topupAmount = ref(10);
+    const dlgEdit = ref(false), editTarget = ref(null), editForm = ref({ name: '', dailyTokenLimit: 0, expires: '', scopes: ['chat', 'models', 'usage'] });
+    const dlgDetail = ref(false), detail = ref(null), nowTs = Date.now();
+    const chartDash = ref(null), chartUsage = ref(null);
+    let cDash = null, cUsage = null;
+    const msgs = ref([]), draft = ref(''), chatting = ref(false), chatList = ref(null);
+    const sessions = ref([]), curSid = ref(''), sysPrompt = ref('');
+    const SESS_KEY = 'dsh_chat_sessions:' + ((typeof window !== 'undefined' && window.__SESS_UID__) || 'anon');
+    async function loadSessions() {
+      try {
+        const r = await fetch('/api/sessions').then(x => x.json());
+        const list = (r && r.sessions) || [];
+        sessions.value = list.map(s => ({ id: s.id, title: s.title, at: s.at, msgs: [] }));
+        if (!sessions.value.length) { newSession(); return; }
+        await openSession(sessions.value[0].id);
+      } catch (e) {
+        try { sessions.value = JSON.parse(localStorage.getItem(SESS_KEY) || '[]'); } catch (x) { sessions.value = []; }
+        if (!sessions.value.length) newSession();
+        else { curSid.value = sessions.value[0].id; msgs.value = (sessions.value[0].msgs || []).slice(); }
+      }
+    }
+    function persist() {
+      const idx = sessions.value.findIndex(s => s.id === curSid.value);
+      const title = (msgs.value[0] && msgs.value[0].text || '').slice(0, 16) || '未命名会话';
+      if (idx >= 0) {
+        sessions.value[idx].msgs = msgs.value.slice();
+        sessions.value[idx].title = title;
+        sessions.value[idx].at = Date.now();
+      }
+      const payload = { id: curSid.value, title: title, msgs: msgs.value.slice(-200) };
+      fetch('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }).catch(() => {});
+      try { localStorage.setItem(SESS_KEY, JSON.stringify(sessions.value.slice(0, 30))); } catch (e) {}
+    }
+    function newSession() {
+      const id = 's' + Date.now();
+      sessions.value.unshift({ id: id, title: '新会话', msgs: [], at: Date.now() });
+      curSid.value = id;
+      msgs.value = [];
+      draft.value = '';
+      persist();
+    }
+    async function openSession(id) {
+      if (id === curSid.value && msgs.value.length) return;
+      if (curSid.value && msgs.value.length) persist();
+      const s = sessions.value.find(x => x.id === id);
+      if (!s) return;
+      curSid.value = id;
+      draft.value = '';
+      try {
+        const full = await fetch('/api/sessions/' + encodeURIComponent(id)).then(x => x.json());
+        msgs.value = Array.isArray(full.msgs) ? full.msgs.slice() : [];
+      } catch (e) {
+        msgs.value = (s.msgs || []).slice();
+      }
+    }
+    function delSession(id) {
+      fetch('/api/sessions/' + encodeURIComponent(id), { method: 'DELETE' }).catch(() => {});
+      sessions.value = sessions.value.filter(x => x.id !== id);
+      if (curSid.value === id) {
+        if (sessions.value.length) openSession(sessions.value[0].id);
+        else newSession();
+      }
+      persist();
+    }
+    function estTokens(s) { return Math.ceil(String(s || '').length / 1.7); }
+    const ctxMax = computed(() => ops.value.ctx || 32768);
+    const ctxUsed = computed(() => {
+      let n = estTokens(sysPrompt.value);
+      for (const m of msgs.value) n += estTokens(m.text) + 4;
+      return n + estTokens(draft.value);
+    });
+    const ctxPct = computed(() => Math.min(100, Math.round(ctxUsed.value / ctxMax.value * 100)));
+    const chatCfg = ref({ temp: 0.7, max: 512 }), chatModel = ref('qwen3-8b');
+    const switchTo = ref('');
+    let ctrl = null;
+    const ops = ref({ known: false, up: false, vram: 0, ctx: 0, uptime: '–' });
+    const sys = ref({ loaded: false, gpu: '', driver: '', diskFreeGB: 0, gateway: false, frp: false });
+    const cfgForm = ref({ contextSize: 32768, gpuLayers: 99, kvCacheType: 'q4_0', flashAttention: true, threads: 6, port: 8080 });
+    const genForm = ref({ temp: 0.8, topK: 40, topP: 0.95, minP: 0.05, repeatPenalty: 1.1, repeatLastN: 256 });
+    const opsLogs = ref([]);
+    const metrics = ref({ series: [], active: 0 });
+    const chartOps = ref(null);
+    let cOps = null;
+    const sensors = ref({ cpu: null, gpu: null, vram: null, source: 'none' });
+    const usageFrom = ref(''), usageTo = ref('');
+    const usagePreset = ref(7);
+    const usageMode = ref('day');
+    const hourly = ref([]);
+    const breakdown = ref({ keys: [], models: [] });
+    const logPreset = ref(7);
+    const logFrom = ref(''), logTo = ref('');
+    const apiReq = ref({ method: 'POST', path: '/v1/chat/completions', key: '',
+      body: '{\n  "model": "qwen3-8b",\n  "messages": [\n    { "role": "system", "content": "你是一个乐于助人的助手。" },\n    { "role": "user", "content": "你好" }\n  ],\n  "temperature": 0.8,\n  "top_p": 0.95,\n  "top_k": 40,\n  "min_p": 0.05,\n  "repeat_penalty": 1.1,\n  "repeat_last_n": 256,\n  "max_tokens": 512,\n  "stream": false\n}' });
+    const apiResp = ref(''), apiBusy = ref(false), apiMs = ref(0);
+    const embed = ref({ token: '', url: '', localUrl: '' });
+    const learnTab = ref('overview');
+    const learnTabs = [
+      { k: 'overview', t: 'AI 怎么运行', n: '1' },
+      { k: 'basics', t: '核心概念', n: '2' },
+      { k: 'roadmap', t: '学习路线', n: '3' },
+      { k: 'labs', t: '实验手册', n: '4' },
+      { k: 'deep', t: '深入教程', n: '5' },
+      { k: 'verify', t: '验证流程', n: '6' },
+      { k: 'full', t: '完整路线', n: '7' },
+      { k: 'log', t: '学习记录', n: '8' },
+      { k: 'glossary', t: '术语速查', n: '9' },
+      { k: 'resources', t: '资源与项目', n: '10' }
+    ];
+    const compRows = [
+      { name: '前端 SPA', port: '8081', duty: '发起请求、展示对话与统计、调用后台接口', src: 'public/app.html' },
+      { name: 'API 网关', port: '8081 · 127.0.0.1:8081', duty: '登录鉴权、密钥与权限、计费限流、转发、日志用量', src: 'gateway/server.js' },
+      { name: '推理引擎', port: '8080 · 127.0.0.1:8080', duty: '加载 GGUF 模型，执行推理，提供 OpenAI 兼容接口', src: 'llama.cpp/llama-server.exe' },
+      { name: '运维面板', port: '8090 · 127.0.0.1:8090', duty: '引擎启停、配置读写、温度与系统信息、日志', src: 'admin.ps1' },
+      { name: '内网穿透', port: 'frpc → <FRPS_HOST>:7000', duty: '把 8081 暴露到 ai.liushihao.top', src: 'C:\\frp\\frpc.toml' }
+    ];
+    const reqSample = '{\n  "model": "qwen3-8b",\n  "messages": [\n    { "role": "system", "content": "你是一个乐于助人的助手。" },\n    { "role": "user", "content": "你好" }\n  ],\n  "temperature": 0.8,\n  "top_p": 0.95,\n  "max_tokens": 512,\n  "stream": false\n}';
+    const respSample = '{\n  "id": "chatcmpl-...",\n  "model": "qwen3-8b",\n  "choices": [{\n    "finish_reason": "stop",\n    "message": { "role": "assistant", "content": "你好！有什么可以帮你的？" }\n  }],\n  "usage": { "prompt_tokens": 16, "completion_tokens": 10, "total_tokens": 26 }\n}';
+    const sseSample = 'data: {"choices":[{"delta":{"role":"assistant"}}]}\ndata: {"choices":[{"delta":{"content":"你"}}]}\ndata: {"choices":[{"delta":{"content":"好"}}]}\ndata: [DONE]';
+    const concepts = [
+      { t: 'Token 与分词', d: '模型不按字思考，而是把文本切成 token。中文大约 1 个 token 对应 0.6–0.7 个汉字，英文 1 个单词常被切成 1–3 个 token。请求和响应里的 usage 就是 token 数，也是计费的依据。', here: '响应里的 usage.prompt_tokens / completion_tokens；请求的 max_tokens 单位也是 token' },
+      { t: '上下文窗口', d: '模型一次能“看见”的 token 上限（输入 + 输出合计）。超过就只能截断或报错。', here: 'config.json 的 contextSize，当前 32768；对话页顶部「上下文 x / y」' },
+      { t: 'Temperature / Top-P / Top-K', d: '采样参数。temperature 控制随机性；top_p 按累计概率裁剪候选；top_k 只保留前 k 个候选。', here: '模型信息的「采样参数」；对话页的温度下拉；请求体同名字段' },
+      { t: 'KV Cache', d: '缓存注意力计算结果的中间状态。它让上下文越长越慢、越吃显存。', here: '启动参数 -ctk/-ctv q4_0（量化 KV）；运行监控的显存占用' },
+      { t: 'GGUF 与量化', d: 'GGUF 是 llama.cpp 的模型文件格式；Q4_K_M 表示权重以约 4 bit 存放，省显存，代价是少量精度。', here: 'C:\\AI\\models\\*.gguf；文件名里的 Q4_K_M' },
+      { t: '训练 vs 推理', d: '训练是用数据调整权重（需要大量算力和数据）；推理是用已有权重生成回答。你现在做的全是推理。', here: '本机只做推理；想微调需要额外准备数据与工具（如 LoRA）' },
+      { t: '系统提示词', d: '放在 messages 最前面的 system 消息，用来给模型定规矩（角色、风格、限制）。', here: '对话页顶部的「系统提示词」输入栏；请求体里 role=system' },
+      { t: 'SSE', d: 'Server-Sent Events，服务器按行推送事件，浏览器流式接收。', here: 'stream:true 时的 data: 行；对话页逐字显示效果' },
+      { t: 'RAG', d: '检索增强生成：先从文档里搜出相关片段，再拼进提示词让模型回答，减少瞎编。', here: '本项目还没做，可作为第 4 层练习' },
+      { t: 'Embedding', d: '把文字变成向量，用余弦相似度找相近内容，是 RAG 的基础。', here: '本机还没装 embedding 模型，可另装' }
+    ];
+    const modelRows = [
+      { name: 'Qwen3-8B-Q4_K_M.gguf', size: '4.68 GB', vram: '6.42 GB', speed: '约 15 tok/s', good: '复杂问题、写代码、长文' },
+      { name: 'Qwen3-4B-Q4_K_M.gguf', size: '2.33 GB', vram: '4.00 GB', speed: '约 30 tok/s', good: '日常问答，速度与质量平衡' },
+      { name: 'Qwen2.5-1.5B-Instruct-Q4_K_M.gguf', size: '1.04 GB', vram: '2.67 GB', speed: '约 60 tok/s', good: '简单任务、极速响应' }
+    ];
+    const weekPlan = [
+      { w: 1, topic: '模型与应用基础', goal: '搞清「模型是什么、怎么出字」，建立 token、上下文、采样三个直觉。',
+        points: [
+          '模型只会做一件事：预测下一个 token。它没有记忆，所谓对话就是把历史一起发过去。',
+          'token 不是字：中文约 1 token ≈ 0.6–0.7 字，英文一个单词常拆成多个 token。计费和长度都按 token 算。',
+          '上下文窗口（当前 32768）是输入 + 输出合计的上限，超了要截断。',
+          'temperature 控制随机性：0 最稳定，1 以上发散；top_p / top_k / min_p 是采样裁剪的三种方式。',
+          '训练 vs 推理：调整权重叫训练（需要数据与算力），用权重出结果叫推理。你只做推理。'
+        ],
+        tasks: [
+          '在 API 测试页发一句「你好」，逐字段看响应：choices / usage / finish_reason。',
+          '做实验 1：把 max_tokens 设成 8，观察 finish_reason 变成 length。',
+          '做实验 2：同一问题分别在 temperature 0.2 和 1.1 下发 3 次，记录差异。',
+          '把模型信息页三个模型的显存估算抄下来，建立「参数—显存」的对应感。'
+        ],
+        output: '一份参数笔记（每个参数作用一句话 + 你实测的结果）',
+        check: '不看文档能解释 temperature / 上下文 / token 各是什么；实验 1–3 全部跑过',
+        resource: '李宏毅《生成式 AI 导论》；3Blue1Brown 神经网络系列' },
+
+      { w: 2, topic: '提示词与对话格式', goal: '让模型稳定按你的要求回答，理解 messages 的角色分工。',
+        points: [
+          'messages 有三种角色：system（定规矩）、user（提问）、assistant（历史回答）。',
+          'system 提示词决定风格和约束：先写清「你是谁、怎么答、不能做什么」，效果最明显。',
+          '多轮对话靠历史：模型本身无记忆，把前面的问答一起放进 messages。',
+          '上下文越长越贵越慢：对话页顶部「上下文 x / y」会随轮数增长。',
+          '少样本示例（给模型看一两个正确例子）往往比形容词更有效。'
+        ],
+        tasks: [
+          '做实验 4：加 system「你是一个简洁的助手，回答不超过三句话」，对比回答长度。',
+          '做实验 5：先告诉它「我叫小明」，再带历史问「我叫什么」，然后不带历史再问一次。',
+          '在对话页新建一个会话，分别用两种 system 提示词解决同一个问题，对比结果。',
+          '把对话页观察到「上下文」数字的变化记下来。'
+        ],
+        output: '两到三条可复用的 system 提示词（简洁型 / 严谨型 / 角色型）',
+        check: '能说出 system 和 user 的区别；能写出让回答明显变短的提示词',
+        resource: 'OpenAI Prompt Engineering 指南；Anthropic 提示技巧' },
+
+      { w: 3, topic: 'API 与流式输出', goal: '脱离页面用代码调用，并能处理流式响应。',
+        points: [
+          '一次调用 = HTTP POST + JSON 请求体 + Authorization 头；响应是 JSON 或 SSE。',
+          'SSE 格式：每行 data: {...}，最后 data: [DONE]；前端用 reader 逐块读。',
+          '流式模式下列表返回的 usage 可能只在最后一块出现，计费在请求结束时统计。',
+          '常见错误码：401 密钥无效、402 余额不足、403 权限/停用、429 限流、502 引擎不可用。',
+          '用 OpenAI 兼容 SDK 时只要改 base_url 和 api_key。'
+        ],
+        tasks: [
+          '做实验 9：用 Python（或 curl）调通 /v1/chat/completions。',
+          '把 stream 改成 true，逐块打印；再改回 false 对比耗时。',
+          '给脚本加 10 行历史记录，做一个小型多轮对话。',
+          '故意用错密钥调一次，观察 401 返回体。'
+        ],
+        output: '一个能多轮对话 + 流式输出的 Python 脚本',
+        check: '能不看书写出请求体并成功调用；能看懂 SSE 返回',
+        resource: 'OpenAI API 文档；Hugging Face NLP Course 的 API 章节' },
+
+      { w: 4, topic: '网关是怎么工作的', goal: '把「网关」从黑盒变白盒，能对着现象找到代码。',
+        points: [
+          '请求到达后先鉴权：getSession（Cookie）或 extractKey（API Key），再做权限范围检查。',
+          '限额：余额 ≤ 0 返回 402；超日额度或每分钟请求数返回 429。',
+          'proxy() 负责把请求原样转给引擎，同时计时并记录成功/失败。',
+          '引擎返回后 addUsage 记账、logReq 写日志；usage.json 按天聚合，logs.json 保留最近 500 条。',
+          '所有配置写入用原子写：先写临时文件，再改名，断电不会写坏。'
+        ],
+        tasks: [
+          '做实验 7：发一次请求，然后在概览、密钥明细、请求日志三处找到这次调用。',
+          '做实验 10：打开 C:\AI\gateway\server.js，按顺序读 getSession → proxy → addUsage。',
+          '用 API 测试页填一个错误密钥，看返回的 error.code 是什么。',
+          '看运行监控的并发数：同时发两个请求，观察它变成 2。'
+        ],
+        output: '一张自己画的「一次请求生命周期」流程图（可对照运行监控）',
+        check: '能指着 server.js 说出鉴权、限额、转发、记账分别在哪几行',
+        resource: 'server.js 源码本身；本页「AI 怎么运行」板块' },
+
+      { w: 5, topic: '本地部署、量化与显存', goal: '理解模型为什么占这么多显存，知道怎么取舍。',
+        points: [
+          'GGUF 是 llama.cpp 的模型文件格式；Q4_K_M 表示权重约 4 bit 存放。',
+          '显存 ≈ 权重 + KV cache + 计算缓冲；上下文越长，KV cache 越大。',
+          '本机把 KV 量化成 q4_0（-ctk/-ctv），所以 32K 还能塞进 8G 显存。',
+          'Vulkan 后端：RX 580 不能用 CUDA/ROCm，只能走 Vulkan，速度与驱动有关。',
+          '模型越小越快，但复杂任务质量下降；这是参数量的取舍。'
+        ],
+        tasks: [
+          '做实验 6：把「上下文长度」从 32768 改成 8192，保存并重启，对比显存与速度。',
+          '做实验 8：切到 4B 或 1.5B，同样问题问一次，记录耗时与质量；再切回 8B。',
+          '看「显存与温度趋势」曲线，观察重启前后的变化。',
+          '读 C:\AI\launch.ps1，对照 llama-server 参数说出每个参数干嘛的。'
+        ],
+        output: '一张「模型 / 上下文 / 显存 / 速度」对照表（用你的实测数据）',
+        check: '能解释为什么 8B + 32K 是这台机器的上限；能根据显存选模型',
+        resource: 'llama.cpp README；ggml 文档（可选）' },
+
+      { w: 6, topic: '监控、排障与运维', goal: '会看数据、会定位问题，而不是遇到报错就重启。',
+        points: [
+          '运行监控：引擎状态、显存、并发请求、CPU/显卡/硬盘温度、硬件信息。',
+          '请求日志能告诉你哪次调用失败、失败在哪；失败率会在概览告警。',
+          '常见故障：引擎未启动（502）、密钥无效（401）、余额不足（402）、限流（429）、前端缓存白屏。',
+          '温度来源：优先 LibreHardwareMonitor（需管理员 + Web Server），退回 ADL 或 ACPI。',
+          '服务自启：引擎/网关/隧道/面板各有启动项，重启后会自动拉起。'
+        ],
+        tasks: [
+          '故意停掉引擎，在对话页发消息，观察报错后到运行监控里启动它。',
+          '把一次失败调用在请求日志和概览告警里找到。',
+          '清空浏览器缓存强刷，确认页面恢复正常。',
+          '看一次运行日志（运行监控 → 运行日志），找出模型加载耗时。'
+        ],
+        output: '一份排障笔记：现象 → 原因 → 处理（至少记 3 条）',
+        check: '遇到 401–502 能说出含义和处理；能自己启动/重启服务',
+        resource: '本页「验证流程」板块；frpc 日志与 server.err.log' },
+
+      { w: 7, topic: 'RAG 检索增强', goal: '让模型回答它没见过的本地文档内容。',
+        points: [
+          '为什么需要 RAG：模型的参数里没有你的私有文档；直接问会编。',
+          '流程：文档切块 → 用 embedding 转成向量 → 存索引 → 提问时检索最相关的块 → 拼进提示词。',
+          'Embedding 模型与生成模型是两个模型；本机暂未安装 embedding 模型，可另装或用在线接口。',
+          '切块大小与重叠量影响检索质量；检索数量（top-k）影响上下文长度。',
+          '回答里应带上出处，方便核对。'
+        ],
+        tasks: [
+          '准备 10 篇本地文档（markdown/txt）。',
+          '实现切块 + 向量化 + 相似度检索（可用 Python 库或 Node 实现）。',
+          '把检索到的片段拼进 system/user 消息，调用本机 /v1/chat/completions。',
+          '对比「有检索」和「没检索」回答的差异。'
+        ],
+        output: '一个能答本地文档的小程序（命令行即可）',
+        check: '能对着一个文档提问并答对，且回答里能指出来源',
+        resource: 'LangChain / LlamaIndex 文档；Hugging Face 的 RAG 教程' },
+
+      { w: 8, topic: '工具调用、Agent 与小项目', goal: '让模型不只说话，还能调用你的代码；完成一个自己的应用。',
+        points: [
+          '工具调用（function calling）：把可用工具的名字与参数告诉模型，模型返回要调用的工具和参数，你的代码执行后把结果再给模型。',
+          'Agent = 模型 + 工具 + 循环：观察 → 决定 → 调用 → 看结果 → 继续，直到完成。',
+          '评测：用固定问题集比较不同模型/参数的回答质量与速度，避免「感觉变好了」的错觉。',
+          '成本与限流：每一步调用都可能花钱，要有额度意识。',
+          '把学到的东西整理成可演示的小项目，是检验学习成果最好的方式。'
+        ],
+        tasks: [
+          '写一个本地工具（例如查文件、查系统状态、查天气），按 tool 格式暴露给模型。',
+          '实现一个最小 Agent：模型提工具 → 你执行 → 结果回给模型 → 出最终答案。',
+          '准备 10 个问题做评测，分别跑 8B 和 4B，记录耗时与正确率。',
+          '把整个平台的功能（对话、密钥、API 测试、运行监控）整理成一篇使用说明。'
+        ],
+        output: '一个可演示的小项目 + 一份评测记录',
+        check: '能演示「模型调用工具并完成任务」；能说出为什么某次回答更好',
+        resource: 'OpenAI Tools / Function Calling 文档；MCP 协议文档' }
+    ];
+    const weekDone = ref((function () {
+      try { return JSON.parse(localStorage.getItem('learn_week_done') || '[]'); } catch (e) { return []; }
+    })());
+    const weekDoneCount = computed(() => weekDone.value.filter(Boolean).length);
+    const weekPct = computed(() => Math.round(weekDoneCount.value / 8 * 100));
+    function toggleWeek(i) {
+      const arr = weekDone.value.slice();
+      arr[i] = !arr[i];
+      weekDone.value = arr;
+      try { localStorage.setItem('learn_week_done', JSON.stringify(arr)); } catch (e) {}
+    }
+
+    const verifyRows = [
+      { point: '服务进程', how: '看运行监控 / 进程是否都在（8080/8081/8090/frpc）', pass: '端口都在监听' },
+      { point: '网关会话', how: '刷新控制台，左下角显示「服务正常」', pass: '/api/me 返回 200' },
+      { point: '模型列表', how: '模型信息页 / GET /v1/models', pass: '返回 qwen3-8b' },
+      { point: '引擎健康', how: '运行监控状态卡 / GET /ops-api/status', pass: '引擎 运行中，显存有数' },
+      { point: '真实对话', how: '对话页发一句「你好」', pass: '几秒内收到回答' },
+      { point: '用量记账', how: '概览的今日请求/Tokens/费用', pass: '发一次请求后数值增加' },
+      { point: '请求日志', how: '请求日志页', pass: '能看到刚才那条调用' },
+      { point: '外网入口', how: '浏览器打开 ai.liushihao.top', pass: '能打开登录页/控制台' }
+    ];
+    const errorRows = [
+      { sym: '401 invalid_api_key', cause: '密钥错误或已被删除', fix: '到密钥管理点「查看」复制完整密钥重试' },
+      { sym: '402 insufficient_balance', cause: '密钥余额不足', fix: '密钥管理 → 充值，或调低用量' },
+      { sym: '403 forbidden_scope / key_disabled', cause: '权限不足或密钥停用', fix: '检查权限勾选 / 启用密钥' },
+      { sym: '429 rate_limited / daily_limit_exceeded', cause: '超每分钟限流或当日额度', fix: '降低并发/等次日，或在系统设置调整额度' },
+      { sym: '502 bad_gateway', cause: '引擎未启动或崩溃', fix: '运行监控 → 启动引擎，看运行日志' },
+      { sym: '页面空白/白屏', cause: '浏览器缓存或前端报错', fix: 'Ctrl+Shift+R 强刷；F12 看 Console 第一条红字' },
+      { sym: '公网打不开但本机正常', cause: '本机代理/隧道问题', fix: '浏览器绕过代理；看 frpc.log 是否登录成功' }
+    ];
+    const d1req = '{\n  "model": "qwen3-8b",\n  "messages": [{ "role": "user", "content": "数到十" }],\n  "max_tokens": 8\n}';
+    const d1res = '{\n  "id": "chatcmpl-...",\n  "model": "qwen3-8b",\n  "choices": [{\n    "index": 0,\n    "finish_reason": "length",\n    "message": { "role": "assistant", "content": "好的，我们一起数到十吧！" }\n  }],\n  "usage": { "prompt_tokens": 15, "completion_tokens": 8, "total_tokens": 23,\n             "prompt_tokens_details": { "cached_tokens": 3 } }\n}';
+    const d1fields = [
+      { k: 'model', v: '模型别名，固定 qwen3-8b（切换底层模型后别名不变）' },
+      { k: 'choices[0].message.content', v: '模型生成的回复文字' },
+      { k: 'finish_reason', v: 'stop=正常结束；length=被 max_tokens 截断；tool_calls=要调用工具' },
+      { k: 'usage.prompt_tokens', v: '这次输入消耗的 token 数（含 system 与历史）' },
+      { k: 'usage.completion_tokens', v: '这次输出消耗的 token 数' },
+      { k: 'usage.total_tokens', v: '输入 + 输出；计费按输入、输出分别算' },
+      { k: 'cached_tokens', v: '命中提示词缓存的 token 数，说明前缀复用生效' }
+    ];
+    const d3sse = 'data: {"choices":[{"delta":{"role":"assistant","content":null}}],"object":"chat.completion.chunk",...}\n\ndata: {"choices":[{"delta":{"content":"孤"}}],"object":"chat.completion.chunk",...}\n\ndata: {"choices":[{"delta":{"content":"舟"}}],"object":"chat.completion.chunk",...}\n\ndata: {"choices":[{"delta":{"content":"远"}}],"object":"chat.completion.chunk",...}\n\ndata: [DONE]';
+    const d3py = 'from openai import OpenAI\n\nclient = OpenAI(base_url="http://127.0.0.1:8081/v1", api_key="sk-live-你的密钥")\nstream = client.chat.completions.create(\n    model="qwen3-8b",\n    messages=[{"role": "user", "content": "写一句诗"}],\n    stream=True,\n)\nfor chunk in stream:\n    if not chunk.choices:\n        continue\n    delta = chunk.choices[0].delta.content\n    if delta:\n        print(delta, end="", flush=True)\nprint()';
+    const d4req = '{\n  "model": "qwen3-8b",\n  "messages": [{ "role": "user", "content": "北京今天天气怎么样" }],\n  "tools": [{\n    "type": "function",\n    "function": {\n      "name": "get_weather",\n      "description": "查询某个城市今天的天气",\n      "parameters": {\n        "type": "object",\n        "properties": { "city": { "type": "string", "description": "城市名" } },\n        "required": ["city"]\n      }\n    }\n  }],\n  "tool_choice": "auto",\n  "max_tokens": 100\n}';
+    const d4res = '{\n  "choices": [{\n    "finish_reason": "tool_calls",\n    "message": {\n      "role": "assistant",\n      "content": "",\n      "tool_calls": [{\n        "id": "AkFyL87Z8qUuTDVFM0yiL38wzMDWNc8Y",\n        "type": "function",\n        "function": { "name": "get_weather", "arguments": "{\\"city\\": \\"北京\\"}" }\n      }]\n    }\n  }]\n}';
+    const d4py = 'import json\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="http://127.0.0.1:8081/v1", api_key="sk-live-你的密钥")\n\n# 第一步：把用户问题和工具定义发给模型\nmessages = [{"role": "user", "content": "北京今天天气怎么样"}]\nresp = client.chat.completions.create(\n    model="qwen3-8b", messages=messages,\n    tools=[{"type": "function", "function": {\n        "name": "get_weather",\n        "description": "查询某个城市今天的天气",\n        "parameters": {"type": "object",\n                       "properties": {"city": {"type": "string"}},\n                       "required": ["city"]}}}],\n    tool_choice="auto",\n)\nmsg = resp.choices[0].message\n\n# 第二步：模型要调用工具，由我们的代码执行\nif msg.tool_calls:\n    call = msg.tool_calls[0]\n    args = json.loads(call.function.arguments)\n    result = {"city": args["city"], "weather": "晴", "temp": "12°C"}  # 这里换成真实查询\n    messages.append(msg)\n    messages.append({"role": "tool", "tool_call_id": call.id,\n                     "content": json.dumps(result, ensure_ascii=False)})\n\n    # 第三步：把工具结果交回模型，生成最终回答\n    final = client.chat.completions.create(model="qwen3-8b", messages=messages)\n    print(final.choices[0].message.content)';
+    const d5msg = '{\n  "model": "qwen3-8b",\n  "messages": [\n    { "role": "system",    "content": "你是一个简洁的助手，回答不超过三句话。" },\n    { "role": "user",      "content": "我叫小明" },\n    { "role": "assistant", "content": "你好，小明！" },\n    { "role": "user",      "content": "我叫什么？" }\n  ]\n}';
+    const d6steps = [
+      { n: '1', what: '解析 URL 与路径', code: 'server.js 请求入口 const u = new URL(req.url, ...)' },
+      { n: '2', what: '登录校验 / API Key 鉴权', code: 'getSession()、extractKey()、findKey()' },
+      { n: '3', what: '权限范围检查', code: 'hasScope(k, "chat") / scopesOf()' },
+      { n: '4', what: '余额、日额度、限流', code: 'todayUsage()、allowRate()' },
+      { n: '5', what: '转发请求到引擎并计时', code: 'proxy()，同时维护 activeReq 并发数' },
+      { n: '6', what: '解析返回的 token 数并记账', code: 'addUsage()：写 usage.json、扣余额、记日志' },
+      { n: '7', what: '流式 / 非流式的回传', code: 'SSE 直接透传；非流式统一 JSON' }
+    ];
+    const d7rag = 'from openai import OpenAI\nfrom sentence_transformers import SentenceTransformer\nimport numpy as np, glob\n\n# 1) 读文档并切块\nchunks = []\nfor f in glob.glob("docs/*.txt"):\n    text = open(f, encoding="utf-8").read()\n    for i in range(0, len(text), 400):\n        chunks.append(text[i:i+500])\n\n# 2) 向量化（首次会自动下载模型）\nmodel = SentenceTransformer("BAAI/bge-small-zh-v1.5")\nvecs = model.encode(chunks, normalize_embeddings=True)\n\n# 3) 检索\nquestion = "本地的模型上下文是多少？"\nq = model.encode([question], normalize_embeddings=True)[0]\nscores = vecs @ q\ntop = np.argsort(scores)[::-1][:3]\ncontext = "\n\n".join(chunks[i] for i in top)\n\n# 4) 拼进提示词让模型回答\nclient = OpenAI(base_url="http://127.0.0.1:8081/v1", api_key="sk-live-你的密钥")\nresp = client.chat.completions.create(\n    model="qwen3-8b",\n    messages=[\n        {"role": "system", "content": "只根据下面的资料回答，不要编造。资料：" + context},\n        {"role": "user", "content": question},\n    ],\n)\nprint(resp.choices[0].message.content)';
+    const d8eval = 'import json\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="http://127.0.0.1:8081/v1", api_key="sk-live-你的密钥")\ncases = [\n    {"q": "1+1 等于几？", "expect": "2"},\n    {"q": "中国的首都是哪里？", "expect": "北京"},\n    {"q": "用一句话解释什么是 token。", "expect": "词"},\n]\nok = 0\nfor c in cases:\n    r = client.chat.completions.create(model="qwen3-8b",\n        messages=[{"role": "user", "content": c["q"]}], max_tokens=80)\n    text = r.choices[0].message.content\n    hit = c["expect"] in text\n    ok += hit\n    print(("通过" if hit else "失败"), c["q"], "->", text.strip()[:40])\nprint(f"通过率 {ok}/{len(cases)}")';
+    const d9cmd = 'llama-server.exe \\\n  -m C:\\AI\\models\\Qwen3-8B-Q4_K_M.gguf \\\n  --host 127.0.0.1 --port 8080 \\\n  -ngl 99 -c 32768 -t 6 \\\n  --jinja --parallel 1 --cache-reuse 512 \\\n  --reasoning off --reasoning-budget 2048 \\\n  --alias qwen3-8b -fa on --path C:\\AI\\webui\\builtin \\\n  -ctk q4_0 -ctv q4_0 \\\n  --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.05';
+    const d9args = [
+      { k: '-m', v: '模型文件路径' },
+      { k: '-ngl', v: '放到 GPU 的层数（99 表示全部）' },
+      { k: '-c', v: '上下文长度，越大越吃显存' },
+      { k: '-t', v: 'CPU 线程数' },
+      { k: '-fa', v: 'Flash Attention 开关' },
+      { k: '-ctk / -ctv', v: 'K / V 缓存量化类型（q4_0 省显存）' },
+      { k: '--cache-reuse', v: '前缀缓存复用块大小，加快多轮对话' },
+      { k: '--reasoning', v: '思考模式开关（off / on）' },
+      { k: '--parallel', v: '并行槽位数，本机为 1' },
+      { k: '--jinja', v: '使用模型自带的对话模板（Qwen3 需要）' }
+    ];
+    const stages = [
+      { k: 'S0', t: 'AI 工具与编程上手', dur: '约 7 天', goal: '先用起来，建立对大模型能力边界的直觉。',
+        points: ['多轮对话、联网搜索、深度研究、文件分析；同一个问题问不同模型做对比', 'AI 编程工具：Agent 模式、计划模式、规则文件（AGENTS.md）、MCP 扩展、Skills 技能包', '用 AI 辅助学习：让它解释概念、生成示例、排查报错'],
+        res: [{ n: '鱼皮 Vibe Coding 教程', u: 'https://ai.codefather.cn/vibe' }] },
+      { k: 'S1', t: '编程与工程基础', dur: '30–45 天', goal: '能独立写带数据库的接口服务，会用 Git 与 Docker。',
+        points: ['Python：语法、异步 async/await、类型注解、venv/uv', 'Web：FastAPI、HTTP/REST、SSE/WebSocket、MySQL/PostgreSQL、Redis', '工程：Git、Linux 常用命令、Docker 部署；前端了解 HTML/JS/Vue'],
+        res: [{ n: 'FastAPI 中文文档', u: 'https://fastapi.tiangolo.com/zh/' }, { n: 'Python 学习路线', u: 'https://www.codefather.cn/course/1789189862986850306/section/1789190283176419330' }] },
+      { k: 'S2', t: '大模型基础认知', dur: '5–7 天', goal: '理解大模型是什么、能做什么、不能做什么，能做模型选型。',
+        points: ['Token 与词表、上下文窗口、温度/Top-P、幻觉', '模型类型：对话模型、推理模型、多模态、Embedding、Rerank', '主流模型格局：GPT / Claude / Gemini / DeepSeek / Qwen / Kimi / GLM；开源与闭源', '原理入门：Transformer 与注意力机制的通俗理解、预训练→指令微调→RLHF/RLVR、MoE'],
+        res: [{ n: 'Hugging Face LLM 课程（中文）', u: 'https://huggingface.co/learn/llm-course/zh-CN/chapter1/1' }, { n: 'Datawhale Happy-LLM', u: 'https://github.com/datawhalechina/happy-llm' }] },
+      { k: 'S3', t: '大模型 API 开发', dur: '7–10 天', goal: '熟练调用接口：流式、结构化输出、工具调用；能写稳定的对话服务。',
+        points: ['OpenAI 兼容接口与 SDK；消息角色 system/user/assistant/tool', '流式 SSE、断线重连、结构化输出（JSON Schema）', '工具调用 Function Calling：模型提出调用，你的代码执行再回传', '生产级：Token 成本估算、提示词缓存、超时重试降级、多模型网关'],
+        res: [{ n: 'OpenAI API 文档', u: 'https://platform.openai.com/docs/overview' }, { n: 'DeepSeek API 文档', u: 'https://api-docs.deepseek.com/zh-cn/' }] },
+      { k: 'S4', t: '提示词与上下文工程', dur: '7–10 天', goal: '系统管理「喂给模型的全部信息」，并防范提示词注入。',
+        points: ['好提示词：角色、任务、背景、约束、输出格式、示例', '上下文工程：历史、检索知识、工具定义与结果、记忆的组织', '上下文压缩（Compaction）、结构化笔记、按需加载、上下文污染', '安全：直接与间接提示词注入、越狱、系统提示词泄露防护'],
+        res: [{ n: 'Anthropic 上下文工程', u: 'https://www.anthropic.com/research/effective-context-engineering-for-ai-agents' }, { n: 'Prompt Engineering Guide 中文', u: 'https://www.promptingguide.ai/zh' }] },
+      { k: 'S5', t: 'RAG 检索增强', dur: '15–20 天', goal: '搭建检索准确、回答有依据、可评估的知识库问答。',
+        points: ['全流程：加载 → 切分 → 向量化 → 存储 → 检索 → 增强 → 生成', '向量库：Milvus / PGVector / Qdrant / Chroma；HNSW 索引', '检索优化：BM25 + 向量混合检索、RRF、重排序（Rerank）、查询改写', '工程化：权限过滤、增量更新、冲突处理、引用溯源；进阶 Agentic RAG / GraphRAG'],
+        res: [{ n: 'Datawhale Hello-Agents', u: 'https://github.com/datawhalechina/hello-agents' }, { n: 'Ragas 评测', u: 'https://docs.ragas.io/' }] },
+      { k: 'S6', t: 'Agent 智能体', dur: '20–30 天', goal: '理解 Agent 循环、工具调用协议，能写出并调试一个 Agent。',
+        points: ['Agent = 模型 + 工具 + 循环：思考 → 行动 → 观察', 'Plan / ReAct / Reflection；最大步数与死循环防护；记忆分层（短期/长期）', '工具设计：描述清晰、粒度合适、参数校验、超时重试、写操作幂等', '协议与标准：MCP（Host/Client/Server，Tools/Resources/Prompts）、Agent Skills（SKILL.md 渐进加载）、A2A、AGENTS.md', '框架：LangChain / LangGraph / OpenAI Agents SDK / Spring AI / LlamaIndex；Harness 运行时的概念'],
+        res: [{ n: 'Anthropic Building effective agents', u: 'https://www.anthropic.com/research/building-effective-agents' }, { n: 'MCP 官方文档', u: 'https://modelcontextprotocol.io/' }, { n: 'Agent Skills 规范', u: 'https://agentskills.io/' }] },
+      { k: 'S7', t: '评测、可观测与安全', dur: '10–15 天', goal: '能证明「它变好了」：评测集、链路追踪、成本与安全。',
+        points: ['评测：测试集构建、规则断言 / LLM-as-Judge / 人工评审、pass@k、回归测试', 'bad case 闭环：线上反馈 → 定位 → 标注 → 回流评测集', '可观测：链路追踪（Tracing）、Token、首字延迟 TTFT、错误率；Langfuse / LangSmith / OpenTelemetry GenAI', '成本与性能：模型路由、缓存、并行、流式', '安全：提示词注入、工具最小权限、人工确认、数据脱敏、内容审核'],
+        res: [{ n: 'Langfuse 文档', u: 'https://langfuse.com/docs' }, { n: 'OWASP LLM Top 10', u: 'https://genai.owasp.org/llm-top-10/' }, { n: 'promptfoo', u: 'https://github.com/promptfoo/promptfoo' }] },
+      { k: 'S8', t: '部署、微调与原理（选学）', dur: '20–40 天', goal: '本地/私有化部署，理解量化、推理加速与 LoRA 微调。',
+        points: ['部署：Ollama、LM Studio、llama.cpp、vLLM、SGLang', '加速原理：KV Cache、PagedAttention、连续批处理、投机解码、FlashAttention', '量化：GGUF / AWQ / GPTQ / FP8 与显存估算', '微调：SFT、LoRA/QLoRA、DPO/GRPO；LlamaFactory、Unsloth；先提示词与 RAG，最后才微调', '原理：Transformer 自注意力、RoPE、MoE；用 PyTorch 动手'],
+        res: [{ n: 'Datawhale Self-LLM', u: 'https://github.com/datawhalechina/self-llm' }, { n: 'LlamaFactory', u: 'https://github.com/hiyouga/LlamaFactory' }, { n: 'vLLM', u: 'https://github.com/vllm-project/vllm' }, { n: 'Unsloth', u: 'https://github.com/unslothai/unsloth' }] },
+      { k: 'S9', t: '项目实战（贯穿始终）', dur: '持续', goal: '用 3–5 个由浅入深的项目把知识串起来，并做出可演示的作品。',
+        points: ['入门：AI 编程助手（对话记忆、结构化输出、工具调用、MCP）', 'RAG：本地文档问答，补评测集与链路追踪', 'Agent：一个能调用本地工具的智能体（含人工确认）', '进阶：PPT 生成、AI 修图等需要工作流编排的应用', '关键：能讲清楚「解决了什么业务问题、效果数据、难点与优化」'],
+        res: [{ n: '项目实战建议', u: 'https://www.codefather.cn/post/1797431216467001345' }, { n: 'Dify 开源平台', u: 'https://github.com/langgenius/dify' }] }
+    ];
+    const fresh = [
+      { t: '上下文工程', d: '从「写好一句话」升级为「组织模型看到的全部信息」：历史、检索、工具、记忆怎么放、怎么压缩。', here: '对话页的系统提示词 + 上下文用量；后续可做历史压缩' },
+      { t: 'MCP 协议', d: '模型连接外部工具的统一插头：Host / Client / Server，提供 Tools、Resources、Prompts。', here: '本机可写一个 MCP Server 把文件/命令暴露给 AI 工具' },
+      { t: 'Agent Skills', d: '用 SKILL.md 打包可复用的专业知识与流程，按需渐进加载，不占满上下文。', here: '可作为第 8 周项目练习' },
+      { t: 'Agent Harness', d: '模型外层的运行时：循环调度、工具注册、上下文管理、状态持久化、沙箱。', here: '你正在用的 DeepSeek Harness 就是一个 Harness' },
+      { t: 'Super-agent', d: '常驻 Router + 多 Worker 并发推进任务，事件驱动、上下文分层、Watchdog 监督。', here: '概念了解即可，属前沿架构' },
+      { t: '评测与可观测', d: '用固定测试集、LLM-as-Judge、链路追踪证明应用变好，闭环回流 bad case。', here: '本平台已有耗时/成功率统计，可扩展成评测集' },
+      { t: '推理引擎与量化', d: 'vLLM/SGLang 的 PagedAttention、连续批处理；GGUF/AWQ/GPTQ 量化与显存估算。', here: '本机用 llama.cpp + Vulkan + Q4_K_M' }
+    ];
+    const res2026 = [
+      { t: 'Agent 设计', n: 'Anthropic · Building effective agents', u: 'https://www.anthropic.com/research/building-effective-agents', why: '工作流与 Agent 的区别，最经典的一篇' },
+      { t: '上下文工程', n: 'Anthropic · Effective context engineering', u: 'https://www.anthropic.com/research/effective-context-engineering-for-ai-agents', why: '长对话和 Agent 的核心问题' },
+      { t: 'MCP', n: 'modelcontextprotocol.io', u: 'https://modelcontextprotocol.io/', why: '协议规范 + SDK + 教程' },
+      { t: 'Agent Skills', n: 'agentskills.io', u: 'https://agentskills.io/', why: '技能包开放标准' },
+      { t: 'LangChain', n: 'LangChain 官方文档', u: 'https://docs.langchain.com/oss/python/langchain/overview', why: 'Agent = Model + Harness 的实践框架' },
+      { t: 'LangGraph', n: 'LangGraph 状态图', u: 'https://docs.langchain.com/oss/python/langchain/multi-agent', why: '状态、持久化、多智能体' },
+      { t: '开源 Agent', n: 'Datawhale Hello-Agents', u: 'https://github.com/datawhalechina/hello-agents', why: '从零构建智能体的系统教程' },
+      { t: '模型评测', n: 'Arena / Artificial Analysis', u: 'https://artificialanalysis.ai/', why: '看模型能力、速度、价格对比' }
+    ];
+    const logNotes = ref((function () {
+      try { return JSON.parse(localStorage.getItem('learn_notes') || '{}'); } catch (e) { return {}; }
+    })());
+    function saveNotes() {
+      try { localStorage.setItem('learn_notes', JSON.stringify(logNotes.value)); ElMessage.success('学习记录已保存'); }
+      catch (e) { ElMessage.error('保存失败'); }
+    }
+    function exportLog() {
+      const lines = ['# 我的 AI 学习记录', ''];
+      weekPlan.forEach((w, i) => {
+        lines.push('## 第 ' + w.w + ' 周 · ' + w.topic + (weekDone.value[i] ? '（已完成）' : ''));
+        lines.push((logNotes.value[i] || '（未填写）'));
+        lines.push('');
+      });
+      const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'AI学习记录.md';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    }
+    const activeLab = ref(['1']);
+    const testing = ref(false);
+    const selfTests = ref([]);
+    const flowRows = [
+      { step: '1 组请求', what: '前端把 messages、temperature 等打包成 JSON 发给网关', where: 'app.html / 你的脚本' },
+      { step: '2 鉴权', what: '校验登录会话或 API Key，检查权限范围', where: 'server.js getSession / extractKey' },
+      { step: '3 限额', what: '余额、日额度、每分钟限流；通过才继续', where: 'server.js allowRate / todayUsage' },
+      { step: '4 转发', what: '把请求原样转给引擎，同时记录耗时与成功状态', where: 'server.js proxy()' },
+      { step: '5 推理', what: '分词 → Transformer 计算 → 采样下一个 token，循环直到结束', where: 'llama-server' },
+      { step: '6 回传', what: '流式返回 SSE 或一次性 JSON；网关统计 tokens 并记账', where: 'server.js addUsage' }
+    ];
+    const glossary = [
+      { term: 'Token', mean: '模型处理的最小单位，约等于半个到两个汉字', here: '请求/响应里的 usage 字段' },
+      { term: '上下文窗口', mean: '模型一次能看见的最大 token 数', here: 'config.json 的 contextSize' },
+      { term: 'Temperature', mean: '随机性，越低越稳定，越高越发散', here: '请求体 temperature / 模型信息采样参数' },
+      { term: 'KV Cache', mean: '缓存注意力计算结果，避免重复计算，占显存', here: '启动参数 -ctk -ctv q4_0' },
+      { term: 'GGUF', mean: 'llama.cpp 使用的模型文件格式', here: 'C:\\AI\\models\\*.gguf' },
+      { term: '量化', mean: '用更少位数存权重，省显存，轻微掉精度', here: '文件名里的 Q4_K_M' },
+      { term: 'SSE', mean: '服务器推送事件，浏览器流式接收的协议', here: 'stream:true 时返回的 data: 行' },
+      { term: 'Embedding', mean: '把文字变成向量，用于相似度检索（RAG）', here: '未启用，可自己装 embedding 模型' }
+    ];
+    const resources = [
+      { name: '李宏毅 · 生成式 AI 导论', level: '入门', note: '中文，讲得最通俗，先看这个' },
+      { name: '3Blue1Brown · 神经网络系列', level: '入门', note: '可视化理解神经网络在干什么' },
+      { name: 'Andrej Karpathy · Zero to Hero', level: '进阶', note: '手写 GPT，理解 Transformer 内部' },
+      { name: 'The Illustrated Transformer', level: '入门', note: '一图看懂注意力机制' },
+      { name: 'Hugging Face NLP Course', level: '进阶', note: '分词器、注意力、微调，有代码' },
+      { name: 'llama.cpp README / docs', level: '配套', note: '和你机器直接对应，讲参数与接口' },
+      { name: 'OpenAI API Cookbook', level: '实用', note: '提示工程、工具调用、流式示例' }
+    ];
+    const lab4 = '{"model":"qwen3-8b","messages":[{"role":"system","content":"你是一个简洁的助手，回答不超过三句话。"},{"role":"user","content":"介绍一下人工智能"}]}';
+    const labPython = 'from openai import OpenAI\n\nclient = OpenAI(base_url="http://127.0.0.1:8081/v1", api_key="sk-live-你的密钥")\n\nr = client.chat.completions.create(\n    model="qwen3-8b",\n    messages=[{"role": "user", "content": "你好"}],\n)\nprint(r.choices[0].message.content)';
+    const lab1 = 'POST /v1/chat/completions\n{"model":"qwen3-8b","messages":[{"role":"user","content":"数到十"}],"max_tokens":8}';
+    const lab2 = '# 同一个问题发两次，对比 temperature\n{"model":"qwen3-8b","messages":[{"role":"user","content":"给一个产品起名"}],"temperature":0.2}\n{"model":"qwen3-8b","messages":[{"role":"user","content":"给一个产品起名"}],"temperature":1.1}';
+    const lab3 = 'POST /v1/chat/completions\n{"model":"qwen3-8b","messages":[{"role":"user","content":"写一首短诗"}],"stream":true}';
+    const lab5 = 'curl -s -o /dev/null -w "%{time_total}" \\\n  -H "Authorization: Bearer sk-live-..." \\\n  -H "Content-Type: application/json" \\\n  -d \'{"model":"qwen3-8b","messages":[{"role":"user","content":"你好"}]}\' \\\n  http://127.0.0.1:8081/v1/chat/completions';
+
+    function copyText2(x) {
+      try { if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(x); return true; } } catch (e) {}
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = x; ta.style.position = 'fixed'; ta.style.top = '-1000px';
+        document.body.appendChild(ta); ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+      } catch (e) { return false; }
+    }
+
+    async function runSelfTest() {
+      testing.value = true;
+      selfTests.value = [];
+      const push = (name, ok, detail, ms) => selfTests.value.push({ name, ok, detail, ms: ms || 0 });
+      const t0 = () => performance.now();
+
+      // 1 会话
+      let s = t0();
+      try {
+        const r = await fetch('/api/me');
+        push('网关会话', r.status === 200, r.status === 200 ? '已登录' : ('HTTP ' + r.status), Math.round(performance.now() - s));
+      } catch (e) { push('网关会话', false, e.message, Math.round(performance.now() - s)); }
+
+      // 2 模型列表
+      s = t0();
+      try {
+        const m = await fetch('/v1/models').then(r => r.json());
+        const n = (m && m.data && m.data.length) || 0;
+        push('模型列表', n > 0, n > 0 ? ('模型 ' + m.data[0].id) : '没有返回模型', Math.round(performance.now() - s));
+      } catch (e) { push('模型列表', false, e.message, Math.round(performance.now() - s)); }
+
+      // 3 引擎健康（需要 ops 权限）
+      s = t0();
+      try {
+        const r = await fetch('/ops-api/status');
+        if (r.status === 403) { push('引擎健康', null, '当前账号无运维权限，跳过', 0); }
+        else {
+          const j = await r.json();
+          push('引擎健康', !!(j.engine && j.engine.up), j.engine && j.engine.up ? ('运行中 · 显存 ' + ((j.gpu && j.gpu.usedMB) || 0) + ' MB') : '引擎未运行', Math.round(performance.now() - s));
+        }
+      } catch (e) { push('引擎健康', null, '运维面板不可达，跳过', 0); }
+
+      // 4 真实对话
+      s = t0();
+      try {
+        const r = await fetch('/v1/chat/completions', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'qwen3-8b', messages: [{ role: 'user', content: '你好' }], max_tokens: 8 })
+        });
+        const j = await r.json();
+        const txt = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+        push('真实对话', r.ok && !!txt, r.ok ? ('返回：' + txt.slice(0, 20)) : ('HTTP ' + r.status), Math.round(performance.now() - s));
+      } catch (e) { push('真实对话', false, e.message, Math.round(performance.now() - s)); }
+
+      // 5 用量记账 + 6 日志（管理员）
+      s = t0();
+      try {
+        const r = await fetch('/admin/api/overview');
+        if (r.status === 403 || r.status === 401) push('用量记账', null, '非管理员，跳过', 0);
+        else {
+          const j = await r.json();
+          push('用量记账', !!j.today, '今日 ' + j.today.reqs + ' 次 / ' + (j.today.inTok + j.today.outTok) + ' tokens', Math.round(performance.now() - s));
+        }
+      } catch (e) { push('用量记账', null, '跳过', 0); }
+
+      s = t0();
+      try {
+        const r = await fetch('/admin/api/logs');
+        if (r.status === 403 || r.status === 401) push('请求日志', null, '非管理员，跳过', 0);
+        else {
+          const j = await r.json();
+          push('请求日志', Array.isArray(j) && j.length > 0, (Array.isArray(j) ? j.length : 0) + ' 条记录', Math.round(performance.now() - s));
+        }
+      } catch (e) { push('请求日志', null, '跳过', 0); }
+
+      testing.value = false;
+    }
+
+    const extBase = computed(() => (window.__LOCAL_AI_PUBLIC_BASE__ || (typeof location !== 'undefined' ? location.origin : 'http://127.0.0.1:8081')));
+    const extKey = computed(() => apiReq.value.key || 'sk-live-你的密钥');
+    const extCurl = computed(() =>
+      'curl ' + extBase.value + '/v1/chat/completions \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      '  -H "Authorization: Bearer ' + extKey.value + '" \\\n' +
+      '  -d \'{"model":"qwen3-8b","messages":[{"role":"user","content":"你好"}]}\'');
+    const extPython = computed(() =>
+      'from openai import OpenAI\n\n' +
+      'client = OpenAI(\n' +
+      '    base_url="' + extBase.value + '/v1",\n' +
+      '    api_key="' + extKey.value + '",\n' +
+      ')\n\n' +
+      'r = client.chat.completions.create(\n' +
+      '    model="qwen3-8b",\n' +
+      '    messages=[{"role": "user", "content": "你好"}],\n' +
+      ')\n' +
+      'print(r.choices[0].message.content)');
+    const extNode = computed(() =>
+      'const r = await fetch("' + extBase.value + '/v1/chat/completions", {\n' +
+      '  method: "POST",\n' +
+      '  headers: {\n' +
+      '    "Content-Type": "application/json",\n' +
+      '    "Authorization": "Bearer ' + extKey.value + '"\n' +
+      '  },\n' +
+      '  body: JSON.stringify({\n' +
+      '    model: "qwen3-8b",\n' +
+      '    messages: [{ role: "user", content: "你好" }]\n' +
+      '  })\n' +
+      '});\n' +
+      'const data = await r.json();\n' +
+      'console.log(data.choices[0].message.content);');
+    const extIframe = computed(() =>
+      '<iframe src="' + (embed.value.url || (extBase.value + '/?tk=令牌#/dashboard')) + '"\n' +
+      '        style="width:100%;height:900px;border:0"></iframe>');
+    function copyExample(kind) {
+      const map = { curl: extCurl.value, python: extPython.value, node: extNode.value, iframe: extIframe.value };
+      if (copyText(map[kind] || extCurl.value)) ElMessage.success('已复制');
+      else ElMessage.error('复制失败');
+    }
+    async function loadEmbed() {
+      try { embed.value = await api('embed'); } catch (e) {}
+    }
+    function copyEmbed() {
+      if (copyText(embed.value.url)) ElMessage.success('iframe 地址已复制');
+      else ElMessage.error('复制失败');
+    }
+
+    const filteredUsage = computed(() => {
+      let rows = usage.value.slice();
+      if (usageFrom.value) rows = rows.filter(d => d.date >= usageFrom.value);
+      if (usageTo.value) rows = rows.filter(d => d.date <= usageTo.value);
+      return rows.sort((a, b) => b.date.localeCompare(a.date));
+    });
+    async function setUsageMode(m) {
+      usageMode.value = m;
+      if (m === 'hour' && !hourly.value.length) {
+        try { hourly.value = await fetch('/admin/api/usage/hourly').then(r => r.json()); } catch (e) {}
+      }
+      await nextTick();
+      drawUsage();
+    }
+    async function loadBreakdown() {
+      try { breakdown.value = await fetch('/admin/api/usage/breakdown?days=' + usagePreset.value).then(r => r.json()); }
+      catch (e) { breakdown.value = { keys: [], models: [] }; }
+    }
+    function setUsagePreset(n) {
+      usagePreset.value = n;
+      setLastDays(n);
+    }
+    function clearUsageFilter() { usagePreset.value = 7; setLastDays(7); }
+
+    async function loadApiKey() {
+      try {
+        const ks = await api('keys');
+        const k = ks.find(x => x.enabled && x.plain) || ks.find(x => x.plain);
+        if (k && !apiReq.value.key) apiReq.value.key = k.plain;
+      } catch (e) {}
+    }
+    function copyCurl() {
+      const k = apiReq.value.key.trim() || 'sk-live-你的密钥';
+      const oneLine = apiReq.value.body.replace(/\s*\n\s*/g, ' ').replace(/"/g, '\\"');
+      const cmd = 'curl http://ai.liushihao.top' + apiReq.value.path + ' \\\n' +
+        '  -H "Content-Type: application/json" \\\n' +
+        '  -H "Authorization: Bearer ' + k + '" \\\n' +
+        '  -d "' + oneLine + '"';
+      if (copyText(cmd)) ElMessage.success('curl 命令已复制，含密钥，可直接在终端运行');
+      else ElMessage.error('复制失败');
+    }
+    function copyBody() {
+      if (copyText(apiReq.value.body)) ElMessage.success('参数已复制，可直接粘贴使用');
+      else ElMessage.error('复制失败，请手动选中');
+    }
+    async function runApi() {
+      apiBusy.value = true; apiResp.value = ''; apiMs.value = 0;
+      const t0 = performance.now();
+      try {
+        const opt = { method: apiReq.value.method, headers: { 'Content-Type': 'application/json' } };
+        if (apiReq.value.key.trim()) opt.headers['Authorization'] = 'Bearer ' + apiReq.value.key.trim();
+        if (opt.method !== 'GET' && apiReq.value.body.trim()) opt.body = apiReq.value.body;
+        const r = await fetch(apiReq.value.path, opt);
+        const txt = await r.text();
+        let pretty = txt;
+        try { pretty = JSON.stringify(JSON.parse(txt), null, 2); } catch (e) {}
+        apiResp.value = 'HTTP ' + r.status + '\n\n' + pretty.slice(0, 8000);
+      } catch (e) {
+        apiResp.value = '请求失败：' + e.message;
+      } finally {
+        apiMs.value = Math.round(performance.now() - t0);
+        apiBusy.value = false;
+      }
+    }
+
+    const weekRows = computed(() => usage.value.slice(-7));
+    const weekTokens = computed(() => weekRows.value.reduce((s, d) => s + (d.tokens || 0), 0));
+    const weekReqs = computed(() => weekRows.value.reduce((s, d) => s + (d.reqs || 0), 0));
+    const weekCost = computed(() => weekRows.value.reduce((s, d) => s + (d.cost || 0), 0));
+    const avgTokens = computed(() => Math.round(weekTokens.value / 7));
+    const peakRow = computed(() => weekRows.value.slice().sort((a, b) => (b.tokens || 0) - (a.tokens || 0))[0] || {});
+    const peakDate = computed(() => peakRow.value.date || '—');
+    const peakTokens = computed(() => peakRow.value.tokens || 0);
+    const isAdmin = computed(() => role.value === 'admin');
+    const roleText = computed(() => role.value === 'admin' ? '管理员' : '用户');
+    const T = { dashboard: '概览', chat: '对话', keys: '密钥管理', usage: '用量统计', logs: '请求日志', settings: '系统设置', model: '模型信息', ops: '运行监控', api: 'API 测试', learn: 'AI 学习', docs: '使用文档' };
+    const S = { dashboard: '用量与状态一览', chat: '与本地模型对话', keys: '创建与管理 API 密钥', usage: '近 7 天调用趋势', logs: '最近的接口调用', settings: '计费、额度与密码', model: '当前模型与参数', ops: '本机服务与显存', api: '直接发请求看返回', learn: '从一次对话看懂整套系统', docs: '平台使用说明' };
+    const titleOf = k => T[k] || '';
+    const subOf = k => S[k] || '';
+    const PARAM_CN = { seed:'随机种子', temperature:'温度', dynatemp_range:'动态温度范围',
+      dynatemp_exponent:'动态温度指数', top_k:'Top K 候选数', top_p:'Top P 累计概率',
+      min_p:'Min P 最低概率', xtc_probability:'XTC 概率', xtc_threshold:'XTC 阈值',
+      typical_p:'Typical P', repeat_last_n:'重复惩罚窗口', repeat_penalty:'重复惩罚',
+      presence_penalty:'存在惩罚', frequency_penalty:'频率惩罚', dry_multiplier:'DRY 倍数',
+      dry_base:'DRY 基数', dry_allowed_length:'DRY 允许长度', dry_penalty_last_n:'DRY 惩罚窗口',
+      max_tokens:'最大输出 token', n_predict:'最大预测 token', n_keep:'保留 token',
+      n_discard:'丢弃 token', ignore_eos:'忽略结束符', stream:'流式输出', n_probs:'输出概率',
+      min_keep:'最少保留', top_n_sigma:'Top N Sigma', adaptive_target:'自适应目标',
+      adaptive_decay:'自适应衰减', mirostat:'Mirostat', mirostat_tau:'Mirostat Tau',
+      mirostat_eta:'Mirostat Eta' };
+    const cnOf = k => PARAM_CN[k] ? (PARAM_CN[k] + '（' + k + '）') : k;
+    const num = n => (Number(n) || 0).toLocaleString('zh-CN');
+    const money = n => { const v = Number(n) || 0; const d = v >= 100 ? 2 : v >= 1 ? 3 : 4; return '¥' + v.toFixed(d); };
+    const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const tick = String.fromCharCode(96);
+    function md(s) {
+      return String(s).split(tick + tick + tick).map((p, i) => {
+        if (i % 2 === 1) return '<pre><code>' + esc(p.replace(/^\w+\n/, '')) + '</code></pre>';
+        return esc(p).replace(new RegExp(tick + '([^' + tick + '\n]+)' + tick, 'g'), '<code>$1</code>');
+      }).join('');
+    }
+
+    async function api(p, o) {
+      const r = await fetch('/admin/api/' + p, o);
+      if (r.status === 401) {
+        if (window.__LOCAL_AI_EMBED__) {
+          window.parent.postMessage({ type: 'self-auth-expired' }, location.origin);
+          try { ElMessage.error('登录已过期，请重新登录'); } catch (e) {}
+        } else if (role.value === 'admin') location.href = '/login?err=expired';
+        throw new Error('unauth');
+      }
+      return r.json();
+    }
+    const ADMIN_ROUTES = ['keys', 'usage', 'logs', 'settings', 'model', 'api', 'ops'];
+    function normalizeRoute(r) {
+      if (role.value !== 'admin' && ADMIN_ROUTES.indexOf(r) >= 0) return 'dashboard';
+      return r;
+    }
+    function go(idx) {
+      idx = normalizeRoute(idx);
+      if (route.value === idx) return;
+      route.value = idx; location.hash = '#/' + idx;
+      loadFor(idx);
+    }
+    function loadFor(idx) {
+      if (role.value !== 'admin' && ADMIN_ROUTES.indexOf(idx) >= 0) return;
+      if (idx === 'keys') loadKeys();
+      if (idx === 'usage') loadUsage();
+      if (idx === 'logs') loadLogs();
+      if (idx === 'settings') { loadSettings(); loadEmbed(); }
+      if (idx === 'model') loadModel();
+      if (idx === 'ops') { loadOps(); if (!window.__opsTimer) window.__opsTimer = setInterval(loadMetrics, 30000); }
+      if (idx === 'api') { loadApiKey(); loadEmbed(); }
+      if (idx === 'chat') { loadModels(); if (!sessions.value.length) loadSessions(); }
+    }
+    async function loadOverview() {
+      try {
+        const me = await fetch('/api/me').then(r => r.json());
+        if (me.role === 'user') {
+          role.value = 'user';
+          online.value = true;
+          const u = await fetch('/api/me/usage').then(r => r.json()).catch(() => ({}));
+          const days = (u && u.days) || [];
+          usage.value = days;
+          if (me.key && Array.isArray(me.key.scopes)) scopes.value = me.key.scopes;
+          ov.value = {
+            today: { reqs: me.today.req, inTok: me.today.inTok, outTok: me.today.outTok, cost: me.today.cost },
+            balance: (me.key && me.key.balance) || 0,
+            successRate: 100, p95: 0, avgMs: 0, samples: 0, alerts: [],
+            keyName: (me.key && me.key.name) || '',
+            dailyLimit: (me.key && me.key.dailyTokenLimit) || 0
+          };
+          await nextTick();
+          drawDash();
+          loadModels();
+          if (!sessions.value.length) loadSessions();
+          return;
+        }
+        ov.value = await api('overview');
+        if (!models.value.length) loadModels();
+        if (sensors.value.cpu === null) loadSensors();
+        if (!sys.value.host) loadOps();
+        const l = await api('logs');
+        logs.value = l; recent.value = l.slice(0, 6);
+        online.value = true;
+      } catch (e) { online.value = false; }
+    }
+    const loadKeys = async () => { keys.value = await api('keys'); };
+    const loadLogs = async () => {
+      logs.value = await api('logs');
+      if (!logFrom.value && !logTo.value) setLogPreset(7);
+    };
+    function ymd(d) {
+      const p2 = n => (n < 10 ? '0' : '') + n;
+      return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate());
+    }
+    function setLogPreset(n) {
+      logPreset.value = n;
+      const end = new Date(), start = new Date();
+      start.setDate(end.getDate() - (n - 1));
+      logFrom.value = ymd(start);
+      logTo.value = ymd(end);
+    }
+    function setLastDays(n) {
+      const end = new Date();
+      const start = new Date();
+      start.setDate(end.getDate() - (n - 1));
+      usageFrom.value = ymd(start);
+      usageTo.value = ymd(end);
+    }
+    async function loadUsage() {
+      usage.value = await api('usage');
+      loadBreakdown();
+      if (!hourly.value.length) {
+        try { hourly.value = await fetch('/admin/api/usage/hourly').then(r => r.json()); } catch (e) {}
+      }
+      if (!usageFrom.value && !usageTo.value) setLastDays(7);
+      await nextTick();
+      drawUsage();
+      // 路由刚切过来时容器可能还没挂载，重试几次
+      setTimeout(drawUsage, 150);
+      setTimeout(drawUsage, 500);
+      setTimeout(drawUsage, 1200);
+    }
+    async function loadSettings() {
+      const s = await api('settings');
+      form.value = { p_in: s.pricing.inputPer1K, p_out: s.pricing.outputPer1K, d_bal: s.defaults.balance, d_limit: s.defaults.dailyTokenLimit, rate: s.rateLimitPerMin || 0 };
+    }
+    async function loadGen() {
+      try { genForm.value = await fetch('/ops-api/params').then(r => r.json()); } catch (e) {}
+    }
+    async function saveGen() {
+      await fetch('/ops-api/params', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(genForm.value) });
+      ElMessage.success('已保存，正在重启引擎…');
+      await fetch('/ops-api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'restart' }) });
+    }
+    async function loadModel() {
+      loadModelFiles();
+      try {
+        loadGen();
+        const m = await fetch('/v1/models').then(r => r.json());
+        const p = await fetch('/props').then(r => r.json());
+        const prm = (p.default_generation_settings && p.default_generation_settings.params) || {};
+        model.value = { id: (m.data && m.data[0] && m.data[0].id) || '', ctx: p.n_ctx || 32768,
+          temp: prm.temperature != null ? Number(prm.temperature).toFixed(2) : '–',
+          topP: prm.top_p != null ? Number(prm.top_p).toFixed(2) : '–' };
+        paramRows.value = Object.keys(prm).map(k => ({ k: k, v: String(prm[k]) }));
+        const md = await fetch('/ops-api/models').then(r => r.json());
+        models.value = Array.isArray(md) ? md : (md.models || []);
+      } catch (e) { ElMessage.error('读取模型信息失败'); }
+    }
+    function chartLabels() {
+      return usageMode.value === 'hour'
+        ? hourly.value.map(h => h.label)
+        : filteredUsage.value.slice().reverse().map(d => d.date.slice(5));
+    }
+    function chartValues() {
+      return usageMode.value === 'hour'
+        ? hourly.value.map(h => h.tokens)
+        : filteredUsage.value.slice().reverse().map(d => d.tokens);
+    }
+    function option() {
+      return {
+        grid: { left: 46, right: 18, top: 24, bottom: 30 },
+        tooltip: { trigger: 'axis' },
+        xAxis: { type: 'category', data: chartLabels(), axisLine: { lineStyle: { color: '#e2e8f0' } }, axisLabel: { color: '#94a3b8' } },
+        yAxis: { type: 'value', splitLine: { lineStyle: { color: '#eef2f8' } }, axisLabel: { color: '#94a3b8' } },
+        series: [{ type: 'line', smooth: true, symbolSize: 6, data: chartValues(),
+          lineStyle: { width: 2.5, color: '#2b6cf6' }, itemStyle: { color: '#2b6cf6' },
+          areaStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: 'rgba(43,108,246,.28)' }, { offset: 1, color: 'rgba(43,108,246,.02)' }]) } }]
+      };
+    }
+    function drawDash() {
+      const el = chartDash.value;
+      if (!el) return;
+      if (cDash && cDash.getDom() !== el) { try { cDash.dispose(); } catch (e) {} cDash = null; }
+      if (!cDash) cDash = echarts.init(el);
+      if (usage.value.length) cDash.setOption(option(), true);
+      cDash.resize();
+    }
+    function drawUsage() {
+      const el = chartUsage.value;
+      if (!el) return;
+      if (cUsage && cUsage.getDom() !== el) { try { cUsage.dispose(); } catch (e) {} cUsage = null; }
+      if (!cUsage) cUsage = echarts.init(el);
+      if (usage.value.length) cUsage.setOption(option(), true);
+      cUsage.resize();
+    }
+    async function saveSettings() {
+      await api('settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pricing: { inputPer1K: form.value.p_in, outputPer1K: form.value.p_out, currency: '¥' },
+          defaults: { balance: form.value.d_bal, dailyTokenLimit: form.value.d_limit }, rateLimitPerMin: form.value.rate }) });
+      ElMessage.success('已保存');
+    }
+    async function changePw() {
+      const r = await api('password', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ oldPassword: pw.value.old, newPassword: pw.value.new }) });
+      if (r.ok) { ElMessage.success('密码已修改'); pw.value = { old: '', new: '' }; }
+      else ElMessage.error((r.error && r.error.message) || '修改失败');
+    }
+    function openCreate() { nw.value = { name: '', balance: 10, limit: 200000, expires: '', scopes: ['chat', 'models', 'usage'] }; newKey.value = ''; dlgNew.value = true; }
+    async function createKey() {
+      const r = await api('keys?scopes=' + encodeURIComponent((nw.value.scopes || []).join(',')), { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: nw.value.name, balance: nw.value.balance, dailyTokenLimit: nw.value.limit, expiresAt: toTs(nw.value.expires), scopes: nw.value.scopes }) });
+      if (r.key) { newKey.value = r.key; loadKeys(); loadOverview(); }
+      else ElMessage.error((r.error && r.error.message) || '创建失败');
+    }
+    function copyKey() {
+      if (copyText(newKey.value)) ElMessage.success('已复制完整密钥');
+      else ElMessage.error('复制失败，请手动选中复制');
+    }
+    async function toggleKey(row) { await api('keys/' + row.id + '/toggle', { method: 'POST' }); loadKeys(); }
+    async function openDetail(row) {
+      try {
+        detail.value = await api('keys/' + row.id + '/detail');
+        dlgDetail.value = true;
+      } catch (e) { ElMessage.error('加载明细失败'); }
+    }
+    function toTs(s) { return s ? new Date(s + 'T23:59:59').getTime() : null; }
+    function openEdit(row) {
+      editTarget.value = row;
+      editForm.value = { name: row.name, dailyTokenLimit: row.dailyTokenLimit, expires: row.expiresAt ? ymd(new Date(row.expiresAt)) : '', scopes: (row.scopes || []).slice() };
+      dlgEdit.value = true;
+    }
+    async function doEdit() {
+      await api('keys/' + editTarget.value.id + '/rename?scopes=' + encodeURIComponent((editForm.value.scopes || []).join(',')), { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: editForm.value.name, dailyTokenLimit: editForm.value.dailyTokenLimit, expiresAt: toTs(editForm.value.expires), scopes: editForm.value.scopes }) });
+      ElMessage.success('已保存');
+      dlgEdit.value = false; loadKeys();
+    }
+    function openTopup(row) { topupTarget.value = row; topupAmount.value = 10; dlgTopup.value = true; }
+    async function doTopup() {
+      const r = await api('keys/' + topupTarget.value.id + '/topup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ amount: topupAmount.value }) });
+      if (r.ok) { ElMessage.success('已充值'); dlgTopup.value = false; loadKeys(); loadOverview(); }
+    }
+    async function delKey(row) {
+      try { await ElMessageBox.confirm('删除后使用该密钥的程序会立即失效，确定？', '删除密钥', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }); }
+      catch (e) { return; }
+      await api('keys/' + row.id, { method: 'DELETE' });
+      ElMessage.success('已删除'); loadKeys(); loadOverview();
+    }
+    const logFilter = ref('');
+    const filteredLogs = computed(() => {
+      let rows = logs.value.slice();
+      const q = (logFilter.value || '').trim().toLowerCase();
+      if (q) rows = rows.filter(x => String(x.keyId || '').toLowerCase().indexOf(q) >= 0);
+      if (logFrom.value) rows = rows.filter(x => ymd(new Date(x.t)) >= logFrom.value);
+      if (logTo.value) rows = rows.filter(x => ymd(new Date(x.t)) <= logTo.value);
+      return rows;
+    });
+    function copyText(t) {
+      try {
+        if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(t); return true; }
+      } catch (e) {}
+      const ta = document.createElement('textarea');
+      ta.value = t; ta.style.position = 'fixed'; ta.style.top = '-1000px'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.focus(); ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta);
+      return ok;
+    }
+    async function viewKey(row) {
+      if (!row.plain) {
+        ElMessage.warning('这把密钥创建于旧版本，明文未保存，删除后重建即可');
+        return;
+      }
+      if (copyText(row.plain)) {
+        ElMessageBox.alert(row.plain, '完整密钥（已复制到剪贴板）',
+          { confirmButtonText: '知道了' }).catch(() => {});
+      } else {
+        ElMessageBox.alert(row.plain, '完整密钥', { confirmButtonText: '知道了' }).catch(() => {});
+      }
+    }
+    function copyPrefix(row) {
+      if (copyText(row.prefix)) ElMessage.success('已复制前缀：' + row.prefix);
+      else ElMessage.error('复制失败，请手动选中复制');
+    }
+    const downloadCsv = () => window.open('/admin/api/export.csv', '_blank');
+    const openChatUI = () => go('chat');
+    const openDocs = () => window.open('/api/v1/local-ai/static/docs.html', '_blank');
+    async function switchModel(row) {
+      try {
+        await ElMessageBox.confirm('切换到 ' + row.name + ' 会重启引擎，约 5-15 秒。确定？', '切换模型',
+          { type: 'warning', confirmButtonText: '切换', cancelButtonText: '取消' });
+      } catch (e) { return; }
+      const r = await fetch('/ops-api/model/switch', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file: row.name }) }).then(x => x.json());
+      if (r.ok) {
+        ElMessage.success(r.message + '，正在重启引擎…');
+        await fetch('/ops-api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'restart' }) });
+        setTimeout(() => { loadModel(); }, 9000);
+      } else ElMessage.error(r.message || '切换失败');
+    }
+    const openExport = () => window.open('/ops-api/export', '_blank');
+    const downloadLog = () => window.open('/ops-api/log/download', '_blank');
+    function onUserCmd(c) {
+      if (c === 'logout') ElMessage.info('请在自助系统右上角退出登录');
+      if (c === 'docs') openDocs();
+    }
+
+    async function sendChat() {
+      const text = draft.value.trim();
+      if (!text || chatting.value) return;
+      draft.value = '';
+      msgs.value.push({ role: 'user', text: text });
+      const reply = { role: 'assistant', text: '' };
+      msgs.value.push(reply);
+      chatting.value = true;
+      ctrl = new AbortController();
+      try {
+        const r = await fetch('/v1/chat/completions', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctrl.signal,
+          body: JSON.stringify({ model: chatModel.value,
+            messages: (sysPrompt.value.trim() ? [{ role: 'system', content: sysPrompt.value.trim() }] : [])
+              .concat(msgs.value.filter(m => m.text && m !== reply).map(m => ({ role: m.role, content: m.text }))),
+            stream: true, temperature: chatCfg.value.temp, max_tokens: chatCfg.value.max })
+        });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const reader = r.body.getReader(), dec = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const st = await reader.read();
+          if (st.done) break;
+          buf += dec.decode(st.value, { stream: true });
+          let i;
+          while ((i = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+            if (line.indexOf('data:') !== 0) continue;
+            const d = line.slice(5).trim();
+            if (!d || d === '[DONE]') continue;
+            try {
+              const j = JSON.parse(d);
+              const ch = j.choices && j.choices[0];
+              const delta = ch && ch.delta && ch.delta.content;
+              if (delta) reply.text += delta;
+            } catch (e) {}
+          }
+        }
+      } catch (e) {
+        if (e.name !== 'AbortError') reply.text += '\n[出错：' + e.message + ']';
+      } finally {
+        chatting.value = false; ctrl = null;
+        persist();
+        await nextTick();
+        if (chatList.value) chatList.value.scrollTop = chatList.value.scrollHeight;
+      }
+    }
+    async function switchModelFromChat(file) {
+      if (!file) return;
+      try {
+        await ElMessageBox.confirm('切换到 ' + file + ' 会重启引擎，当前对话会中断。继续？', '切换模型',
+          { type: 'warning', confirmButtonText: '切换', cancelButtonText: '取消' });
+      } catch (e) { switchTo.value = ''; return; }
+      const r = await fetch('/ops-api/model/switch', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file: file }) }).then(x => x.json());
+      if (!r.ok) { ElMessage.error(r.message || '切换失败'); switchTo.value = ''; return; }
+      ElMessage.success('正在重启引擎，约 10 秒…');
+      await fetch('/ops-api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'restart' }) });
+      setTimeout(async () => { await loadModels(); switchTo.value = ''; }, 11000);
+    }
+    const stopChat = () => { if (ctrl) ctrl.abort(); };
+    const clearChat = () => { msgs.value = []; };
+
+    async function loadModels() {
+      try {
+        const d = await fetch('/ops-api/models').then(r => r.json());
+        models.value = Array.isArray(d) ? d : (d.models || []);
+      } catch (e) { models.value = []; }
+    }
+    async function loadMetrics() {
+      try {
+        const d = await api('metrics');
+        metrics.value = { series: d.series || [], active: d.active || 0 };
+        await nextTick();
+        drawOps();
+      } catch (e) {}
+    }
+    function drawOps() {
+      const el = chartOps.value;
+      if (!el) return;
+      if (cOps && cOps.getDom() !== el) { try { cOps.dispose(); } catch (e) {} cOps = null; }
+      if (!cOps) cOps = echarts.init(el);
+      const s = metrics.value.series || [];
+      const labels = s.map(x => new Date(x.t).toLocaleTimeString('zh-CN').slice(0, 5));
+      cOps.setOption({
+        grid: { left: 46, right: 46, top: 26, bottom: 26 },
+        tooltip: { trigger: 'axis' },
+        legend: { data: ['显存 MB', 'CPU 核心', '显卡核心', '硬盘'], left: 'center', top: 0, itemHeight: 8, itemWidth: 14, textStyle: { fontSize: 11 } },
+        xAxis: { type: 'category', data: labels, axisLabel: { color: '#94a3b8', fontSize: 10 }, axisLine: { lineStyle: { color: '#e2e8f0' } } },
+        yAxis: [
+          { type: 'value', name: 'MB', nameTextStyle: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#eef2f8' } }, axisLabel: { color: '#94a3b8', fontSize: 10 } },
+          { type: 'value', name: '°C', nameTextStyle: { color: '#94a3b8', fontSize: 10 }, splitLine: { show: false }, axisLabel: { color: '#94a3b8', fontSize: 10 } }
+        ],
+        series: [
+          { name: '显存 MB', type: 'line', smooth: true, symbol: 'none', data: s.map(x => x.vram), lineStyle: { width: 2, color: '#2b6cf6' }, areaStyle: { color: 'rgba(43,108,246,.10)' } },
+          { name: 'CPU 核心', type: 'line', smooth: true, symbol: 'none', yAxisIndex: 1, data: s.map(x => x.cpu), lineStyle: { width: 2, color: '#f59e0b' } },
+          { name: '显卡核心', type: 'line', smooth: true, symbol: 'none', yAxisIndex: 1, data: s.map(x => x.gpuTemp), lineStyle: { width: 2, color: '#e5484d' } },
+          { name: '硬盘', type: 'line', smooth: true, symbol: 'none', yAxisIndex: 1, data: s.map(x => x.disk), lineStyle: { width: 1.5, color: '#0e9f6e', type: 'dashed' } }
+        ]
+      }, true);
+      cOps.resize();
+    }
+    async function loadOps() {
+      if (!can('ops')) return;
+      try {
+        const s = await fetch('/ops-api/status').then(r => r.json());
+        const y = await fetch('/ops-api/sysinfo').then(r => r.json());
+        sys.value = Object.assign({}, y, { loaded: true });
+        online.value = true;
+        const e = s.engine || {};
+        ops.value = { known: true, up: !!e.up, vram: (s.gpu && s.gpu.usedMB) || 0, ctx: e.context || 0, uptime: e.uptimeSec > 0 ? Math.floor(e.uptimeSec / 60) + ' 分钟' : '–' };
+        loadCfg(); loadOpsLogs();
+        loadSensors();
+        loadMetrics();
+      } catch (e) {}
+    }
+    async function loadSensors() {
+      try { sensors.value = await fetch('/ops-api/sensors').then(r => r.json()); }
+      catch (e) { sensors.value = { cpu: null, gpu: null, vram: null, source: 'none' }; }
+    }
+    async function loadCfg() {
+      try {
+        const c = await fetch('/ops-api/config').then(r => r.json());
+        cfgForm.value = { contextSize: c.contextSize, gpuLayers: c.gpuLayers, kvCacheType: c.kvCacheType, flashAttention: c.flashAttention, threads: c.threads, port: c.port };
+      } catch (e) {}
+    }
+    async function saveCfg() {
+      await fetch('/ops-api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfgForm.value) });
+      ElMessage.success('配置已保存');
+    }
+    async function saveRestart() { await saveCfg(); await opsAct('restart'); }
+    async function loadOpsLogs() {
+      try { const d = await fetch('/ops-api/logs?lines=80').then(r => r.json()); opsLogs.value = d.lines || []; }
+      catch (e) { opsLogs.value = []; }
+    }
+    const OPS_LABEL = {
+      start: '启动引擎', stop: '停止引擎', restart: '重启引擎',
+      think: '以思考模式重启', 'restart-gateway': '重启网关', 'restart-frp': '重启隧道'
+    };
+    async function opsAct(action) {
+      if (action !== 'start') {
+        try {
+          await ElMessageBox.confirm(
+            '将执行「' + (OPS_LABEL[action] || action) + '」，期间服务会短暂不可用。确定继续？',
+            '操作确认',
+            { type: 'warning', confirmButtonText: '确定执行', cancelButtonText: '取消' });
+        } catch (e) { return; }
+      }
+      try {
+        const r = await fetch('/ops-api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: action }) }).then(x => x.json());
+        ElMessage.success(r.message || '已执行');
+        setTimeout(loadOps, 2600);
+      } catch (e) { ElMessage.error('操作失败'); }
+    }
+
+    window.addEventListener('hashchange', () => {
+      let r = (location.hash || '#/dashboard').replace('#/', '');
+      r = normalizeRoute(r);
+      if (r !== route.value) { route.value = r; loadFor(r); }
+    });
+    window.addEventListener('resize', () => {
+      if (cDash) cDash.resize();
+      if (cUsage) cUsage.resize();
+    });
+    watch(route, async r => {
+      await nextTick();
+      if (r === 'dashboard') drawDash();
+      if (r === 'usage') { drawUsage(); setTimeout(drawUsage, 200); setTimeout(drawUsage, 600); }
+    });
+    onMounted(async () => {
+      try {
+        loadModels();
+        if (can('ops')) loadOps();
+        loadSessions();
+        await loadOverview();
+        if (role.value === 'admin') {
+          loadApiKey();
+          await loadUsage();
+          loadFor(route.value);
+        }
+        await nextTick();
+        if (route.value === 'dashboard') drawDash();
+        try {
+          const m = await fetch('/v1/models').then(r => r.json());
+          if (m && m.data && m.data[0]) chatModel.value = m.data[0].id;
+        } catch (e) {}
+        setInterval(loadOverview, 15000);
+      } catch (e) {
+        console.warn('init failed', e && e.message);
+      }
+    });
+
+    return { route, role, online, isAdmin, roleText, titleOf, subOf, ov, keys, usage, logs, recent,
+      models, paramRows, model, form, pw, dlgNew, nw, newKey, dlgTopup, topupAmount,
+      scopes, can,
+      chartDash, chartUsage, msgs, draft, chatting, chatList, chatCfg, chatModel,
+      sessions, curSid, sysPrompt, newSession, openSession, delSession, ctxUsed, ctxMax, ctxPct,
+      ops, sys, sensors, cfgForm, opsLogs, genForm, saveGen, metrics, chartOps, loadMetrics, modelFiles, dlUrl, dlName, dlJobs, loadModelFiles, startDl, delModel,
+      weekTokens, weekReqs, weekCost, avgTokens, peakDate, peakTokens, num, money, esc, md, go, loadKeys, loadLogs, loadSettings,
+      saveSettings, changePw, openCreate, createKey, copyKey, toggleKey, openTopup, doTopup,
+      delKey, downloadCsv, openChatUI, openDocs, openExport, downloadLog, onUserCmd,
+      sendChat, stopChat, clearChat, loadModels, switchTo, switchModelFromChat, loadOps, saveCfg, saveRestart, loadOpsLogs, opsAct,
+      logFilter, filteredLogs, copyPrefix, switchModel, cnOf, viewKey, embed, loadEmbed, copyEmbed, extBase, extKey, extCurl, extPython, extNode, extIframe, copyExample,
+      activeLab, testing, selfTests, flowRows, glossary, resources, lab1, lab2, lab3, lab4, lab5, labPython, runSelfTest,
+      learnTab, learnTabs, compRows, reqSample, respSample, sseSample, concepts, modelRows, weekPlan, weekDone, weekDoneCount, weekPct, toggleWeek, verifyRows, errorRows,
+      stages, fresh, res2026, logNotes, saveNotes, exportLog,
+      d1req, d1res, d1fields, d3sse, d3py, d4req, d4res, d4py, d5msg, d6steps, d7rag, d8eval, d9cmd, d9args, dlgDetail, detail, openDetail, nowTs,
+      usageFrom, usageTo, usagePreset, filteredUsage, clearUsageFilter, setUsagePreset,
+      logPreset, setLogPreset, usageMode, hourly, breakdown, setUsageMode, loadBreakdown,
+      logFrom, logTo, apiReq, apiResp, apiBusy, apiMs, runApi, loadApiKey, copyBody, copyCurl,
+      dlgEdit, editForm, openEdit, doEdit };
+  }
+});
+
+for (const k in ElementPlusIconsVue) app.component(k, ElementPlusIconsVue[k]);
+app.use(ElementPlus).mount('#app');
+</script>
+</body>
+</html>

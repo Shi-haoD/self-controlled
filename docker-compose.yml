@@ -53,6 +53,10 @@ services:
       PORT: 8000
       LOG_LEVEL: ${LOG_LEVEL:-WARNING}
       TZ: ${TZ:-Asia/Shanghai}
+      # 本地 AI 模型（gateway）嵌入与代理；三项均留空时该功能不可用，其余功能不受影响
+      LOCAL_AI_GATEWAY_URL: ${LOCAL_AI_GATEWAY_URL:-}
+      LOCAL_AI_PUBLIC_BASE: ${LOCAL_AI_PUBLIC_BASE:-}
+      LOCAL_AI_EMBED_TOKEN: ${LOCAL_AI_EMBED_TOKEN:-}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:

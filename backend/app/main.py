@@ -8,7 +8,7 @@ import logging
 import sys
 from app.core.database import init_db, engine
 from app.models.base import Base as ModelBase
-from app.api.v1 import ai, ai_task, ai_tools, octop_ppt, apikey, auth, automation, biz, bug, calendar, connmeta, custom, dataset, export, menu, mindmap, plan, ppt, project_info, projlink, prompt as prompt_api, report, screen, system, timezone, user, worklog
+from app.api.v1 import ai, ai_task, ai_tools, local_ai, octop_ppt, apikey, auth, automation, biz, bug, calendar, connmeta, custom, dataset, export, menu, mindmap, plan, ppt, project_info, projlink, prompt as prompt_api, report, screen, system, timezone, user, worklog
 from app.utils.response import fail_response
 
 # 上传文件（PPT 模板 / 封面）走静态目录
@@ -78,6 +78,12 @@ app = FastAPI(
 # 上传文件静态目录（在 app 创建之后挂载）
 if _os.path.isdir(_UPLOAD_DIR):
     app.mount("/uploads", _StaticFiles(directory=_UPLOAD_DIR), name="uploads")
+
+# 本地 AI 模型（gateway）嵌入页所需的静态资源：仅 vendor 与 docs；
+# 页面壳由 /api/v1/local-ai/ui 提供，所有数据接口仍要求 self 管理员登录
+_LOCAL_AI_STATIC_DIR = _os.path.join(_os.path.dirname(__file__), "static", "local_ai")
+if _os.path.isdir(_LOCAL_AI_STATIC_DIR):
+    app.mount("/api/v1/local-ai/static", _StaticFiles(directory=_LOCAL_AI_STATIC_DIR), name="local_ai_static")
 
 # 允许的前端域名列表：通过环境变量 CORS_ORIGINS 配置（逗号分隔）
 # 例：CORS_ORIGINS=https://self.example.com,https://admin.example.com
@@ -171,3 +177,5 @@ app.include_router(dataset.router, prefix="/api/v1/dataset", tags=["Dataset"])
 app.include_router(ai_tools.router, prefix="/api/v1/report", tags=["AiTools"])
 app.include_router(octop_ppt.router, prefix="/api/v1/report", tags=["OctopPpt"])
 app.include_router(prompt_api.router, prefix="/api/v1/prompt", tags=["Prompt"])
+# 本地 AI 模型（gateway 嵌入与管理员代理）
+app.include_router(local_ai.router, prefix="/api/v1/local-ai", tags=["LocalAI"])
