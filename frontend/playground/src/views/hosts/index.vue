@@ -1,5 +1,14 @@
 <script lang="ts" setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+} from 'vue';
+
+import { usePreferences } from '@vben/preferences';
 
 import { ElMessage, ElMessageBox } from 'element-plus';
 
@@ -7,10 +16,21 @@ import {
   hostsApi,
   type HostCommandLog,
   type HostMetrics,
+  type HostSavePayload,
   type ManagedHost,
 } from '#/api/hosts';
 
+import { useRoute, useRouter } from 'vue-router';
+
 import ChartBox from '../local-ai/components/ChartBox.vue';
+import HostCommandConsole from './components/HostCommandConsole.vue';
+import HostFormDialog from './components/HostFormDialog.vue';
+import HostStatusBadge from './components/HostStatusBadge.vue';
+import LocalMonitorPanel from './components/LocalMonitorPanel.vue';
+
+type HostStatus = 'disabled' | 'offline' | 'online' | 'pending' | 'stale';
+type HostTab = 'logs' | 'overview' | 'terminal' | 'trends';
+type SourceKey = 'local' | number;
 
 interface TrendPoint {
   ts: number;
@@ -21,9 +41,55 @@ interface TrendPoint {
   netUp: number;
 }
 
+interface HostChartPalette {
+  text: string;
+  split: string;
+  axis: string;
+  tooltipBg: string;
+  tooltipBorder: string;
+  tooltipText: string;
+  cpu: string;
+  mem: string;
+  disk: string;
+  netDown: string;
+  netUp: string;
+}
+
+const HOST_TABS: Array<{ key: HostTab; label: string }> = [
+  { key: 'overview', label: '概览' },
+  { key: 'trends', label: '资源趋势' },
+  { key: 'terminal', label: '远程命令' },
+  { key: 'logs', label: '命令记录' },
+];
+
+const STALE_AFTER_MS = 5 * 60 * 1000;
+
+const FALLBACK_PALETTE: HostChartPalette = {
+  text: '#909399',
+  split: '#ebeef5',
+  axis: '#dcdfe6',
+  tooltipBg: '#ffffff',
+  tooltipBorder: '#e4e7ed',
+  tooltipText: '#606266',
+  cpu: '#3b82f6',
+  mem: '#16a36a',
+  disk: '#d79922',
+  netDown: '#0e9fba',
+  netUp: '#8b5cf6',
+};
+
+const route = useRoute();
+const router = useRouter();
+const { isDark } = usePreferences();
+
+const pageRef = ref<HTMLElement | null>(null);
+const consoleRef = ref<InstanceType<typeof HostCommandConsole> | null>(null);
+
 const hosts = ref<ManagedHost[]>([]);
 const loadingHosts = ref(false);
-const selectedId = ref<number | null>(null);
+const hostsError = ref('');
+const ready = ref(false);
+const selectedSource = ref<SourceKey | null>(null);
 const testingId = ref<number | null>(null);
 
 const metrics = ref<HostMetrics | null>(null);
@@ -33,57 +99,81 @@ const autoRefresh = ref(true);
 const samples = ref<TrendPoint[]>([]);
 const lastUpdated = ref<Date | null>(null);
 
-const command = ref('');
-const executing = ref(false);
-const consoleOutput = ref('');
-const execInfo = ref('');
 const logs = ref<HostCommandLog[]>([]);
+const activeTab = ref<HostTab>('overview');
 
 const dialogVisible = ref(false);
 const saving = ref(false);
-const editingId = ref<number | null>(null);
-const form = reactive({
-  name: '',
-  host: '',
-  port: 22,
-  username: 'root',
-  osType: 'linux',
-  authType: 'password',
-  password: '',
-  privateKey: '',
-  remark: '',
-  enabled: true,
-});
+const editingHost = ref<ManagedHost | null>(null);
 
-let pollTimer: any = null;
+const now = ref(Date.now());
+const palette = ref<HostChartPalette>({ ...FALLBACK_PALETTE });
 
+let pollTimer: ReturnType<typeof setInterval> | null = null;
+let nowTimer: ReturnType<typeof setInterval> | null = null;
+let metricsRequestSeq = 0;
+
+const isLocal = computed(() => selectedSource.value === 'local');
+const selectedId = computed<number | null>(() =>
+  typeof selectedSource.value === 'number' ? selectedSource.value : null,
+);
 const selectedHost = computed(
   () => hosts.value.find((h) => h.id === selectedId.value) || null,
 );
 
+const onlineCount = computed(
+  () => hosts.value.filter((h) => hostStatus(h) === 'online').length,
+);
+const attentionCount = computed(
+  () =>
+    hosts.value.filter((h) => {
+      const status = hostStatus(h);
+      return status === 'offline' || status === 'pending' || status === 'stale';
+    }).length,
+);
+
+const cpuPct = computed(() => clampPct(metrics.value?.cpuPercent));
 const memPct = computed(() => pct(metrics.value?.memUsed, metrics.value?.memTotal));
 const diskPct = computed(() => pct(metrics.value?.diskUsed, metrics.value?.diskTotal));
 const swapPct = computed(() => pct(metrics.value?.swapUsed, metrics.value?.swapTotal));
+const loadPct = computed(() => {
+  const cores = metrics.value?.cores || 1;
+  return Math.min(100, ((metrics.value?.load1 || 0) / cores) * 100);
+});
 
 const chartOption = computed(() => {
+  const c = palette.value;
   const items = samples.value;
   return {
     animationDuration: 200,
     grid: { left: 44, right: 16, top: 30, bottom: 24 },
-    tooltip: { trigger: 'axis' },
-    legend: { top: 0, textStyle: { fontSize: 11, color: '#64748b' } },
+    tooltip: {
+      trigger: 'axis',
+      confine: true,
+      backgroundColor: c.tooltipBg,
+      borderColor: c.tooltipBorder,
+      textStyle: { color: c.tooltipText },
+    },
+    legend: {
+      top: 0,
+      itemWidth: 14,
+      itemHeight: 8,
+      textStyle: { fontSize: 11, color: c.text },
+    },
     xAxis: {
       type: 'category',
       boundaryGap: false,
       data: items.map((i) => fmtClock(i.ts)),
-      axisLabel: { color: '#94a3b8', fontSize: 10, hideOverlap: true },
+      axisLabel: { color: c.text, fontSize: 10, hideOverlap: true },
+      axisLine: { lineStyle: { color: c.axis } },
+      axisTick: { show: false },
     },
     yAxis: {
       type: 'value',
       min: 0,
       max: 100,
-      axisLabel: { color: '#94a3b8', fontSize: 10, formatter: '{value}%' },
-      splitLine: { lineStyle: { color: '#eef2f8' } },
+      axisLabel: { color: c.text, fontSize: 10, formatter: '{value}%' },
+      splitLine: { lineStyle: { color: c.split } },
     },
     series: [
       {
@@ -92,9 +182,9 @@ const chartOption = computed(() => {
         smooth: true,
         symbol: 'none',
         data: items.map((i) => i.cpu),
-        lineStyle: { width: 2, color: '#2b6cf6' },
-        itemStyle: { color: '#2b6cf6' },
-        areaStyle: { color: 'rgba(43,108,246,.08)' },
+        lineStyle: { width: 2, color: c.cpu },
+        itemStyle: { color: c.cpu },
+        areaStyle: { color: c.cpu, opacity: 0.1 },
       },
       {
         name: '内存 %',
@@ -102,8 +192,8 @@ const chartOption = computed(() => {
         smooth: true,
         symbol: 'none',
         data: items.map((i) => i.mem),
-        lineStyle: { width: 2, color: '#0e9f6e' },
-        itemStyle: { color: '#0e9f6e' },
+        lineStyle: { width: 2, color: c.mem },
+        itemStyle: { color: c.mem },
       },
       {
         name: '磁盘 %',
@@ -111,35 +201,49 @@ const chartOption = computed(() => {
         smooth: true,
         symbol: 'none',
         data: items.map((i) => i.disk),
-        lineStyle: { width: 2, color: '#f59e0b' },
-        itemStyle: { color: '#f59e0b' },
+        lineStyle: { width: 2, color: c.disk },
+        itemStyle: { color: c.disk },
       },
     ],
   };
 });
 
 const netOption = computed(() => {
+  const c = palette.value;
   const items = samples.value;
   return {
     animationDuration: 200,
     grid: { left: 58, right: 16, top: 30, bottom: 24 },
-    tooltip: { trigger: 'axis' },
-    legend: { top: 0, textStyle: { fontSize: 11, color: '#64748b' } },
+    tooltip: {
+      trigger: 'axis',
+      confine: true,
+      backgroundColor: c.tooltipBg,
+      borderColor: c.tooltipBorder,
+      textStyle: { color: c.tooltipText },
+    },
+    legend: {
+      top: 0,
+      itemWidth: 14,
+      itemHeight: 8,
+      textStyle: { fontSize: 11, color: c.text },
+    },
     xAxis: {
       type: 'category',
       boundaryGap: false,
       data: items.map((i) => fmtClock(i.ts)),
-      axisLabel: { color: '#94a3b8', fontSize: 10, hideOverlap: true },
+      axisLabel: { color: c.text, fontSize: 10, hideOverlap: true },
+      axisLine: { lineStyle: { color: c.axis } },
+      axisTick: { show: false },
     },
     yAxis: {
       type: 'value',
       min: 0,
       axisLabel: {
-        color: '#94a3b8',
+        color: c.text,
         fontSize: 10,
         formatter: (v: number) => (v >= 1024 ? (v / 1024).toFixed(1) + 'M' : v + 'K'),
       },
-      splitLine: { lineStyle: { color: '#eef2f8' } },
+      splitLine: { lineStyle: { color: c.split } },
     },
     series: [
       {
@@ -148,8 +252,9 @@ const netOption = computed(() => {
         smooth: true,
         symbol: 'none',
         data: items.map((i) => Number((i.netDown / 1024).toFixed(2))),
-        lineStyle: { width: 2, color: '#0ea5e9' },
-        itemStyle: { color: '#0ea5e9' },
+        lineStyle: { width: 2, color: c.netDown },
+        itemStyle: { color: c.netDown },
+        areaStyle: { color: c.netDown, opacity: 0.1 },
       },
       {
         name: '上行 KB/s',
@@ -157,8 +262,8 @@ const netOption = computed(() => {
         smooth: true,
         symbol: 'none',
         data: items.map((i) => Number((i.netUp / 1024).toFixed(2))),
-        lineStyle: { width: 2, color: '#a855f7' },
-        itemStyle: { color: '#a855f7' },
+        lineStyle: { width: 2, color: c.netUp },
+        itemStyle: { color: c.netUp },
       },
     ],
   };
@@ -169,6 +274,16 @@ function pct(used?: number, total?: number): number {
   return Math.min(100, Math.round(((used || 0) / total) * 1000) / 10);
 }
 
+function clampPct(value?: number): number {
+  return Math.min(100, Math.max(0, Number(value || 0)));
+}
+
+function meterClass(value: number): string {
+  if (value >= 85) return 'is-danger';
+  if (value >= 60) return 'is-warn';
+  return 'is-ok';
+}
+
 function fmtBytes(n?: number): string {
   if (!n) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -176,7 +291,7 @@ function fmtBytes(n?: number): string {
   let i = 0;
   while (value >= 1024 && i < units.length - 1) {
     value /= 1024;
-    i++;
+    i += 1;
   }
   return value.toFixed(value >= 100 ? 0 : 1) + ' ' + units[i];
 }
@@ -202,25 +317,95 @@ function fmtClock(ts: number): string {
 
 function fmtTime(iso?: string | null): string {
   if (!iso) return '—';
-  return new Date(iso).toLocaleString();
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('zh-CN', { hour12: false });
 }
 
-function statusDot(h: ManagedHost): string {
-  if (!h.enabled) return 'bg-slate-300';
-  if (h.lastStatus === 'online') return 'bg-emerald-500';
-  if (h.lastStatus === 'offline') return 'bg-red-500';
-  return 'bg-slate-300';
+function osLabel(h: ManagedHost): string {
+  return h.osType === 'windows' ? 'Windows' : 'Linux';
 }
 
-function statusTextClass(h: ManagedHost): string {
-  if (!h.enabled) return 'text-slate-400';
-  if (h.lastStatus === 'online') return 'text-emerald-600';
-  if (h.lastStatus === 'offline') return 'text-red-500';
-  return 'text-slate-400';
+function hostInitial(h: ManagedHost): string {
+  const name = (h.name || h.host || '?').trim();
+  return name ? name.slice(0, 1).toUpperCase() : '?';
+}
+
+function hostStatus(h: ManagedHost): HostStatus {
+  if (!h.enabled) return 'disabled';
+  if (h.lastStatus === 'online') {
+    const checked = h.lastCheckAt ? Date.parse(h.lastCheckAt) : Number.NaN;
+    if (Number.isFinite(checked) && now.value - checked > STALE_AFTER_MS) return 'stale';
+    return 'online';
+  }
+  if (h.lastStatus === 'offline') return 'offline';
+  return 'pending';
+}
+
+function querySourceText(): string | null {
+  const raw = route.query.source;
+  const text = Array.isArray(raw) ? raw[0] : raw;
+  return typeof text === 'string' && text.length > 0 ? text : null;
+}
+
+function chosenFromQuery(): SourceKey | null {
+  const text = querySourceText();
+  if (!text) return null;
+  if (text === 'local') return 'local';
+  if (/^\d+$/.test(text)) {
+    const id = Number(text);
+    if (hosts.value.some((h) => h.id === id)) return id;
+  }
+  return null;
+}
+
+function syncSourceToUrl(next: SourceKey) {
+  const text = String(next);
+  if (querySourceText() === text) return;
+  void router.replace({ path: route.path, query: { ...route.query, source: text } });
+}
+
+function applySourceFromQuery() {
+  if (!ready.value) return;
+  const chosen = chosenFromQuery() ?? 'local';
+  if (selectedSource.value !== chosen) applySource(chosen, false);
+  if (querySourceText() !== String(chosen)) syncSourceToUrl(chosen);
+}
+
+function applySource(next: SourceKey, syncUrl = true) {
+  let target: SourceKey = next;
+  if (target !== 'local' && !hosts.value.some((h) => h.id === target)) {
+    target = 'local';
+  }
+  const changed = selectedSource.value !== target;
+  if (changed) {
+    selectedSource.value = target;
+    metricsRequestSeq += 1;
+    metrics.value = null;
+    metricError.value = '';
+    samples.value = [];
+    logs.value = [];
+    lastUpdated.value = null;
+    collecting.value = false;
+    activeTab.value = 'overview';
+    stopTimer();
+  }
+  if (target === 'local') {
+    stopTimer();
+  } else if (changed) {
+    void fetchMetrics();
+    void fetchLogs();
+    startTimer();
+  }
+  if (syncUrl) syncSourceToUrl(target);
+}
+
+function selectSource(next: SourceKey) {
+  applySource(next, true);
 }
 
 function stopTimer() {
-  if (pollTimer) {
+  if (pollTimer !== null) {
     clearInterval(pollTimer);
     pollTimer = null;
   }
@@ -228,54 +413,44 @@ function stopTimer() {
 
 function startTimer() {
   stopTimer();
-  if (!autoRefresh.value) return;
+  if (!autoRefresh.value || selectedId.value === null) return;
   pollTimer = setInterval(() => {
-    if (selectedId.value && !collecting.value) fetchMetrics(true);
+    if (selectedId.value !== null && !collecting.value) void fetchMetrics(true);
   }, 5000);
 }
 
 async function loadHosts() {
   loadingHosts.value = true;
+  hostsError.value = '';
   try {
-    hosts.value = await hostsApi.list();
-    if (selectedId.value && !hosts.value.some((h) => h.id === selectedId.value)) {
-      selectedId.value = null;
-      metrics.value = null;
-      samples.value = [];
-    }
-    if (!selectedId.value && hosts.value.length > 0) {
-      selectHost(hosts.value[0]);
+    hosts.value = (await hostsApi.list()) || [];
+    if (
+      ready.value &&
+      typeof selectedSource.value === 'number' &&
+      !hosts.value.some((h) => h.id === selectedSource.value)
+    ) {
+      applySource('local', true);
     }
   } catch (error: any) {
-    ElMessage.error(error?.message || '加载主机列表失败');
+    hostsError.value = error?.message || '加载主机列表失败';
+    ElMessage.error(hostsError.value);
   } finally {
     loadingHosts.value = false;
   }
 }
 
-function selectHost(h: ManagedHost) {
-  if (selectedId.value === h.id) return;
-  selectedId.value = h.id;
-  metrics.value = null;
-  metricError.value = '';
-  samples.value = [];
-  consoleOutput.value = '';
-  execInfo.value = '';
-  logs.value = [];
-  command.value = '';
-  lastUpdated.value = null;
-  fetchMetrics();
-  fetchLogs();
-  startTimer();
+async function refreshHostList() {
+  await loadHosts();
 }
 
 async function fetchMetrics(silent = false) {
   const id = selectedId.value;
-  if (!id || collecting.value) return;
+  if (id === null) return;
+  const seq = ++metricsRequestSeq;
   collecting.value = true;
   try {
     const data = await hostsApi.metrics(id);
-    if (selectedId.value !== id) return;
+    if (seq !== metricsRequestSeq || selectedId.value !== id) return;
     metrics.value = data;
     metricError.value = '';
     lastUpdated.value = new Date();
@@ -289,31 +464,37 @@ async function fetchMetrics(silent = false) {
       netDown: data.netDown || 0,
       netUp: data.netUp || 0,
     });
-    if (samples.value.length > 60) samples.value.shift();
+    if (samples.value.length > 60) {
+      samples.value.splice(0, samples.value.length - 60);
+    }
     const host = hosts.value.find((h) => h.id === id);
-    if (host && host.lastStatus !== 'online') {
+    if (host) {
       host.lastStatus = 'online';
-      host.lastCheckAt = data.timestamp;
+      host.lastCheckAt = data.timestamp || new Date().toISOString();
     }
   } catch (error: any) {
-    if (selectedId.value !== id) return;
+    if (seq !== metricsRequestSeq || selectedId.value !== id) return;
     metricError.value = error?.message || '采集监控数据失败';
     const host = hosts.value.find((h) => h.id === id);
-    if (host) host.lastStatus = 'offline';
+    if (host) {
+      host.lastStatus = 'offline';
+      host.lastCheckAt = new Date().toISOString();
+      host.lastMessage = metricError.value;
+    }
     if (!silent) ElMessage.error(metricError.value);
   } finally {
-    collecting.value = false;
+    if (seq === metricsRequestSeq) collecting.value = false;
   }
 }
 
 async function fetchLogs() {
   const id = selectedId.value;
-  if (!id) return;
+  if (id === null) return;
   try {
     const res = await hostsApi.logs(id);
     if (selectedId.value === id) logs.value = res || [];
   } catch {
-    // 忽略日志加载失败
+    // 忽略日志加载失败，不影响主机指标展示
   }
 }
 
@@ -325,7 +506,7 @@ async function testHost(h: ManagedHost) {
     h.lastStatus = 'online';
     h.lastCheckAt = new Date().toISOString();
     h.lastMessage = res.message || '连接成功';
-    if (selectedId.value === h.id) fetchMetrics(true);
+    if (selectedId.value === h.id) void fetchMetrics(true);
   } catch (error: any) {
     ElMessage.error(error?.message || '连接失败');
     h.lastStatus = 'offline';
@@ -338,106 +519,56 @@ async function testHost(h: ManagedHost) {
 
 async function removeHost(h: ManagedHost) {
   try {
-    await ElMessageBox.confirm('确认删除主机「' + h.name + '」？', '删除主机', {
-      type: 'warning',
-    });
+    await ElMessageBox.confirm(
+      '确认删除主机「' + h.name + '」？删除后无法恢复。',
+      '删除主机',
+      {
+        type: 'warning',
+        confirmButtonText: '删除',
+        cancelButtonText: '取消',
+      },
+    );
   } catch {
     return;
   }
   try {
     await hostsApi.remove(h.id);
     ElMessage.success('已删除');
-    if (selectedId.value === h.id) {
-      selectedId.value = null;
-      metrics.value = null;
-      samples.value = [];
-      stopTimer();
-    }
+    if (selectedSource.value === h.id) applySource('local', true);
     await loadHosts();
   } catch (error: any) {
     ElMessage.error(error?.message || '删除失败');
   }
 }
 
-function resetForm() {
-  form.name = '';
-  form.host = '';
-  form.port = 22;
-  form.username = 'root';
-  form.osType = 'linux';
-  form.authType = 'password';
-  form.password = '';
-  form.privateKey = '';
-  form.remark = '';
-  form.enabled = true;
-}
-
 function openCreate() {
-  editingId.value = null;
-  resetForm();
+  editingHost.value = null;
   dialogVisible.value = true;
 }
 
 function openEdit(h: ManagedHost) {
-  editingId.value = h.id;
-  form.name = h.name;
-  form.host = h.host;
-  form.port = h.port;
-  form.username = h.username;
-  form.osType = h.osType;
-  form.authType = h.authType;
-  form.password = '';
-  form.privateKey = '';
-  form.remark = h.remark || '';
-  form.enabled = h.enabled;
+  editingHost.value = h;
   dialogVisible.value = true;
 }
 
-async function saveHost() {
-  if (!form.name.trim() || !form.host.trim() || !form.username.trim()) {
-    ElMessage.warning('名称、地址、用户名必填');
-    return;
-  }
-  if (!form.port || form.port < 1 || form.port > 65535) {
-    ElMessage.warning('端口需在 1-65535 之间');
-    return;
-  }
-  if (!editingId.value) {
-    if (form.authType === 'password' && !form.password) {
-      ElMessage.warning('请填写密码');
-      return;
-    }
-    if (form.authType === 'key' && !form.privateKey.trim()) {
-      ElMessage.warning('请填写私钥');
-      return;
-    }
-  }
+async function saveHost(payload: HostSavePayload) {
+  if (saving.value) return;
   saving.value = true;
   try {
-    const payload = {
-      name: form.name.trim(),
-      host: form.host.trim(),
-      port: Number(form.port),
-      username: form.username.trim(),
-      osType: form.osType,
-      authType: form.authType,
-      password: form.password || undefined,
-      privateKey: form.privateKey || undefined,
-      remark: form.remark,
-      enabled: form.enabled,
-    };
-    if (editingId.value) {
-      await hostsApi.update(editingId.value, payload);
+    if (editingHost.value) {
+      const id = editingHost.value.id;
+      await hostsApi.update(id, payload);
       ElMessage.success('主机已更新');
+      dialogVisible.value = false;
+      await loadHosts();
+      if (selectedSource.value === id) void fetchMetrics(true);
     } else {
       const created = await hostsApi.create(payload);
       ElMessage.success('主机已新增');
+      dialogVisible.value = false;
       await loadHosts();
-      const h = hosts.value.find((x) => x.id === created.id);
-      if (h) selectHost(h);
+      applySource(created.id, true);
     }
-    dialogVisible.value = false;
-    await loadHosts();
   } catch (error: any) {
     ElMessage.error(error?.message || '保存失败');
   } finally {
@@ -445,340 +576,1454 @@ async function saveHost() {
   }
 }
 
-async function runCommand() {
-  const id = selectedId.value;
-  if (!id) return;
-  const cmd = command.value.trim();
-  if (!cmd) {
-    ElMessage.warning('请输入命令');
-    return;
-  }
-  executing.value = true;
-  consoleOutput.value = '';
-  execInfo.value = '';
-  try {
-    const res = await hostsApi.exec(id, cmd);
-    consoleOutput.value = res.output || '(无输出)';
-    execInfo.value =
-      '退出码 ' + res.exitCode + ' · 耗时 ' + res.durationMs + ' ms' +
-      (res.truncated ? ' · 输出已截断' : '');
-    fetchLogs();
-  } catch (error: any) {
-    consoleOutput.value = error?.message || String(error);
-    execInfo.value = '执行失败';
-    fetchLogs();
-  } finally {
-    executing.value = false;
-  }
+function reuseFromLog(log: HostCommandLog) {
+  activeTab.value = 'terminal';
+  consoleRef.value?.reuseLog(log);
 }
 
-function reuseLog(l: HostCommandLog) {
-  command.value = l.command;
+function readChartPalette() {
+  const el = pageRef.value;
+  if (!el) return;
+  const styles = getComputedStyle(el);
+  const read = (name: string, fallback: string) =>
+    styles.getPropertyValue(name).trim() || fallback;
+  palette.value = {
+    text: read('--host-chart-text', FALLBACK_PALETTE.text),
+    split: read('--host-chart-split', FALLBACK_PALETTE.split),
+    axis: read('--host-chart-axis', FALLBACK_PALETTE.axis),
+    tooltipBg: read('--host-chart-tooltip-bg', FALLBACK_PALETTE.tooltipBg),
+    tooltipBorder: read('--host-chart-tooltip-border', FALLBACK_PALETTE.tooltipBorder),
+    tooltipText: read('--host-chart-tooltip-text', FALLBACK_PALETTE.tooltipText),
+    cpu: read('--host-chart-cpu', FALLBACK_PALETTE.cpu),
+    mem: read('--host-chart-mem', FALLBACK_PALETTE.mem),
+    disk: read('--host-chart-disk', FALLBACK_PALETTE.disk),
+    netDown: read('--host-chart-net-down', FALLBACK_PALETTE.netDown),
+    netUp: read('--host-chart-net-up', FALLBACK_PALETTE.netUp),
+  };
 }
 
-watch(autoRefresh, (val) => {
-  if (val) startTimer();
+watch(autoRefresh, (on) => {
+  if (on) startTimer();
   else stopTimer();
 });
 
-onMounted(async () => {
-  await loadHosts();
-  startTimer();
+watch(activeTab, (tab) => {
+  if (tab === 'logs') void fetchLogs();
 });
 
-onBeforeUnmount(stopTimer);
+watch(
+  () => route.query.source,
+  () => {
+    if (ready.value) applySourceFromQuery();
+  },
+);
+
+watch(isDark, async () => {
+  await nextTick();
+  readChartPalette();
+});
+
+onMounted(async () => {
+  nowTimer = setInterval(() => {
+    now.value = Date.now();
+  }, 30000);
+  await nextTick();
+  readChartPalette();
+  await loadHosts();
+  ready.value = true;
+  applySourceFromQuery();
+});
+
+onBeforeUnmount(() => {
+  stopTimer();
+  if (nowTimer !== null) {
+    clearInterval(nowTimer);
+    nowTimer = null;
+  }
+  metricsRequestSeq += 1;
+});
 </script>
 
 <template>
-  <div class="hosts-page h-[calc(100vh-88px)] overflow-y-auto p-4">
-    <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="text-lg font-semibold text-slate-800">主机管理</h2>
-        <p class="mt-1 text-xs text-slate-500">
-          SSH 连接服务器与个人电脑，查看实时指标并发送命令；仅管理员可用。
-        </p>
-      </div>
-      <div class="flex items-center gap-2">
-        <el-switch v-model="autoRefresh" />
-        <span class="text-xs text-slate-500">自动刷新 5s</span>
-        <el-button :loading="loadingHosts" @click="loadHosts">刷新列表</el-button>
-        <el-button type="primary" @click="openCreate">新增主机</el-button>
-      </div>
-    </div>
+  <div ref="pageRef" class="hosts-page">
+    <div class="hosts-inner">
+      <header class="hosts-hero">
+        <div class="hero-copy">
+          <div class="hero-kicker">INFRASTRUCTURE · SERVER OPERATIONS</div>
+          <h1 class="hero-title">主机与服务器监控</h1>
+          <p class="hero-desc">
+            统一管理 SSH 主机与本机监控：实时指标、资源趋势、远程命令与命令记录。
+            原独立「服务器监控」已整合到这里。
+          </p>
+        </div>
+        <div class="hero-stats" aria-label="主机概况">
+          <div class="hero-stat">
+            <span class="hero-stat-label">SSH 主机</span>
+            <strong class="hero-stat-value">{{ hosts.length }}</strong>
+          </div>
+          <div class="hero-stat">
+            <span class="hero-stat-label">在线</span>
+            <strong class="hero-stat-value">{{ onlineCount }}</strong>
+          </div>
+          <div class="hero-stat" :class="{ 'hero-stat--attention': attentionCount > 0 }">
+            <span class="hero-stat-label">需关注</span>
+            <strong class="hero-stat-value">{{ attentionCount }}</strong>
+          </div>
+        </div>
+      </header>
 
-    <div class="grid grid-cols-12 gap-4">
-      <div class="col-span-12 xl:col-span-4 2xl:col-span-3">
-        <el-empty
-          v-if="!loadingHosts && hosts.length === 0"
-          description="还没有主机，点击右上角新增主机"
-        />
-        <div v-else class="space-y-3">
-          <div
-            v-for="h in hosts"
-            :key="h.id"
-            class="cursor-pointer rounded-lg border bg-white p-3 transition-all"
-            :class="
-              h.id === selectedId
-                ? 'border-blue-500 shadow-sm ring-1 ring-blue-200'
-                : 'border-slate-200 hover:border-blue-300'
-            "
-            @click="selectHost(h)"
+      <div class="hosts-layout">
+        <aside class="source-panel" aria-label="监控来源">
+          <header class="source-panel-head">
+            <div>
+              <h2 class="source-panel-title">监控来源</h2>
+              <p class="source-panel-sub">本机与 SSH 主机统一入口</p>
+            </div>
+            <el-button type="primary" size="small" @click="openCreate">新增主机</el-button>
+          </header>
+
+          <button
+            type="button"
+            class="source-card source-card--local"
+            :class="{ 'is-active': isLocal }"
+            :aria-pressed="isLocal"
+            @click="selectSource('local')"
           >
-            <div class="flex items-start justify-between gap-2">
-              <div class="min-w-0">
-                <div class="flex items-center gap-2">
-                  <span class="h-2 w-2 rounded-full" :class="statusDot(h)"></span>
-                  <span class="truncate font-medium text-slate-800">{{ h.name }}</span>
-                  <el-tag size="small" effect="plain">
-                    {{ h.osType === 'windows' ? 'Windows' : 'Linux' }}
-                  </el-tag>
-                </div>
-                <div class="mt-1 truncate text-xs text-slate-500">
-                  {{ h.username }}@{{ h.host }}:{{ h.port }}
-                </div>
-                <div class="mt-1 truncate text-xs text-slate-400">
-                  {{ h.remark || '—' }}
-                </div>
+            <span class="source-card-top">
+              <span class="source-card-name">本机 · self 后端宿主机</span>
+              <span class="source-builtin">系统内置</span>
+            </span>
+            <span class="source-card-meta">无需 SSH · 由 self 后端直接采样</span>
+            <span class="source-card-foot">
+              <span class="source-os">本机</span>
+              <span class="source-remark">CPU / 内存 / 磁盘 / 网络 / Top 8</span>
+            </span>
+          </button>
+
+          <div class="source-list" aria-label="SSH 主机列表">
+            <div v-if="hostsError" class="inline-error source-error" role="alert">
+              <span class="inline-error-text">{{ hostsError }}</span>
+              <el-button size="small" @click="refreshHostList">重试</el-button>
+            </div>
+            <div v-if="loadingHosts && hosts.length === 0" class="source-loading">
+              正在加载主机列表…
+            </div>
+            <div
+              v-if="!loadingHosts && hosts.length === 0 && !hostsError"
+              class="source-empty"
+            >
+              还没有 SSH 主机，点击「新增主机」接入服务器或个人电脑。
+            </div>
+            <div
+              v-for="h in hosts"
+              :key="h.id"
+              class="source-card"
+              :class="{ 'is-active': selectedSource === h.id }"
+              role="button"
+              tabindex="0"
+              :aria-current="selectedSource === h.id ? 'true' : undefined"
+              @click="selectSource(h.id)"
+              @keydown.enter.self="selectSource(h.id)"
+              @keydown.space.self.prevent="selectSource(h.id)"
+            >
+              <div class="source-card-top">
+                <span class="source-card-name">{{ h.name }}</span>
+                <HostStatusBadge
+                  :status="hostStatus(h)"
+                  :title="hostStatus(h) === 'stale' ? '最近一次检测已超过 5 分钟' : undefined"
+                />
               </div>
-              <div class="flex shrink-0 items-center gap-0.5" @click.stop>
-                <el-button text size="small" @click="openEdit(h)">编辑</el-button>
-                <el-button text size="small" type="danger" @click="removeHost(h)">
+              <div class="source-card-meta">{{ h.username }}@{{ h.host }}:{{ h.port }}</div>
+              <div class="source-card-foot">
+                <span class="source-os">{{ osLabel(h) }}</span>
+                <span class="source-remark">{{ h.remark || '未填写备注' }}</span>
+              </div>
+              <div class="source-card-actions" @click.stop>
+                <el-button
+                  text
+                  size="small"
+                  :loading="testingId === h.id"
+                  @click.stop="testHost(h)"
+                >
+                  测试连接
+                </el-button>
+                <el-button text size="small" @click.stop="openEdit(h)">编辑</el-button>
+                <el-button text size="small" type="danger" @click.stop="removeHost(h)">
                   删除
                 </el-button>
               </div>
             </div>
-            <div class="mt-2 flex items-center justify-between gap-2 text-xs">
-              <span class="truncate" :class="statusTextClass(h)">
-                {{ h.lastMessage || '尚未检测' }}
-              </span>
-              <el-button
-                text
-                size="small"
-                :loading="testingId === h.id"
-                @click.stop="testHost(h)"
-              >
-                测试连接
-              </el-button>
-            </div>
           </div>
-        </div>
-      </div>
 
-      <div class="col-span-12 xl:col-span-8 2xl:col-span-9">
-        <el-empty
-          v-if="!selectedHost"
-          description="选择左侧主机查看实时监控与远程命令"
-        />
-        <div v-else class="space-y-4">
-          <div class="rounded-lg border border-slate-200 bg-white p-4">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-2">
-                <span class="h-2.5 w-2.5 rounded-full" :class="statusDot(selectedHost)"></span>
-                <span class="text-base font-semibold text-slate-800">
-                  {{ selectedHost.name }}
+          <footer class="source-panel-foot">
+            <el-button size="small" :loading="loadingHosts" @click="refreshHostList">
+              刷新列表
+            </el-button>
+            <span>{{ hosts.length }} 台 SSH 主机</span>
+          </footer>
+        </aside>
+
+        <main class="host-workspace">
+          <div v-if="!ready" class="workspace-placeholder">
+            正在加载主机列表与监控来源…
+          </div>
+
+          <LocalMonitorPanel v-else-if="isLocal" />
+
+          <template v-else-if="selectedHost">
+            <section class="host-hero">
+              <div class="host-hero-main">
+                <div class="host-identity">
+                  <span class="host-avatar" aria-hidden="true">
+                    {{ hostInitial(selectedHost) }}
+                  </span>
+                  <div class="host-identity-text">
+                    <div class="host-title-line">
+                      <h2>{{ selectedHost.name }}</h2>
+                      <HostStatusBadge
+                        :status="hostStatus(selectedHost)"
+                        :title="
+                          hostStatus(selectedHost) === 'stale'
+                            ? '最近一次检测已超过 5 分钟'
+                            : undefined
+                        "
+                      />
+                    </div>
+                    <div class="host-address">
+                      {{ selectedHost.username }}@{{ selectedHost.host }}:{{
+                        selectedHost.port
+                      }}
+                      <span class="host-tag">SSH</span>
+                      <span class="host-tag">{{ osLabel(selectedHost) }}</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="host-hero-actions">
+                  <label class="host-autorefresh">
+                    <el-switch v-model="autoRefresh" size="small" />
+                    <span>自动刷新 5s</span>
+                  </label>
+                  <el-button
+                    size="small"
+                    :loading="testingId === selectedHost.id"
+                    @click="testHost(selectedHost)"
+                  >
+                    测试连接
+                  </el-button>
+                  <el-button size="small" :loading="collecting" @click="fetchMetrics()">
+                    刷新指标
+                  </el-button>
+                  <el-button size="small" @click="openEdit(selectedHost)">编辑</el-button>
+                </div>
+              </div>
+
+              <p v-if="selectedHost.remark" class="host-remark">{{ selectedHost.remark }}</p>
+
+              <div class="host-hero-meta">
+                <span><i>最近检测</i>{{ fmtTime(selectedHost.lastCheckAt) }}</span>
+                <span><i>最近消息</i>{{ selectedHost.lastMessage || '尚未检测' }}</span>
+                <span><i>系统</i>{{ metrics?.os || '—' }}</span>
+                <span><i>主机名</i>{{ metrics?.hostname || '—' }}</span>
+                <span>
+                  <i>最近更新</i>
+                  {{
+                    lastUpdated
+                      ? lastUpdated.toLocaleTimeString('zh-CN', { hour12: false })
+                      : '—'
+                  }}
                 </span>
-                <el-tag size="small" effect="plain">{{ selectedHost.osType }}</el-tag>
-                <el-tag v-if="!selectedHost.enabled" size="small" type="info">已停用</el-tag>
               </div>
-              <div class="flex items-center gap-2">
-                <span class="text-xs text-slate-400">
-                  {{ selectedHost.username }}@{{ selectedHost.host }}:{{ selectedHost.port }}
-                </span>
-                <el-button size="small" :loading="testingId === selectedHost.id" @click="testHost(selectedHost)">
-                  测试连接
-                </el-button>
-                <el-button size="small" :loading="collecting" @click="fetchMetrics()">
-                  刷新指标
-                </el-button>
-              </div>
-            </div>
-            <div class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
-              <span>系统：{{ metrics?.os || '—' }}</span>
-              <span>主机名：{{ metrics?.hostname || '—' }}</span>
-              <span>最近更新：{{ lastUpdated ? lastUpdated.toLocaleTimeString() : '—' }}</span>
-              <span>最近检测：{{ fmtTime(selectedHost.lastCheckAt) }}</span>
-            </div>
-          </div>
+            </section>
 
-          <div class="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6">
-            <div class="rounded-lg border border-slate-200 bg-white p-3">
-              <div class="text-xs text-slate-400">CPU 使用率</div>
-              <div class="mt-1 text-xl font-semibold text-slate-800">
-                {{ metrics ? metrics.cpuPercent + '%' : '—' }}
-              </div>
-              <div class="mt-1 text-xs text-slate-400">{{ metrics?.cores || '-' }} 核</div>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-white p-3">
-              <div class="text-xs text-slate-400">内存</div>
-              <div class="mt-1 text-xl font-semibold text-slate-800">{{ memPct }}%</div>
-              <div class="mt-1 text-xs text-slate-400">
-                {{ fmtBytes(metrics?.memUsed) }} / {{ fmtBytes(metrics?.memTotal) }}
-              </div>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-white p-3">
-              <div class="text-xs text-slate-400">磁盘</div>
-              <div class="mt-1 text-xl font-semibold text-slate-800">{{ diskPct }}%</div>
-              <div class="mt-1 text-xs text-slate-400">
-                {{ fmtBytes(metrics?.diskUsed) }} / {{ fmtBytes(metrics?.diskTotal) }}
-              </div>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-white p-3">
-              <div class="text-xs text-slate-400">系统负载</div>
-              <div class="mt-1 text-xl font-semibold text-slate-800">
-                {{ metrics ? metrics.load1.toFixed(2) : '—' }}
-              </div>
-              <div class="mt-1 text-xs text-slate-400">
-                5m {{ metrics?.load5?.toFixed(2) ?? '-' }} · 15m {{ metrics?.load15?.toFixed(2) ?? '-' }}
-              </div>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-white p-3">
-              <div class="text-xs text-slate-400">运行时间</div>
-              <div class="mt-1 text-lg font-semibold text-slate-800">
-                {{ metrics ? fmtDuration(metrics.uptimeSeconds) : '—' }}
-              </div>
-              <div class="mt-1 text-xs text-slate-400">Swap {{ swapPct }}%</div>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-white p-3">
-              <div class="text-xs text-slate-400">网络速率</div>
-              <div class="mt-1 text-sm font-semibold text-slate-800">
-                ↓ {{ fmtSpeed(metrics?.netDown) }}
-              </div>
-              <div class="mt-1 text-sm font-semibold text-slate-800">
-                ↑ {{ fmtSpeed(metrics?.netUp) }}
-              </div>
-            </div>
-          </div>
-
-          <div
-            v-if="metricError"
-            class="rounded border border-red-200 bg-red-50 p-3 text-sm text-red-600"
-          >
-            {{ metricError }}
-          </div>
-
-          <div class="grid grid-cols-1 gap-4 2xl:grid-cols-2">
-            <div class="rounded-lg border border-slate-200 bg-white p-3">
-              <div class="mb-1 text-sm font-medium text-slate-700">
-                资源使用趋势（最近 60 次采样）
-              </div>
-              <ChartBox v-if="samples.length" :option="chartOption" height="220px" />
-              <div v-else class="py-10 text-center text-xs text-slate-400">暂无采样数据</div>
-            </div>
-            <div class="rounded-lg border border-slate-200 bg-white p-3">
-              <div class="mb-1 text-sm font-medium text-slate-700">网络速率趋势</div>
-              <ChartBox v-if="samples.length" :option="netOption" height="220px" />
-              <div v-else class="py-10 text-center text-xs text-slate-400">暂无采样数据</div>
-            </div>
-          </div>
-
-          <div class="rounded-lg border border-slate-200 bg-white p-4">
-            <div class="mb-2 flex items-center justify-between">
-              <span class="text-sm font-medium text-slate-700">远程命令</span>
-              <span class="text-xs text-slate-400">
-                {{ selectedHost.osType === 'windows' ? 'Windows 默认 Shell' : 'Linux Shell' }} · Ctrl + Enter 执行
-              </span>
-            </div>
-            <el-input
-              v-model="command"
-              type="textarea"
-              :rows="3"
-              placeholder="输入要执行的命令，例如 df -h 或 systemctl status self_backend"
-              @keydown.ctrl.enter="runCommand"
-            />
-            <div class="mt-2 flex items-center justify-end gap-2">
-              <el-button @click="command = ''">清空</el-button>
-              <el-button type="primary" :loading="executing" @click="runCommand">
-                执行命令
-              </el-button>
-            </div>
-            <div v-if="consoleOutput || execInfo" class="mt-3">
-              <div class="text-xs text-slate-500">{{ execInfo }}</div>
-              <pre
-                class="mt-1 max-h-80 overflow-auto whitespace-pre-wrap rounded bg-slate-900 p-3 text-xs text-slate-100"
-              >{{ consoleOutput }}</pre>
-            </div>
-            <div v-if="logs.length > 0" class="mt-3">
-              <div class="mb-1 text-xs font-medium text-slate-500">最近命令（点击复用）</div>
-              <div class="space-y-1">
-                <div
-                  v-for="l in logs.slice(0, 8)"
-                  :key="l.id"
-                  class="flex cursor-pointer items-center justify-between gap-2 rounded border border-slate-100 px-2 py-1 text-xs hover:border-blue-200 hover:bg-blue-50"
-                  @click="reuseLog(l)"
+            <div class="host-tabs">
+              <div class="segmented" role="tablist" aria-label="主机视图">
+                <button
+                  v-for="tab in HOST_TABS"
+                  :key="tab.key"
+                  type="button"
+                  role="tab"
+                  class="segmented-btn"
+                  :class="{ active: activeTab === tab.key }"
+                  :aria-selected="activeTab === tab.key"
+                  @click="activeTab = tab.key"
                 >
-                  <span class="min-w-0 flex-1 truncate font-mono text-slate-600">
-                    {{ l.command }}
-                  </span>
-                  <span class="shrink-0 text-slate-400">
-                    {{ l.exitCode }} · {{ l.durationMs }}ms
-                  </span>
+                  {{ tab.label
+                  }}<span
+                    v-if="tab.key === 'logs' && logs.length"
+                    class="segmented-count"
+                    >{{ logs.length }}</span
+                  >
+                </button>
+              </div>
+              <span class="host-tabs-hint">
+                SSH 远程采集 · 每 5 秒刷新 · 最近 60 次采样
+              </span>
+            </div>
+
+            <div v-if="metricError" class="inline-error metric-error" role="alert">
+              <span class="inline-error-text">监控数据获取失败：{{ metricError }}</span>
+              <el-button size="small" @click="fetchMetrics()">重试</el-button>
+            </div>
+
+            <div
+              v-if="activeTab === 'overview'"
+              class="host-tabpanel"
+              role="tabpanel"
+              aria-label="概览"
+            >
+              <div class="hm-grid">
+                <article class="hm-card">
+                  <div class="hm-head">
+                    <span class="hm-label">CPU 使用率</span>
+                    <span class="hm-aux">{{ metrics ? metrics.cores + ' 核' : '—' }}</span>
+                  </div>
+                  <div class="hm-value">
+                    {{ metrics ? metrics.cpuPercent.toFixed(1) : '—'
+                    }}<small v-if="metrics">%</small>
+                  </div>
+                  <div class="hm-meter">
+                    <span :class="meterClass(cpuPct)" :style="{ width: cpuPct + '%' }"></span>
+                  </div>
+                  <div class="hm-foot">远程采集 · 按 CPU 使用率</div>
+                </article>
+
+                <article class="hm-card">
+                  <div class="hm-head">
+                    <span class="hm-label">内存</span>
+                    <span class="hm-aux">{{ metrics ? memPct.toFixed(1) + '%' : '—' }}</span>
+                  </div>
+                  <div class="hm-value hm-value--bytes">
+                    {{ metrics ? fmtBytes(metrics.memUsed) : '—'
+                    }}<small v-if="metrics"> / {{ fmtBytes(metrics.memTotal) }}</small>
+                  </div>
+                  <div class="hm-meter">
+                    <span :class="meterClass(memPct)" :style="{ width: memPct + '%' }"></span>
+                  </div>
+                  <div class="hm-foot">
+                    Swap
+                    {{
+                      metrics
+                        ? swapPct.toFixed(1) +
+                          '% · ' +
+                          fmtBytes(metrics.swapUsed) +
+                          ' / ' +
+                          fmtBytes(metrics.swapTotal)
+                        : '—'
+                    }}
+                  </div>
+                </article>
+
+                <article class="hm-card">
+                  <div class="hm-head">
+                    <span class="hm-label">磁盘用量</span>
+                    <span class="hm-aux">{{ metrics ? diskPct.toFixed(1) + '%' : '—' }}</span>
+                  </div>
+                  <div class="hm-value hm-value--bytes">
+                    {{ metrics ? fmtBytes(metrics.diskUsed) : '—'
+                    }}<small v-if="metrics"> / {{ fmtBytes(metrics.diskTotal) }}</small>
+                  </div>
+                  <div class="hm-meter">
+                    <span :class="meterClass(diskPct)" :style="{ width: diskPct + '%' }"></span>
+                  </div>
+                  <div class="hm-foot">根分区用量 · 来自远程主机</div>
+                </article>
+
+                <article class="hm-card">
+                  <div class="hm-head">
+                    <span class="hm-label">系统负载</span>
+                    <span class="hm-aux">{{ metrics ? metrics.cores + ' 核' : '—' }}</span>
+                  </div>
+                  <div class="hm-value">
+                    {{ metrics ? metrics.load1.toFixed(2) : '—'
+                    }}<small v-if="metrics">1 分钟</small>
+                  </div>
+                  <div class="hm-meter">
+                    <span :class="meterClass(loadPct)" :style="{ width: loadPct + '%' }"></span>
+                  </div>
+                  <div class="hm-foot">
+                    5 分钟 {{ metrics ? metrics.load5.toFixed(2) : '—' }} · 15 分钟
+                    {{ metrics ? metrics.load15.toFixed(2) : '—' }} · 按核心数归一
+                  </div>
+                </article>
+
+                <article class="hm-card">
+                  <div class="hm-head">
+                    <span class="hm-label">运行时长</span>
+                    <span class="hm-aux">系统启动至今</span>
+                  </div>
+                  <div class="hm-value hm-value--text">
+                    {{ metrics ? fmtDuration(metrics.uptimeSeconds) : '—' }}
+                  </div>
+                  <div class="hm-foot">远程采集 · {{ metrics?.os || '—' }}</div>
+                </article>
+
+                <article class="hm-card">
+                  <div class="hm-head">
+                    <span class="hm-label">网络速率</span>
+                    <span class="hm-aux">实时吞吐</span>
+                  </div>
+                  <div class="hm-duo">
+                    <span class="hm-duo-item hm-duo-item--down">
+                      <i>↓ 下行</i>
+                      <b>{{ metrics ? fmtSpeed(metrics.netDown) : '—' }}</b>
+                    </span>
+                    <span class="hm-duo-item hm-duo-item--up">
+                      <i>↑ 上行</i>
+                      <b>{{ metrics ? fmtSpeed(metrics.netUp) : '—' }}</b>
+                    </span>
+                  </div>
+                  <div class="hm-foot">字节/秒，由 SSH 远程指标采集</div>
+                </article>
+              </div>
+
+              <div class="hm-note">
+                <span class="hm-note-mark" aria-hidden="true">i</span>
+                <span>
+                  SSH 主机展示远程采集可得的实时指标。磁盘 IO、进程 Top 8 等本机专属
+                  /proc 数据，请在左侧「本机 · self 后端宿主机」查看；不会为 SSH
+                  主机显示或补零这些字段。
+                </span>
+              </div>
+            </div>
+
+            <div
+              v-if="activeTab === 'trends'"
+              class="host-tabpanel"
+              role="tabpanel"
+              aria-label="资源趋势"
+            >
+              <div class="host-panel-head">
+                <div>
+                  <h3>资源使用趋势</h3>
+                  <p>最近 60 次采样（每次 5 秒）；切换主机后从新的采样重新累积。</p>
+                </div>
+                <span class="host-panel-count">{{ samples.length }} / 60 点</span>
+              </div>
+              <div class="trend-grid">
+                <div class="trend-card">
+                  <div class="trend-card-head">
+                    <h4>CPU / 内存 / 磁盘</h4>
+                    <span class="trend-card-sub">使用率 %</span>
+                  </div>
+                  <ChartBox v-if="samples.length" :option="chartOption" height="230px" />
+                  <div v-else class="chart-empty">暂无采样数据，点击「刷新指标」开始采集</div>
+                </div>
+                <div class="trend-card">
+                  <div class="trend-card-head">
+                    <h4>网络速率</h4>
+                    <span class="trend-card-sub">下行 / 上行</span>
+                  </div>
+                  <ChartBox v-if="samples.length" :option="netOption" height="230px" />
+                  <div v-else class="chart-empty">暂无采样数据，点击「刷新指标」开始采集</div>
                 </div>
               </div>
             </div>
-          </div>
-        </div>
+
+            <div
+              v-show="activeTab === 'terminal'"
+              class="host-tabpanel"
+              role="tabpanel"
+              aria-label="远程命令"
+            >
+              <HostCommandConsole
+                ref="consoleRef"
+                :key="selectedHost.id"
+                :host="selectedHost"
+                :logs="logs"
+                @executed="fetchLogs"
+              />
+            </div>
+
+            <div
+              v-if="activeTab === 'logs'"
+              class="host-tabpanel"
+              role="tabpanel"
+              aria-label="命令记录"
+            >
+              <div class="host-panel-head">
+                <div>
+                  <h3>命令记录</h3>
+                  <p>最近的 SSH 远程命令输出、退出码与耗时。</p>
+                </div>
+                <span class="host-panel-count">{{ logs.length }} 条</span>
+              </div>
+              <div v-if="logs.length === 0" class="host-empty">暂无命令记录</div>
+              <div v-else class="log-list">
+                <article v-for="log in logs" :key="log.id" class="log-item">
+                  <div class="log-item-head">
+                    <span class="log-index">#{{ log.id }}</span>
+                    <code class="log-cmd">{{ log.command }}</code>
+                    <span
+                      class="log-exit"
+                      :class="log.exitCode === 0 ? 'is-ok' : 'is-fail'"
+                    >
+                      退出码 {{ log.exitCode }}
+                    </span>
+                    <span class="log-meta">{{ log.durationMs }} ms</span>
+                    <span v-if="log.username" class="log-meta">{{ log.username }}</span>
+                    <span class="log-meta">{{ fmtTime(log.createdAt) }}</span>
+                    <el-button text size="small" type="primary" @click="reuseFromLog(log)">
+                      复用命令
+                    </el-button>
+                  </div>
+                  <details class="log-details">
+                    <summary>查看输出</summary>
+                    <pre class="log-output">{{ log.output || '(无输出)' }}</pre>
+                  </details>
+                </article>
+              </div>
+            </div>
+          </template>
+
+          <div v-else class="workspace-placeholder">请选择左侧的监控来源。</div>
+        </main>
       </div>
     </div>
 
-    <el-dialog
+    <HostFormDialog
       v-model="dialogVisible"
-      :title="editingId ? '编辑主机' : '新增主机'"
-      width="620px"
-      append-to-body
-      :close-on-click-modal="false"
-    >
-      <el-form label-width="90px">
-        <el-form-item label="名称" required>
-          <el-input v-model="form.name" placeholder="如：腾讯云服务器 / 我的 Windows 电脑" />
-        </el-form-item>
-        <el-form-item label="地址" required>
-          <div class="flex w-full gap-2">
-            <el-input v-model="form.host" placeholder="IP 或域名" />
-            <el-input v-model.number="form.port" class="!w-28" placeholder="22" />
-          </div>
-        </el-form-item>
-        <el-form-item label="用户名" required>
-          <el-input v-model="form.username" placeholder="ubuntu / root / Administrator" />
-        </el-form-item>
-        <el-form-item label="系统类型">
-          <el-select v-model="form.osType" class="!w-40">
-            <el-option label="Linux / macOS" value="linux" />
-            <el-option label="Windows" value="windows" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="认证方式">
-          <el-radio-group v-model="form.authType">
-            <el-radio value="password">密码</el-radio>
-            <el-radio value="key">私钥</el-radio>
-          </el-radio-group>
-        </el-form-item>
-        <el-form-item v-if="form.authType === 'password'" label="密码">
-          <el-input
-            v-model="form.password"
-            type="password"
-            show-password
-            :placeholder="editingId ? '留空则保持不变' : 'SSH 登录密码'"
-          />
-        </el-form-item>
-        <el-form-item v-else label="私钥">
-          <el-input
-            v-model="form.privateKey"
-            type="textarea"
-            :rows="6"
-            :placeholder="editingId ? '留空则保持不变' : '-----BEGIN OPENSSH PRIVATE KEY----- ...'"
-          />
-        </el-form-item>
-        <el-form-item label="备注">
-          <el-input v-model="form.remark" placeholder="用途、位置等" />
-        </el-form-item>
-        <el-form-item label="启用">
-          <el-switch v-model="form.enabled" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="saveHost">保存</el-button>
-      </template>
-    </el-dialog>
+      :editing-host="editingHost"
+      :saving="saving"
+      @submit="saveHost"
+    />
   </div>
 </template>
+
+<style scoped>
+.hosts-page {
+  --hosts-shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 10px 24px -20px rgba(16, 24, 40, 0.25);
+  --host-chart-text: var(--el-text-color-secondary, #909399);
+  --host-chart-split: var(--el-border-color-lighter, #ebeef5);
+  --host-chart-axis: var(--el-border-color, #dcdfe6);
+  --host-chart-tooltip-bg: var(--el-bg-color-overlay, #ffffff);
+  --host-chart-tooltip-border: var(--el-border-color-light, #e4e7ed);
+  --host-chart-tooltip-text: var(--el-text-color-regular, #606266);
+  --host-chart-cpu: #3b82f6;
+  --host-chart-mem: #16a36a;
+  --host-chart-disk: #d79922;
+  --host-chart-net-down: #0e9fba;
+  --host-chart-net-up: #8b5cf6;
+
+  box-sizing: border-box;
+  height: calc(100vh - 88px);
+  overflow-y: auto;
+  padding: 20px 20px 32px;
+  background: var(--el-bg-color-page, #f5f7fa);
+  color: var(--el-text-color-primary, #303133);
+  font-size: 13px;
+}
+
+:global(html.dark) .hosts-page {
+  --el-bg-color: #171b23;
+  --el-bg-color-page: #0f1218;
+  --el-bg-color-overlay: #1d222c;
+  --el-fill-color-blank: #171b23;
+  --el-fill-color-light: #1f2530;
+  --el-fill-color-lighter: #1b2029;
+  --el-fill-color: #252c39;
+  --el-border-color: #3a4252;
+  --el-border-color-light: #323a48;
+  --el-border-color-lighter: #2a303c;
+  --el-border-color-extra-light: #232833;
+  --el-text-color-primary: #e8ebf2;
+  --el-text-color-regular: #c6ccd9;
+  --el-text-color-secondary: #929bad;
+  --el-text-color-placeholder: #6e7788;
+  --el-color-primary-light-9: rgba(110, 168, 255, 0.14);
+  --el-color-primary-light-7: rgba(110, 168, 255, 0.28);
+  --el-color-success-light-9: rgba(94, 203, 138, 0.14);
+  --el-color-success-light-7: rgba(94, 203, 138, 0.3);
+  --el-color-warning-light-9: rgba(229, 180, 90, 0.14);
+  --el-color-warning-light-7: rgba(229, 180, 90, 0.3);
+  --el-color-danger-light-9: rgba(242, 124, 124, 0.14);
+  --el-color-danger-light-7: rgba(242, 124, 124, 0.3);
+  --host-chart-text: #929bad;
+  --host-chart-split: #2a303c;
+  --host-chart-axis: #3a4252;
+  --host-chart-tooltip-bg: #1d222c;
+  --host-chart-tooltip-border: #343c4c;
+  --host-chart-tooltip-text: #e2e6ef;
+  --host-chart-cpu: #6ea8ff;
+  --host-chart-mem: #5ecb8a;
+  --host-chart-disk: #e0b45c;
+  --host-chart-net-down: #4cc3e8;
+  --host-chart-net-up: #b08cff;
+  --hosts-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 24px -20px rgba(0, 0, 0, 0.6);
+}
+
+.hosts-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 1680px;
+  margin: 0 auto;
+}
+
+.hosts-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 24px;
+  padding: 22px 24px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 18px;
+  background: var(--el-bg-color, #ffffff);
+  box-shadow: var(--hosts-shadow);
+}
+
+.hero-copy {
+  flex: 1 1 420px;
+  min-width: 0;
+}
+
+.hero-kicker {
+  margin-bottom: 6px;
+  color: var(--el-color-primary, #409eff);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+}
+
+.hero-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 680;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+}
+
+.hero-desc {
+  max-width: 760px;
+  margin: 8px 0 0;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.hero-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.hero-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 96px;
+  padding: 10px 16px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 12px;
+  background: var(--el-fill-color-lighter, #fafafa);
+}
+
+.hero-stat-label {
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.hero-stat-value {
+  font-size: 22px;
+  font-weight: 650;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+.hero-stat--attention .hero-stat-value {
+  color: var(--el-color-warning, #e6a23c);
+}
+
+.hosts-layout {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.source-panel {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 16px;
+  background: var(--el-bg-color, #ffffff);
+  box-shadow: var(--hosts-shadow);
+}
+
+.source-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.source-panel-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.source-panel-sub {
+  margin: 3px 0 0;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 11.5px;
+}
+
+.source-card {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 12px 12px 8px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.source-card:hover {
+  border-color: var(--el-color-primary-light-5, #a0cfff);
+}
+
+.source-card:focus-visible {
+  outline: 2px solid var(--el-color-primary, #409eff);
+  outline-offset: 2px;
+}
+
+.source-card.is-active {
+  border-color: var(--el-color-primary, #409eff);
+  background: var(--el-color-primary-light-9, #ecf5ff);
+  box-shadow: inset 0 0 0 1px var(--el-color-primary, #409eff);
+}
+
+.source-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.source-card-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--el-text-color-primary, #303133);
+  font-size: 13.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-builtin {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border: 1px solid var(--el-color-primary-light-7, #c6e2ff);
+  border-radius: 999px;
+  background: var(--el-bg-color, #ffffff);
+  color: var(--el-color-primary, #409eff);
+  font-size: 10.5px;
+  font-weight: 550;
+  line-height: 1.6;
+}
+
+.source-card-meta {
+  margin-top: 5px;
+  overflow: hidden;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.source-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 6px;
+}
+
+.source-os {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--el-fill-color, #f0f2f5);
+  color: var(--el-text-color-regular, #606266);
+  font-size: 10.5px;
+}
+
+.source-remark {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0;
+  margin-top: 2px;
+}
+
+.source-card-actions .el-button + .el-button {
+  margin-left: 0;
+}
+
+.source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.source-loading {
+  padding: 14px 4px;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+}
+
+.source-empty {
+  padding: 14px 12px;
+  border: 1px dashed var(--el-border-color-light, #e4e7ed);
+  border-radius: 10px;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.source-error {
+  margin-bottom: 2px;
+}
+
+.source-panel-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--el-border-color-lighter, #ebeef5);
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 11.5px;
+}
+
+.inline-error {
+  display: flex;
+  box-sizing: border-box;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--el-color-danger-light-7, #fbc4c4);
+  border-radius: 9px;
+  background: var(--el-color-danger-light-9, #fef0f0);
+  color: var(--el-color-danger, #f56c6c);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.inline-error-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.metric-error {
+  margin-top: 12px;
+}
+
+.host-workspace {
+  min-width: 0;
+}
+
+.workspace-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 360px;
+  border: 1px dashed var(--el-border-color-light, #e4e7ed);
+  border-radius: 16px;
+  background: var(--el-bg-color, #ffffff);
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 13px;
+}
+
+.host-hero {
+  padding: 18px 20px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 16px;
+  background: var(--el-bg-color, #ffffff);
+  box-shadow: var(--hosts-shadow);
+}
+
+.host-hero-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.host-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.host-avatar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border: 1px solid var(--el-color-primary-light-7, #c6e2ff);
+  border-radius: 12px;
+  background: var(--el-color-primary-light-9, #ecf5ff);
+  color: var(--el-color-primary, #409eff);
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.host-identity-text {
+  min-width: 0;
+}
+
+.host-title-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.host-title-line h2 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 650;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.host-address {
+  margin-top: 4px;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.host-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid var(--el-border-color-light, #e4e7ed);
+  border-radius: 5px;
+  color: var(--el-text-color-regular, #606266);
+  font-size: 10.5px;
+}
+
+.host-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.host-hero-actions .el-button + .el-button {
+  margin-left: 0;
+}
+
+.host-autorefresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.host-remark {
+  margin: 12px 0 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--el-border-color-light, #e4e7ed);
+  color: var(--el-text-color-regular, #606266);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.host-hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--el-border-color-lighter, #ebeef5);
+  color: var(--el-text-color-regular, #606266);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.host-hero-meta span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.host-hero-meta i {
+  margin-right: 5px;
+  color: var(--el-text-color-secondary, #909399);
+  font-style: normal;
+}
+
+.host-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 11px;
+  background: var(--el-fill-color-light, #f5f7fa);
+}
+
+.segmented-btn {
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--el-text-color-secondary, #909399);
+  font: inherit;
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.segmented-btn:hover {
+  color: var(--el-text-color-primary, #303133);
+}
+
+.segmented-btn.active {
+  background: var(--el-bg-color, #ffffff);
+  color: var(--el-color-primary, #409eff);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(16, 24, 40, 0.1);
+}
+
+.segmented-count {
+  display: inline-block;
+  min-width: 16px;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--el-color-primary-light-9, #ecf5ff);
+  color: var(--el-color-primary, #409eff);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+}
+
+.host-tabs-hint {
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 11.5px;
+}
+
+.host-tabpanel {
+  margin-top: 12px;
+}
+
+.hm-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.hm-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 14px 16px 13px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 14px;
+  background: var(--el-bg-color, #ffffff);
+  box-shadow: var(--hosts-shadow);
+}
+
+.hm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hm-label {
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+}
+
+.hm-aux {
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.hm-value {
+  margin-top: 6px;
+  color: var(--el-text-color-primary, #303133);
+  font-size: 26px;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.hm-value small {
+  margin-left: 4px;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.hm-value--bytes {
+  font-size: 23px;
+}
+
+.hm-value--text {
+  font-size: 21px;
+}
+
+.hm-meter {
+  height: 6px;
+  margin: 10px 0 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--el-fill-color-light, #f5f7fa);
+}
+
+.hm-meter > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  transition: width 0.3s ease;
+}
+
+.hm-meter > span.is-ok {
+  background: var(--el-color-success, #67c23a);
+}
+
+.hm-meter > span.is-warn {
+  background: var(--el-color-warning, #e6a23c);
+}
+
+.hm-meter > span.is-danger {
+  background: var(--el-color-danger, #f56c6c);
+}
+
+.hm-foot {
+  margin-top: auto;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 11px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.hm-duo {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin-top: 8px;
+}
+
+.hm-duo-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.hm-duo-item i {
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 11px;
+  font-style: normal;
+}
+
+.hm-duo-item b {
+  font-size: 16px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.hm-duo-item--down b {
+  color: var(--host-chart-net-down);
+}
+
+.hm-duo-item--up b {
+  color: var(--host-chart-net-up);
+}
+
+.hm-note {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 14px;
+  border: 1px dashed var(--el-border-color-light, #e4e7ed);
+  border-radius: 10px;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.hm-note-mark {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font-size: 11px;
+  font-style: normal;
+}
+
+.host-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.host-panel-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.host-panel-head p {
+  margin: 4px 0 0;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+}
+
+.host-panel-count {
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.trend-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.trend-card {
+  min-width: 0;
+  padding: 14px 16px 12px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 14px;
+  background: var(--el-bg-color, #ffffff);
+  box-shadow: var(--hosts-shadow);
+}
+
+.trend-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.trend-card-head h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.trend-card-sub {
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 11px;
+}
+
+.chart-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 230px;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+}
+
+.host-empty {
+  padding: 24px;
+  border: 1px dashed var(--el-border-color-light, #e4e7ed);
+  border-radius: 12px;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.log-item {
+  padding: 10px 12px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 10px;
+  background: var(--el-bg-color, #ffffff);
+}
+
+.log-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.log-index {
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.log-cmd {
+  flex: 1 1 260px;
+  min-width: 0;
+  color: var(--el-text-color-primary, #303133);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.log-exit {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--el-color-success-light-9, #f0f9eb);
+  color: var(--el-color-success, #67c23a);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.log-exit.is-fail {
+  background: var(--el-color-danger-light-9, #fef0f0);
+  color: var(--el-color-danger, #f56c6c);
+}
+
+.log-meta {
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 11.5px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.log-details {
+  margin-top: 8px;
+}
+
+.log-details summary {
+  color: var(--el-color-primary, #409eff);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.log-output {
+  max-height: 260px;
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--el-fill-color-light, #f5f7fa);
+  color: var(--el-text-color-regular, #606266);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (max-width: 1279px) {
+  .hosts-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .source-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .hm-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .trend-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .hosts-page {
+    height: auto;
+    min-height: calc(100vh - 88px);
+    padding: 12px 12px 24px;
+  }
+
+  .hosts-hero {
+    padding: 16px;
+  }
+
+  .hero-title {
+    font-size: 20px;
+  }
+
+  .hm-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .source-panel {
+    padding: 12px;
+  }
+
+  .source-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .host-hero {
+    padding: 14px;
+  }
+
+  .hm-value {
+    font-size: 24px;
+  }
+}
+</style>

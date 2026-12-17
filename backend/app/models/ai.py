@@ -15,15 +15,18 @@ AI 模块数据模型
 from datetime import datetime
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     Column,
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     SmallInteger,
     String,
     Text,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -169,4 +172,61 @@ class AiKeyAudit(Base):
     action = Column(String(30), comment="create|update|delete|test|toggle")
     operator = Column(String(50))
     detail = Column(String(255))
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiRun(Base):
+    """一次 Agent 工具调用运行（流式 SSE 的一次 run）。"""
+
+    __tablename__ = "ai_run"
+    __table_args__ = (
+        # 每个用户同时只能有一个 running 的 agent run；数据库层再做一次并发兜底。
+        Index(
+            "uq_ai_run_running_user",
+            "user_id",
+            unique=True,
+            postgresql_where=text("status = 'running'"),
+            sqlite_where=text("status = 'running'"),
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True, comment="运行ID（公开的 runId）")
+    conversation_id = Column(
+        Integer, ForeignKey("ai_conversation.id"), nullable=False, index=True, comment="会话ID"
+    )
+    user_id = Column(Integer, ForeignKey("sys_user.id"), nullable=False, index=True, comment="用户ID")
+    assistant_message_id = Column(
+        Integer, ForeignKey("ai_message.id"), nullable=True, index=True, comment="最终 assistant 消息ID"
+    )
+    mode = Column(String(20), nullable=False, default="agent", comment="chat|agent")
+    status = Column(
+        String(20),
+        nullable=False,
+        default="running",
+        comment="running/success/error/cancelled",
+    )
+    model = Column(String(100), comment="使用的模型")
+    create_time = Column(DateTime, default=datetime.now)
+    finish_time = Column(DateTime, nullable=True)
+    error = Column(Text, comment="失败/取消原因")
+
+
+class AiRunStep(Base):
+    """Agent run 中一次工具调用（开始即写入，完成后回填结果）。"""
+
+    __tablename__ = "ai_run_step"
+    __table_args__ = (Index("ix_ai_run_step_run_seq", "run_id", "seq"),)
+
+    id = Column(Integer, primary_key=True, index=True, comment="步骤ID（公开的 stepId）")
+    run_id = Column(Integer, ForeignKey("ai_run.id"), nullable=False, index=True, comment="所属 run")
+    name = Column(String(64), nullable=False, comment="工具名")
+    title = Column(String(200), comment="工具标题")
+    args = Column(
+        JSON().with_variant(JSONB, "postgresql"), comment="参数 JSON"
+    )
+    result = Column(Text, comment="工具结果文本（可能被截断）")
+    ok = Column(Boolean, nullable=False, default=False)
+    error = Column(Text, comment="失败原因")
+    duration_ms = Column(Integer, default=0)
+    seq = Column(Integer, default=0, comment="本次 run 内的递增序号")
     create_time = Column(DateTime, default=datetime.now)

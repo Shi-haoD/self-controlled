@@ -59,6 +59,17 @@ export interface AiConversation {
   updateTime: string;
 }
 
+export interface AiMessageStep {
+  id: number | string;
+  name: string;
+  title?: string;
+  args?: unknown;
+  result?: string;
+  ok?: boolean;
+  error?: string;
+  durationMs?: number;
+}
+
 export const aiApi = {
   // 服务商 / Key
   listProviders: () => requestClient.get<AiProvider[]>('/ai/providers'),
@@ -117,6 +128,9 @@ export const aiApi = {
         content: string;
         tokens: number;
         createTime: string;
+        steps?: AiMessageStep[];
+        runStatus?: string;
+        runError?: null | string;
       }>;
     }>(`/ai/conversations/${id}`),
   renameConversation: (id: number, title: string) =>

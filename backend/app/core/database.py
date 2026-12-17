@@ -26,7 +26,15 @@ from app.models.project import ProjectInfo, ProjectStatistic
 from app.models.plan import AnnualPlan, WorkProblem
 from app.models.notification import SysMessage, WorkTask
 from app.models.report import ReportTemplate
-from app.models.ai import AiConfig, AiConversation, AiMessage, AiProvider, AiUsage
+from app.models.ai import (
+    AiConfig,
+    AiConversation,
+    AiMessage,
+    AiProvider,
+    AiRun,
+    AiRunStep,
+    AiUsage,
+)
 from app.models.biz import (
     BizDaily,
     BizIssue,

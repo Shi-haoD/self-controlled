@@ -1,4 +1,6 @@
-# #432 完整计划：AI 悬浮助手、DeerFlow 取舍、服务器清理与服务器监控
+# 历史计划（已被取代）：#432 AI 悬浮助手、DeerFlow 取舍、服务器清理与服务器监控
+
+> **已归档**：2026-12-17 晚的新决策和完整计划见 [`2026-12-17-hosts-ai-agent-integration-plan.md`](./2026-12-17-hosts-ai-agent-integration-plan.md)。本文件只保留旧阶段的记录，其中“Phase 2 才引入工具”的结论不再适用。
 
 日期：2026-12-17  
 范围：Self Controlled 工作记录系统（后端 FastAPI + PostgreSQL，前端 Vben Admin 5.5.9 playground）

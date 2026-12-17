@@ -249,6 +249,10 @@ def _history(db: Session, user: User, args: Dict[str, Any]) -> Dict[str, Any]:
     mode = str(args.get("mode") or "").strip()
     limit = max(1, min(int(args.get("limit") or 20), 100))
     q = db.query(BizAiTask)
+    # 与 AI 报告历史接口保持同一可见范围：仅 admin 用户可看全部，
+    # 其他用户始终按 user_id 过滤，不能靠模型提示词约束数据隔离。
+    if (getattr(user, "username", "") or "") != "admin":
+        q = q.filter(BizAiTask.user_id == user.id)
     if mode:
         q = q.filter(BizAiTask.mode == mode)
     rows = q.order_by(BizAiTask.id.desc()).limit(limit).all()

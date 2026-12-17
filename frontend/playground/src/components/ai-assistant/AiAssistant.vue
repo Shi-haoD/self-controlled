@@ -1,17 +1,29 @@
 <script lang="ts" setup>
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { useAccessStore } from '@vben/stores';
 
 import { ElMessage, ElMessageBox } from 'element-plus';
 
-import { aiApi, type AiConversation, type AiPublicProvider } from '#/api/ai';
+import {
+  aiApi,
+  type AiConversation,
+  type AiMessageStep,
+  type AiPublicProvider,
+} from '#/api/ai';
+
+interface ChatStep extends AiMessageStep {
+  running?: boolean;
+}
 
 interface ChatMsg {
   role: 'assistant' | 'user';
   content: string;
   pending?: boolean;
   error?: boolean;
+  steps?: ChatStep[];
+  runStatus?: string;
+  runError?: string;
 }
 
 interface ModelGroup {
@@ -23,9 +35,15 @@ const accessStore = useAccessStore();
 const apiBase =
   (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
 
+const TOOLS_STORAGE_KEY = 'sc-ai-assistant-readonly-tools';
+const NEAR_BOTTOM_GAP = 48;
+const toolsHint =
+  '开启后 AI 可以调用只读工具查询数据；关闭后仅进行普通对话。';
+
 const open = ref(false);
 const loaded = ref(false);
 const sidebarOpen = ref(true);
+const mobileHistoryOpen = ref(false);
 const providers = ref<AiPublicProvider[]>([]);
 const defaultInfo = ref<{
   providerId: null | number;
@@ -42,6 +60,17 @@ const loadingConv = ref(false);
 const abortCtrl = ref<AbortController | null>(null);
 const msgRef = ref<HTMLElement>();
 const inputRef = ref<HTMLTextAreaElement>();
+const otherOverlayOpen = ref(false);
+const showBackToBottom = ref(false);
+const autoFollow = ref(true);
+const toolsEnabled = ref(readToolsPreference());
+const closedStepGroups = ref<Set<number>>(new Set());
+
+const mobileQuery =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 760px)')
+    : null;
+const isMobile = ref(mobileQuery?.matches ?? false);
 
 const suggestions = [
   '总结一下本周的工作要点',
@@ -67,10 +96,10 @@ const modelGroups = computed<ModelGroup[]>(() =>
         ),
       );
       return {
-        provider: p.name || `服务商 ${p.id}`,
+        provider: p.name || '服务商 ' + p.id,
         models: names.map((m) => ({
           label: m,
-          value: `${p.id}::${m}`,
+          value: p.id + '::' + m,
         })),
       };
     })
@@ -80,31 +109,291 @@ const modelGroups = computed<ModelGroup[]>(() =>
 const defaultLabel = computed(() => {
   const d = defaultInfo.value;
   if (d?.model) {
-    return `默认模型（${d.providerName || '默认服务商'} · ${d.model}）`;
+    return '默认模型（' + (d.providerName || '默认服务商') + ' · ' + d.model + '）';
   }
   return '默认模型';
 });
+
+const fabVisible = computed(() => !open.value && !otherOverlayOpen.value);
+const historyTitle = computed(() => {
+  const expanded = isMobile.value ? mobileHistoryOpen.value : sidebarOpen.value;
+  return expanded ? '收起历史会话' : '展开历史会话';
+});
+const fabAriaLabel = computed(() =>
+  sending.value ? '打开 AI 助手，正在生成' : '打开 AI 助手',
+);
+
+function readToolsPreference() {
+  try {
+    return window.localStorage.getItem(TOOLS_STORAGE_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+function saveToolsPreference(value: boolean) {
+  try {
+    window.localStorage.setItem(TOOLS_STORAGE_KEY, value ? 'true' : 'false');
+  } catch {
+    /* localStorage 不可用时仍保留本次会话内的选择 */
+  }
+}
+
+watch(toolsEnabled, (value) => saveToolsPreference(value));
 
 function fmtTime(t?: string) {
   if (!t) return '';
   const d = new Date(t);
   if (Number.isNaN(d.getTime())) return t;
   const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return (
+    d.getMonth() +
+    1 +
+    '/' +
+    d.getDate() +
+    ' ' +
+    p(d.getHours()) +
+    ':' +
+    p(d.getMinutes())
+  );
 }
 
-function scrollBottom() {
+function formatDuration(ms?: number) {
+  if (ms == null || !Number.isFinite(ms)) return '—';
+  if (ms < 1000) return Math.round(ms) + ' ms';
+  if (ms < 60_000) {
+    const seconds = ms / 1000;
+    return (Number.isInteger(seconds) ? String(seconds) : seconds.toFixed(1)) + ' 秒';
+  }
+  const minutes = Math.floor(ms / 60_000);
+  const seconds = Math.round((ms % 60_000) / 1000);
+  return minutes + ' 分 ' + seconds + ' 秒';
+}
+
+function prettyValue(value: unknown): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ) {
+      try {
+        return JSON.stringify(JSON.parse(trimmed), null, 2);
+      } catch {
+        /* 不是 JSON，按原文本展示 */
+      }
+    }
+    return value;
+  }
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function formatStepArgs(args: unknown) {
+  return prettyValue(args) || '（无参数）';
+}
+
+function formatStepResult(result?: string) {
+  if (!result || !result.trim()) return '（无返回内容）';
+  return result;
+}
+
+function hasStepArgs(step: ChatStep) {
+  return step.args !== undefined && step.args !== null;
+}
+
+function stepHasResult(step: ChatStep) {
+  return step.result !== undefined && step.result !== null;
+}
+
+function stepHasDetails(step: ChatStep) {
+  return hasStepArgs(step) || stepHasResult(step);
+}
+
+function stepState(step: ChatStep): 'error' | 'running' | 'success' | 'unknown' {
+  if (step.running) return 'running';
+  if (step.ok === false || step.error) return 'error';
+  if (step.ok === true) return 'success';
+  return 'unknown';
+}
+
+function stepStateLabel(step: ChatStep) {
+  switch (stepState(step)) {
+    case 'running': {
+      return '执行中';
+    }
+    case 'success': {
+      return '成功';
+    }
+    case 'error': {
+      return '失败';
+    }
+    default: {
+      return '已返回';
+    }
+  }
+}
+
+function stepStateIcon(step: ChatStep) {
+  switch (stepState(step)) {
+    case 'success': {
+      return '✓';
+    }
+    case 'error': {
+      return '✕';
+    }
+    default: {
+      return '·';
+    }
+  }
+}
+
+function stepErrorText(step: ChatStep) {
+  const explicit = (step.error || '').trim();
+  if (explicit) return explicit;
+  if (step.ok === false && step.result && step.result.trim()) {
+    return step.result;
+  }
+  return '工具执行失败（未返回错误详情）';
+}
+
+function stepsState(steps?: ChatStep[]) {
+  if (!steps?.length) return 'success';
+  if (steps.some((step) => stepState(step) === 'running')) return 'running';
+  if (steps.some((step) => stepState(step) === 'error')) return 'error';
+  return 'success';
+}
+
+function stepsSummary(steps?: ChatStep[]) {
+  const list = steps || [];
+  const running = list.filter((step) => stepState(step) === 'running').length;
+  const failed = list.filter((step) => stepState(step) === 'error').length;
+  if (running > 0) return running + ' 个执行中 · 共 ' + list.length + ' 步';
+  if (failed > 0) return '共 ' + list.length + ' 步 · ' + failed + ' 步失败';
+  return '共 ' + list.length + ' 步已完成';
+}
+
+function pendingText(m: ChatMsg) {
+  const running = m.steps?.find((step) => step.running);
+  if (running) {
+    return '正在执行只读工具：' + (running.title || running.name) + '…';
+  }
+  if (m.steps?.some((step) => stepState(step) === 'error')) {
+    return '只读工具执行失败，正在整理回复…';
+  }
+  return m.content ? '正在生成回复…' : '正在思考…';
+}
+
+function normalizeSteps(raw: unknown): ChatStep[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item) => item && typeof item === 'object')
+    .map((item, index) => {
+      const value = item as Record<string, unknown>;
+      const rawId = value.id;
+      const id =
+        typeof rawId === 'number' || typeof rawId === 'string'
+          ? rawId
+          : 'history-step-' + index;
+      return {
+        id,
+        name:
+          typeof value.name === 'string' && value.name ? value.name : '工具',
+        title:
+          typeof value.title === 'string' && value.title
+            ? value.title
+            : undefined,
+        args: value.args,
+        result:
+          typeof value.result === 'string'
+            ? value.result
+            : value.result == null
+              ? undefined
+              : prettyValue(value.result),
+        ok: typeof value.ok === 'boolean' ? value.ok : undefined,
+        error:
+          typeof value.error === 'string' && value.error
+            ? value.error
+            : undefined,
+        durationMs:
+          typeof value.durationMs === 'number' &&
+          Number.isFinite(value.durationMs)
+            ? value.durationMs
+            : undefined,
+        running: false,
+      };
+    });
+}
+
+function isStepsOpen(index: number) {
+  return !closedStepGroups.value.has(index);
+}
+
+function toggleSteps(index: number) {
+  const next = new Set(closedStepGroups.value);
+  if (next.has(index)) next.delete(index);
+  else next.add(index);
+  closedStepGroups.value = next;
+}
+
+function isNearBottom() {
+  const el = msgRef.value;
+  if (!el) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_GAP;
+}
+
+function onMessagesScroll() {
+  const el = msgRef.value;
+  if (!el) return;
+  const near = isNearBottom();
+  autoFollow.value = near;
+  showBackToBottom.value = !near && el.scrollHeight > el.clientHeight + 8;
+}
+
+function scrollToBottom(force = false) {
   nextTick(() => {
     const el = msgRef.value;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    if (!force && !autoFollow.value) return;
+    el.scrollTop = el.scrollHeight;
+    autoFollow.value = true;
+    showBackToBottom.value = false;
   });
+}
+
+function backToBottom() {
+  autoFollow.value = true;
+  scrollToBottom(true);
 }
 
 function resizeInput() {
   const el = inputRef.value;
   if (!el) return;
   el.style.height = 'auto';
-  el.style.height = `${Math.min(el.scrollHeight, 132)}px`;
+  el.style.height = Math.min(el.scrollHeight, 132) + 'px';
+}
+
+function errorMessage(error: unknown, fallback = '请求失败') {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === 'string' && error) return error;
+  if (error && typeof error === 'object' && 'message' in error) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === 'string' && message) return message;
+  }
+  return fallback;
+}
+
+function notifySendingBlock(action: string) {
+  ElMessage.warning('正在生成回复，请先停止后再' + action + '。');
+}
+
+function toggleHistory() {
+  if (isMobile.value) mobileHistoryOpen.value = !mobileHistoryOpen.value;
+  else sidebarOpen.value = !sidebarOpen.value;
 }
 
 async function loadConversations() {
@@ -126,9 +415,9 @@ async function ensureLoaded() {
     providers.value = list || [];
     defaultInfo.value = def || null;
     await loadConversations();
-  } catch (e: any) {
+  } catch (e: unknown) {
     loaded.value = false;
-    ElMessage.error(e?.message || '加载 AI 助手失败');
+    ElMessage.error(errorMessage(e, '加载 AI 助手失败'));
   }
 }
 
@@ -137,10 +426,21 @@ function stop() {
 }
 
 function newConversation() {
-  if (sending.value) return;
+  if (sending.value) {
+    notifySendingBlock('新建会话');
+    return;
+  }
+  if (loadingConv.value) {
+    ElMessage.info('会话正在加载，请稍候');
+    return;
+  }
   conversationId.value = undefined;
   messages.value = [];
+  closedStepGroups.value = new Set();
+  mobileHistoryOpen.value = false;
   input.value = '';
+  autoFollow.value = true;
+  showBackToBottom.value = false;
   nextTick(() => {
     resizeInput();
     inputRef.value?.focus();
@@ -148,30 +448,49 @@ function newConversation() {
 }
 
 async function selectConversation(c: AiConversation) {
-  if (sending.value || loadingConv.value) return;
+  if (sending.value) {
+    notifySendingBlock('切换会话');
+    return;
+  }
+  if (loadingConv.value) return;
   loadingConv.value = true;
   try {
     const d = await aiApi.getConversation(c.id);
     conversationId.value = c.id;
-    messages.value = (d.messages || [])
+    const restored: ChatMsg[] = (d.messages || [])
       .filter((m) => m.role === 'user' || m.role === 'assistant')
       .map((m) => ({
         role: m.role as 'assistant' | 'user',
         content: m.content || '',
+        steps: normalizeSteps(m.steps),
+        runStatus: typeof m.runStatus === 'string' ? m.runStatus : undefined,
+        runError:
+          typeof m.runError === 'string' && m.runError
+            ? m.runError
+            : undefined,
       }));
-    nextTick(scrollBottom);
-  } catch (e: any) {
-    ElMessage.error(e?.message || '加载会话失败');
+    messages.value = restored;
+    closedStepGroups.value = new Set();
+    mobileHistoryOpen.value = false;
+    autoFollow.value = true;
+    showBackToBottom.value = false;
+    scrollToBottom(true);
+  } catch (e: unknown) {
+    ElMessage.error(errorMessage(e, '加载会话失败'));
   } finally {
     loadingConv.value = false;
   }
 }
 
 async function removeConversation(c: AiConversation) {
-  if (sending.value) return;
+  if (sending.value) {
+    notifySendingBlock('删除会话');
+    return;
+  }
+  if (loadingConv.value) return;
   try {
     await ElMessageBox.confirm(
-      `删除会话「${c.title || '未命名对话'}」？`,
+      '删除会话「' + (c.title || '未命名对话') + '」？',
       '删除会话',
       {
         type: 'warning',
@@ -187,8 +506,8 @@ async function removeConversation(c: AiConversation) {
     if (conversationId.value === c.id) newConversation();
     await loadConversations();
     ElMessage.success('已删除');
-  } catch (e: any) {
-    ElMessage.error(e?.message || '删除失败');
+  } catch (e: unknown) {
+    ElMessage.error(errorMessage(e, '删除失败'));
   }
 }
 
@@ -207,6 +526,10 @@ function selectedPayload(): Record<string, any> {
 async function send() {
   const text = input.value.trim();
   if (!text || sending.value) return;
+  if (loadingConv.value) {
+    ElMessage.info('会话正在加载，请稍候');
+    return;
+  }
 
   const history = messages.value
     .filter(
@@ -221,27 +544,36 @@ async function send() {
 
   messages.value.push({ role: 'user', content: text });
   const aIdx = messages.value.length;
-  messages.value.push({ role: 'assistant', content: '', pending: true });
+  messages.value.push({
+    role: 'assistant',
+    content: '',
+    pending: true,
+    steps: [],
+  });
   input.value = '';
   nextTick(resizeInput);
   sending.value = true;
+  autoFollow.value = true;
+  showBackToBottom.value = false;
+  scrollToBottom(true);
   const ctrl = new AbortController();
   abortCtrl.value = ctrl;
-  scrollBottom();
+  const mode = toolsEnabled.value ? 'agent' : 'chat';
 
   try {
     const payload: Record<string, any> = {
       content: text,
       history,
       ...selectedPayload(),
+      mode,
     };
     if (conversationId.value) payload.conversationId = conversationId.value;
 
-    const resp = await fetch(`${apiBase}/ai/chat/stream`, {
+    const resp = await fetch(apiBase + '/ai/chat/stream', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${accessStore.accessToken || ''}`,
+        Authorization: 'Bearer ' + (accessStore.accessToken || ''),
       },
       body: JSON.stringify(payload),
       signal: ctrl.signal,
@@ -266,9 +598,10 @@ async function send() {
         /* ignore */
       }
       if (resp.status === 401) detail = '登录已过期，请刷新页面重新登录';
-      if (resp.status === 403)
+      if (resp.status === 403) {
         detail = detail || '没有使用 AI 对话的权限（需要 ai.chat.view）';
-      throw new Error(detail || `服务端返回 ${resp.status}`);
+      }
+      throw new Error(detail || '服务端返回 ' + resp.status);
     }
 
     const ct = resp.headers.get('content-type') || '';
@@ -289,69 +622,216 @@ async function send() {
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
     let acc = '';
+    let streamError = '';
 
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      buffer = buffer.replace(/\r/g, '');
-      const parts = buffer.split('\n\n');
-      buffer = parts.pop() ?? '';
-      for (const part of parts) {
-        for (const rawLine of part.split('\n')) {
-          const line = rawLine.trimStart();
-          if (!line.startsWith('data:')) continue;
-          const raw = line.slice(5).trim();
-          if (!raw || raw === '[DONE]') continue;
-          let obj: any;
-          try {
-            obj = JSON.parse(raw);
-          } catch {
-            continue;
+    const appendDelta = (value: unknown) => {
+      if (typeof value !== 'string' || !value) return;
+      acc += value;
+      const current = messages.value[aIdx];
+      if (current) current.content = acc;
+      scrollToBottom();
+    };
+
+    const handleEvent = (obj: any) => {
+      if (!obj || typeof obj !== 'object') return;
+      const type = typeof obj.type === 'string' ? obj.type : '';
+      // 从任意事件记录会话 ID（包括 error）；收到 error 后继续读流，避免漏掉 done 的 ID。
+      if (obj.conversationId !== undefined && obj.conversationId !== null) {
+        const nextId = Number(obj.conversationId);
+        if (Number.isFinite(nextId)) conversationId.value = nextId;
+      }
+
+      // 旧版 /ai/chat/stream 的 data JSON 没有 type 字段。
+      if (!type) {
+        if (obj.error) {
+          const message = String(obj.error);
+          streamError = message;
+          const current = messages.value[aIdx];
+          if (current) {
+            current.error = true;
+            current.runStatus = 'error';
+            current.runError = message;
           }
-          if (obj.error) throw new Error(String(obj.error));
-          if (typeof obj.delta === 'string' && obj.delta) {
-            acc += obj.delta;
-            const m = messages.value[aIdx];
-            if (m) m.content = acc;
-            scrollBottom();
+          return;
+        }
+        appendDelta(obj.delta);
+        if (obj.done && obj.conversationId) {
+          const nextId = Number(obj.conversationId);
+          if (Number.isFinite(nextId)) conversationId.value = nextId;
+        }
+        return;
+      }
+
+      switch (type) {
+        case 'run_start': {
+          const current = messages.value[aIdx];
+          if (current) current.runStatus = 'running';
+          break;
+        }
+        case 'delta': {
+          appendDelta(obj.delta);
+          break;
+        }
+        case 'tool_start': {
+          const current = messages.value[aIdx];
+          if (!current) break;
+          if (obj.stepId === undefined || obj.stepId === null) break;
+          if (!current.steps) current.steps = [];
+          current.steps.push({
+            id: obj.stepId,
+            name:
+              typeof obj.name === 'string' && obj.name ? obj.name : '工具',
+            title:
+              typeof obj.title === 'string' && obj.title
+                ? obj.title
+                : undefined,
+            args: obj.args,
+            running: true,
+          });
+          scrollToBottom();
+          break;
+        }
+        case 'tool_result': {
+          const current = messages.value[aIdx];
+          const step = current?.steps?.find(
+            (item) => String(item.id) === String(obj.stepId),
+          );
+          if (!step) break;
+          step.running = false;
+          step.ok = typeof obj.ok === 'boolean' ? obj.ok : undefined;
+          step.result =
+            typeof obj.result === 'string'
+              ? obj.result
+              : obj.result == null
+                ? undefined
+                : prettyValue(obj.result);
+          step.durationMs =
+            typeof obj.durationMs === 'number' ? obj.durationMs : undefined;
+          if (typeof obj.error === 'string') step.error = obj.error;
+          scrollToBottom();
+          break;
+        }
+        case 'error': {
+          const message =
+            typeof obj.error === 'string' && obj.error
+              ? obj.error
+              : '请求出错';
+          streamError = message;
+          const current = messages.value[aIdx];
+          if (current) {
+            current.error = true;
+            current.runStatus = 'error';
+            current.runError = message;
           }
-          if (obj.done && obj.conversationId) {
-            conversationId.value = Number(obj.conversationId);
+          // error 之后服务端仍会发带 conversationId 的 done；继续读流，避免重试重复建会话。
+          break;
+        }
+        case 'done': {
+          if (obj.conversationId !== undefined && obj.conversationId !== null) {
+            const nextId = Number(obj.conversationId);
+            if (Number.isFinite(nextId)) conversationId.value = nextId;
           }
+          const current = messages.value[aIdx];
+          if (current && !streamError) current.runStatus = 'success';
+          break;
+        }
+        default: {
+          // 协议约定之外的新事件类型直接忽略，避免影响当前消息。
+          break;
         }
       }
+    };
+
+    const handleBlock = (block: string) => {
+      for (const rawLine of block.split('\n')) {
+        const line = rawLine.trimStart();
+        if (!line.startsWith('data:')) continue;
+        const raw = line.slice(5).trim();
+        if (!raw || raw === '[DONE]') continue;
+        let obj: any;
+        try {
+          obj = JSON.parse(raw);
+        } catch {
+          continue;
+        }
+        handleEvent(obj);
+      }
+    };
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        buffer = buffer.replace(/\r/g, '');
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() ?? '';
+        for (const part of parts) handleBlock(part);
+      }
+      buffer += decoder.decode();
+      buffer = buffer.replace(/\r/g, '').trim();
+      if (buffer) handleBlock(buffer);
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        /* ignore */
+      }
     }
 
-    const m = messages.value[aIdx];
-    if (m) {
-      m.pending = false;
-      if (!acc) m.content = '（没有返回内容）';
+    const current = messages.value[aIdx];
+    if (current) {
+      current.pending = false;
+      if (!acc && !streamError) current.content = '（没有返回内容）';
+      for (const step of current.steps || []) {
+        if (step.running) {
+          step.running = false;
+          step.ok = false;
+          step.error = step.error || '未收到工具执行结果';
+        }
+      }
+      if (streamError) {
+        current.error = true;
+        current.runStatus = 'error';
+        current.runError = current.runError || streamError;
+      } else {
+        current.runStatus = 'success';
+      }
     }
     await loadConversations();
-  } catch (e: any) {
-    const m = messages.value[aIdx];
-    if (e?.name === 'AbortError' || ctrl.signal.aborted) {
-      if (m) {
-        m.pending = false;
-        if (!m.content) m.content = '已停止生成';
+  } catch (e: unknown) {
+    const current = messages.value[aIdx];
+    const aborted =
+      (e instanceof Error && e.name === 'AbortError') || ctrl.signal.aborted;
+    if (current) {
+      current.pending = false;
+      for (const step of current.steps || []) {
+        if (step.running) {
+          step.running = false;
+          step.ok = false;
+          step.error =
+            step.error ||
+            (aborted ? '已停止生成' : '请求中断，未收到工具执行结果');
+        }
       }
-    } else if (m) {
-      m.pending = false;
-      m.error = true;
-      const msg = e?.message || String(e);
-      m.content = m.content
-        ? `${m.content}\n\n（请求出错：${msg}）`
-        : `调用失败：${msg}`;
+      if (aborted) {
+        current.runStatus = 'cancelled';
+        if (!current.content) current.content = '已停止生成';
+      } else {
+        const message = errorMessage(e);
+        current.error = true;
+        current.runStatus = 'error';
+        current.runError = current.runError || message;
+      }
     } else {
-      ElMessage.error(e?.message || '发送失败');
+      ElMessage.error(errorMessage(e, '发送失败'));
     }
   } finally {
-    const m = messages.value[aIdx];
-    if (m) m.pending = false;
+    const current = messages.value[aIdx];
+    if (current) current.pending = false;
     sending.value = false;
     abortCtrl.value = null;
-    scrollBottom();
+    scrollToBottom();
   }
 }
 
@@ -382,17 +862,35 @@ function useSuggestion(s: string) {
 }
 
 function escHtml(s: string) {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
-/** 极简安全 Markdown：转义 HTML 后支持标题/列表/粗体/行内代码/代码块 */
+function renderInline(escaped: string) {
+  return escaped
+    .split(/(`[^`]+`)/g)
+    .map((part) => {
+      if (part.length > 1 && part.startsWith('`') && part.endsWith('`')) {
+        return '<code class="inline-code">' + part.slice(1, -1) + '</code>';
+      }
+      return part.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    })
+    .join('');
+}
+
+/** 极简安全 Markdown：先转义 HTML，再支持标题/列表/粗体/行内代码/代码块。 */
 function md2html(md: string) {
-  const blocks = (md || '').split(/```/);
+  const blocks = (md || '').replace(/\r\n/g, '\n').split('```');
   let out = '';
   blocks.forEach((block, i) => {
     if (i % 2 === 1) {
-      const code = block.replace(/^[a-zA-Z0-9_-]*\n/, '');
-      out += `<pre class="code-block"><code>${escHtml(code)}</code></pre>`;
+      const code = block.replace(/^[a-zA-Z0-9_+-]*[ \t]*\n/, '');
+      out +=
+        '<pre class="code-block"><code>' + escHtml(code) + '</code></pre>';
       return;
     }
     const lines = block.split('\n');
@@ -404,25 +902,25 @@ function md2html(md: string) {
           out += '</ul>';
           inList = false;
         }
-        out += `<h4>${escHtml(line.replace(/^###\s+/, ''))}</h4>`;
+        out += '<h4>' + renderInline(escHtml(line.replace(/^###\s+/, ''))) + '</h4>';
       } else if (/^##\s+/.test(line)) {
         if (inList) {
           out += '</ul>';
           inList = false;
         }
-        out += `<h3>${escHtml(line.replace(/^##\s+/, ''))}</h3>`;
+        out += '<h3>' + renderInline(escHtml(line.replace(/^##\s+/, ''))) + '</h3>';
       } else if (/^#\s+/.test(line)) {
         if (inList) {
           out += '</ul>';
           inList = false;
         }
-        out += `<h2>${escHtml(line.replace(/^#\s+/, ''))}</h2>`;
+        out += '<h2>' + renderInline(escHtml(line.replace(/^#\s+/, ''))) + '</h2>';
       } else if (/^[-*]\s+/.test(line)) {
         if (!inList) {
           out += '<ul>';
           inList = true;
         }
-        out += `<li>${escHtml(line.replace(/^[-*]\s+/, ''))}</li>`;
+        out += '<li>' + renderInline(escHtml(line.replace(/^[-*]\s+/, ''))) + '</li>';
       } else if (line === '') {
         if (inList) {
           out += '</ul>';
@@ -433,14 +931,12 @@ function md2html(md: string) {
           out += '</ul>';
           inList = false;
         }
-        out += `<p>${escHtml(line)}</p>`;
+        out += '<p>' + renderInline(escHtml(line)) + '</p>';
       }
     }
     if (inList) out += '</ul>';
   });
-  return out
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
+  return out;
 }
 
 async function copyText(text: string) {
@@ -463,43 +959,142 @@ async function copyText(text: string) {
   }
 }
 
-watch(open, async (v) => {
-  if (!v) return;
+function isVisibleInPage(el: Element) {
+  if (!el.isConnected) return false;
+  let node: Element | null = el;
+  while (node) {
+    if (node instanceof HTMLElement && node.hidden) return false;
+    const style = window.getComputedStyle(node);
+    if (
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      style.visibility === 'collapse' ||
+      style.opacity === '0'
+    ) {
+      return false;
+    }
+    if (node === document.body) break;
+    node = node.parentElement;
+  }
+  return true;
+}
+
+const OTHER_OVERLAY_SELECTOR = [
+  '.el-overlay',
+  '.el-overlay-dialog',
+  '.el-overlay-message-box',
+  '.el-message-box',
+  '.el-message-box__wrapper',
+  '.el-dialog',
+  '.el-dialog__wrapper',
+  '.el-drawer',
+  '.el-drawer__wrapper',
+  '.el-image-viewer__wrapper',
+].join(', ');
+
+function hasOtherElementPlusOverlay() {
+  if (typeof document === 'undefined') return false;
+  const nodes = document.querySelectorAll<HTMLElement>(OTHER_OVERLAY_SELECTOR);
+  for (const el of nodes) {
+    if (el.closest('.sc-ai-assist-modal, .sc-ai-assist-dialog')) continue;
+    if (isVisibleInPage(el)) return true;
+  }
+  return false;
+}
+
+function refreshOtherOverlayState() {
+  otherOverlayOpen.value = hasOtherElementPlusOverlay();
+}
+
+let overlayObserver: MutationObserver | null = null;
+
+function startOverlayObserver() {
+  if (
+    overlayObserver ||
+    typeof MutationObserver === 'undefined' ||
+    typeof document === 'undefined' ||
+    !document.body
+  ) {
+    return;
+  }
+  refreshOtherOverlayState();
+  overlayObserver = new MutationObserver(() => refreshOtherOverlayState());
+  overlayObserver.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['style', 'class', 'hidden', 'aria-hidden'],
+  });
+}
+
+function stopOverlayObserver() {
+  overlayObserver?.disconnect();
+  overlayObserver = null;
+}
+
+function handleMobileQueryChange(event: MediaQueryList | MediaQueryListEvent) {
+  isMobile.value = event.matches;
+  mobileHistoryOpen.value = false;
+}
+
+watch(open, async (visible) => {
+  if (!visible) {
+    mobileHistoryOpen.value = false;
+    return;
+  }
   await ensureLoaded();
+  if (!open.value) return;
   await nextTick();
-  scrollBottom();
+  autoFollow.value = true;
+  scrollToBottom(true);
   inputRef.value?.focus();
 });
 
 function onDialogOpened() {
-  scrollBottom();
+  scrollToBottom(true);
   inputRef.value?.focus();
 }
 
+onMounted(() => {
+  startOverlayObserver();
+  if (mobileQuery) {
+    isMobile.value = mobileQuery.matches;
+    mobileQuery.addEventListener('change', handleMobileQueryChange);
+  }
+});
+
 onBeforeUnmount(() => {
   abortCtrl.value?.abort();
+  stopOverlayObserver();
+  mobileQuery?.removeEventListener('change', handleMobileQueryChange);
 });
 </script>
 
 <template>
   <div v-if="canUse" class="sc-ai-assist-root">
-    <button
-      v-show="!open"
-      class="sc-ai-fab"
-      type="button"
-      title="打开 AI 助手"
-      @click="open = true"
-    >
-      <span class="sc-ai-fab-mark">AI</span>
-      <span class="sc-ai-fab-text">AI 助手</span>
-    </button>
+    <Teleport to="body">
+      <button
+        v-show="fabVisible"
+        class="sc-ai-fab"
+        type="button"
+        :title="sending ? '打开 AI 助手（正在生成）' : '打开 AI 助手'"
+        :aria-label="fabAriaLabel"
+        @click="open = true"
+      >
+        <span class="sc-ai-fab-mark" aria-hidden="true">AI</span>
+        <span class="sc-ai-fab-text">AI 助手</span>
+        <span v-if="sending" class="sc-ai-fab-busy">
+          <i class="sc-ai-fab-busy-dot" aria-hidden="true"></i>
+          生成中
+        </span>
+      </button>
+    </Teleport>
 
     <el-dialog
       v-model="open"
       class="sc-ai-assist-dialog"
       modal-class="sc-ai-assist-modal"
-      width="900px"
-      top="8vh"
+      width="min(920px, calc(100vw - 24px))"
       draggable
       append-to-body
       :close-on-click-modal="false"
@@ -507,20 +1102,48 @@ onBeforeUnmount(() => {
     >
       <template #header>
         <div class="sc-ai-head">
-          <span class="sc-ai-head-logo">AI</span>
-          <div>
-            <div class="sc-ai-head-title">AI 助手</div>
-            <div class="sc-ai-head-sub">随时提问，支持多轮对话与流式输出</div>
+          <span class="sc-ai-head-logo" aria-hidden="true">AI</span>
+          <div class="sc-ai-head-copy">
+            <h2 class="sc-ai-head-title">AI 助手</h2>
+            <p class="sc-ai-head-sub">随时提问，支持多轮对话与流式回答</p>
           </div>
+          <span v-if="sending" class="sc-ai-head-busy">
+            <i class="sc-ai-head-busy-dot" aria-hidden="true"></i>
+            生成中
+          </span>
         </div>
       </template>
 
       <div class="sc-ai-body">
-        <aside v-if="sidebarOpen" class="sc-ai-side">
+        <div
+          v-if="mobileHistoryOpen"
+          class="sc-ai-side-backdrop"
+          aria-hidden="true"
+          @click="mobileHistoryOpen = false"
+        ></div>
+
+        <aside
+          class="sc-ai-side"
+          :class="{
+            'is-collapsed': !sidebarOpen,
+            'is-mobile-open': mobileHistoryOpen,
+          }"
+          aria-label="历史会话"
+        >
           <div class="sc-ai-side-head">
-            <span>历史会话</span>
+            <span class="sc-ai-side-head-title">历史会话</span>
             <span class="sc-ai-side-count">{{ conversations.length }}</span>
+            <button
+              class="sc-ai-side-close"
+              type="button"
+              title="收起历史会话"
+              aria-label="收起历史会话"
+              @click="mobileHistoryOpen = false"
+            >
+              ×
+            </button>
           </div>
+
           <div class="sc-ai-conv-list">
             <div v-if="!conversations.length" class="sc-ai-side-empty">
               暂无历史会话
@@ -529,141 +1152,358 @@ onBeforeUnmount(() => {
               v-for="c in conversations"
               :key="c.id"
               class="sc-ai-conv"
-              :class="{ active: c.id === conversationId }"
-              @click="selectConversation(c)"
+              :class="{
+                active: c.id === conversationId,
+                'is-disabled': sending || loadingConv,
+              }"
             >
-              <div class="sc-ai-conv-title" :title="c.title">
-                {{ c.title || '未命名对话' }}
-              </div>
-              <div class="sc-ai-conv-meta">
-                {{ fmtTime(c.updateTime) }} · {{ c.messageCount || 0 }} 条
-              </div>
+              <button
+                class="sc-ai-conv-main"
+                type="button"
+                :aria-current="c.id === conversationId ? 'true' : undefined"
+                :aria-disabled="sending || loadingConv ? 'true' : 'false'"
+                :title="
+                  sending
+                    ? '正在生成，停止后可切换会话'
+                    : c.title || '未命名对话'
+                "
+                @click="selectConversation(c)"
+              >
+                <span class="sc-ai-conv-title">
+                  {{ c.title || '未命名对话' }}
+                </span>
+                <span class="sc-ai-conv-meta">
+                  {{ fmtTime(c.updateTime) }} · {{ c.messageCount || 0 }} 条
+                </span>
+              </button>
               <button
                 class="sc-ai-conv-del"
                 type="button"
-                title="删除会话"
-                :disabled="sending"
+                :title="'删除会话：' + (c.title || '未命名对话')"
+                :aria-label="'删除会话：' + (c.title || '未命名对话')"
+                :disabled="sending || loadingConv"
                 @click.stop="removeConversation(c)"
               >
-                ×
+                <svg
+                  viewBox="0 0 24 24"
+                  width="14"
+                  height="14"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M3 6h18" />
+                  <path d="M8 6V4.5A1.5 1.5 0 0 1 9.5 3h5A1.5 1.5 0 0 1 16 4.5V6" />
+                  <path d="M19 6l-1 13.5A1.5 1.5 0 0 1 16.5 21h-9A1.5 1.5 0 0 1 6 19.5L5 6" />
+                  <path d="M10 10v7M14 10v7" />
+                </svg>
               </button>
             </div>
           </div>
+
           <button
             class="sc-ai-new-btn"
             type="button"
-            :disabled="sending"
+            :disabled="sending || loadingConv"
+            :title="sending ? '正在生成，停止后可新建会话' : '新建会话'"
             @click="newConversation"
           >
-            ＋ 新建会话
+            <span aria-hidden="true">＋</span>
+            <span>新建会话</span>
           </button>
         </aside>
 
         <section class="sc-ai-main">
           <div class="sc-ai-toolbar">
-            <button
-              class="sc-ai-tool-btn"
-              type="button"
-              :title="sidebarOpen ? '收起历史会话' : '展开历史会话'"
-              @click="sidebarOpen = !sidebarOpen"
-            >
-              {{ sidebarOpen ? '⟨' : '☰' }}
-            </button>
-            <el-select
-              v-model="modelKey"
-              size="small"
-              class="sc-ai-model-select"
-              placeholder="默认模型"
-            >
-              <el-option :label="defaultLabel" value="" />
-              <el-option-group
-                v-for="g in modelGroups"
-                :key="g.provider"
-                :label="g.provider"
+            <div class="sc-ai-toolbar-main">
+              <button
+                class="sc-ai-tool-btn sc-ai-history-btn"
+                type="button"
+                :title="historyTitle"
+                :aria-label="historyTitle"
+                :aria-expanded="
+                  (isMobile ? mobileHistoryOpen : sidebarOpen) ? 'true' : 'false'
+                "
+                @click="toggleHistory"
               >
-                <el-option
-                  v-for="m in g.models"
-                  :key="m.value"
-                  :label="m.label"
-                  :value="m.value"
-                />
-              </el-option-group>
-            </el-select>
-            <span class="sc-ai-toolbar-spacer"></span>
-            <button
-              class="sc-ai-tool-btn sc-ai-tool-new"
-              type="button"
-              :disabled="sending"
-              @click="newConversation"
-            >
-              新对话
-            </button>
-          </div>
+                <span>历史</span>
+                <span class="sc-ai-tool-count">{{ conversations.length }}</span>
+              </button>
 
-          <div ref="msgRef" class="sc-ai-messages">
-            <div v-if="!messages.length" class="sc-ai-empty">
-              <div class="sc-ai-empty-logo">AI</div>
-              <div class="sc-ai-empty-title">有什么可以帮你？</div>
-              <div class="sc-ai-empty-desc">
-                工作记录、项目信息、述职报告，都可以直接问
-              </div>
-              <div class="sc-ai-suggests">
-                <button
-                  v-for="s in suggestions"
-                  :key="s"
-                  class="sc-ai-suggest"
-                  type="button"
-                  @click="useSuggestion(s)"
+              <el-select
+                v-model="modelKey"
+                size="small"
+                class="sc-ai-model-select"
+                placeholder="默认模型"
+                popper-class="sc-ai-assist-popper"
+              >
+                <el-option :label="defaultLabel" value="" />
+                <el-option-group
+                  v-for="g in modelGroups"
+                  :key="g.provider"
+                  :label="g.provider"
                 >
-                  {{ s }}
-                </button>
-              </div>
+                  <el-option
+                    v-for="m in g.models"
+                    :key="m.value"
+                    :label="m.label"
+                    :value="m.value"
+                  />
+                </el-option-group>
+              </el-select>
             </div>
 
+            <div class="sc-ai-toolbar-actions">
+              <span
+                class="sc-ai-tools-toggle"
+                :class="{ 'is-on': toolsEnabled }"
+                :title="toolsHint"
+              >
+                <el-switch
+                  v-model="toolsEnabled"
+                  size="small"
+                  aria-label="只读工具"
+                />
+                <span class="sc-ai-tools-label">只读工具</span>
+              </span>
+              <button
+                class="sc-ai-tool-btn sc-ai-tool-new"
+                type="button"
+                :disabled="sending || loadingConv"
+                :title="sending ? '正在生成，停止后可新建会话' : '新建会话'"
+                @click="newConversation"
+              >
+                <span aria-hidden="true">＋</span>
+                <span>新对话</span>
+              </button>
+            </div>
+          </div>
+
+          <div v-if="sending" class="sc-ai-busy-note" role="status">
+            <span class="sc-ai-spinner" aria-hidden="true"></span>
+            <span>
+              正在生成回复，暂时不能切换、新建或删除会话；可先停止生成。
+            </span>
+          </div>
+
+          <div class="sc-ai-messages-wrap">
             <div
-              v-for="(m, i) in messages"
-              :key="i"
-              class="sc-ai-row"
-              :class="m.role"
+              ref="msgRef"
+              class="sc-ai-messages"
+              tabindex="0"
+              aria-label="对话消息"
+              @scroll="onMessagesScroll"
             >
-              <div v-if="m.role === 'assistant'" class="sc-ai-ava">AI</div>
-              <div class="sc-ai-msg-wrap">
-                <div
-                  class="sc-ai-msg"
-                  :class="{ 'is-error': m.error, 'is-user': m.role === 'user' }"
-                >
-                  <div
-                    v-if="m.role === 'user'"
-                    class="sc-ai-user-text"
-                  >
-                    {{ m.content }}
-                  </div>
-                  <div
-                    v-else
-                    class="sc-ai-md"
-                    v-html="md2html(m.content)"
-                  ></div>
-                  <div v-if="m.pending" class="sc-ai-typing">
-                    <span></span><span></span><span></span>
-                  </div>
-                </div>
-                <div
-                  v-if="m.content && !m.pending"
-                  class="sc-ai-msg-actions"
-                >
+              <div v-if="!messages.length" class="sc-ai-empty">
+                <div class="sc-ai-empty-logo" aria-hidden="true">AI</div>
+                <h3 class="sc-ai-empty-title">有什么可以帮你？</h3>
+                <p class="sc-ai-empty-desc">
+                  工作记录、项目信息、述职报告都可以直接问；需要查数据时可以使用只读工具。
+                </p>
+                <div class="sc-ai-suggests">
                   <button
-                    class="sc-ai-copy"
+                    v-for="s in suggestions"
+                    :key="s"
+                    class="sc-ai-suggest"
                     type="button"
-                    @click="copyText(m.content)"
+                    @click="useSuggestion(s)"
                   >
-                    复制
+                    {{ s }}
                   </button>
                 </div>
               </div>
-              <div v-if="m.role === 'user'" class="sc-ai-ava is-user">
-                我
+
+              <div
+                v-for="(m, i) in messages"
+                :key="i"
+                class="sc-ai-row"
+                :class="m.role"
+              >
+                <div
+                  v-if="m.role === 'assistant'"
+                  class="sc-ai-ava"
+                  aria-hidden="true"
+                >
+                  AI
+                </div>
+                <div class="sc-ai-msg-wrap">
+                  <section
+                    v-if="m.steps && m.steps.length"
+                    class="sc-ai-steps"
+                    aria-label="工具步骤"
+                  >
+                    <button
+                      type="button"
+                      class="sc-ai-steps-toggle"
+                      :class="'is-' + stepsState(m.steps)"
+                      :aria-expanded="isStepsOpen(i) ? 'true' : 'false'"
+                      @click="toggleSteps(i)"
+                    >
+                      <span
+                        class="sc-ai-steps-chevron"
+                        :class="{ 'is-open': isStepsOpen(i) }"
+                        aria-hidden="true"
+                      >
+                        ›
+                      </span>
+                      <span class="sc-ai-steps-title">只读工具步骤</span>
+                      <span class="sc-ai-steps-summary">
+                        {{ stepsSummary(m.steps) }}
+                      </span>
+                      <span
+                        v-if="stepsState(m.steps) === 'running'"
+                        class="sc-ai-spinner"
+                        aria-hidden="true"
+                      ></span>
+                    </button>
+
+                    <div v-show="isStepsOpen(i)" class="sc-ai-steps-body">
+                      <ol class="sc-ai-step-list">
+                        <li
+                          v-for="(s, si) in m.steps || []"
+                          :key="String(s.id) + '-' + si"
+                          class="sc-ai-step"
+                          :class="'is-' + stepState(s)"
+                        >
+                          <div class="sc-ai-step-head">
+                            <span
+                              v-if="stepState(s) === 'running'"
+                              class="sc-ai-spinner"
+                              aria-hidden="true"
+                            ></span>
+                            <span
+                              v-else
+                              class="sc-ai-step-icon"
+                              aria-hidden="true"
+                            >
+                              {{ stepStateIcon(s) }}
+                            </span>
+                            <span class="sc-ai-step-title">
+                              {{ s.title || s.name }}
+                            </span>
+                            <span class="sc-ai-step-state">
+                              {{ stepStateLabel(s) }}
+                            </span>
+                            <span class="sc-ai-step-duration">
+                              耗时 {{ formatDuration(s.durationMs) }}
+                            </span>
+                          </div>
+
+                          <div
+                            v-if="s.title && s.name && s.title !== s.name"
+                            class="sc-ai-step-name"
+                          >
+                            {{ s.name }}
+                          </div>
+
+                          <div
+                            v-if="stepState(s) === 'error'"
+                            class="sc-ai-step-error"
+                            role="alert"
+                          >
+                            {{ stepErrorText(s) }}
+                          </div>
+
+                          <details
+                            v-if="stepHasDetails(s)"
+                            class="sc-ai-step-detail"
+                          >
+                            <summary>查看参数与结果</summary>
+                            <div class="sc-ai-step-panels">
+                              <div
+                                v-if="hasStepArgs(s)"
+                                class="sc-ai-step-panel"
+                              >
+                                <div class="sc-ai-step-panel-label">参数</div>
+                                <pre class="sc-ai-step-pre">{{
+                                  formatStepArgs(s.args)
+                                }}</pre>
+                              </div>
+                              <div
+                                v-if="stepHasResult(s)"
+                                class="sc-ai-step-panel"
+                              >
+                                <div class="sc-ai-step-panel-label">结果</div>
+                                <pre class="sc-ai-step-pre">{{
+                                  formatStepResult(s.result)
+                                }}</pre>
+                              </div>
+                            </div>
+                          </details>
+                        </li>
+                      </ol>
+                    </div>
+                  </section>
+
+                  <div
+                    class="sc-ai-msg"
+                    :class="{ 'is-error': m.error || m.runStatus === 'error' }"
+                  >
+                    <div v-if="m.role === 'user'" class="sc-ai-user-text">
+                      {{ m.content }}
+                    </div>
+                    <template v-else>
+                      <div
+                        v-if="m.content"
+                        class="sc-ai-md"
+                        v-html="md2html(m.content)"
+                      ></div>
+                      <div
+                        v-if="m.pending"
+                        class="sc-ai-typing"
+                        role="status"
+                      >
+                        <span class="sc-ai-typing-dots" aria-hidden="true">
+                          <i></i><i></i><i></i>
+                        </span>
+                        <span>{{ pendingText(m) }}</span>
+                      </div>
+                      <div
+                        v-if="m.runStatus === 'error' && m.runError"
+                        class="sc-ai-run-error"
+                        role="alert"
+                      >
+                        {{ m.runError }}
+                      </div>
+                    </template>
+                  </div>
+
+                  <div
+                    v-if="m.content && !m.pending"
+                    class="sc-ai-msg-actions"
+                  >
+                    <button
+                      class="sc-ai-copy"
+                      type="button"
+                      aria-label="复制消息内容"
+                      @click="copyText(m.content)"
+                    >
+                      复制
+                    </button>
+                  </div>
+                </div>
+                <div
+                  v-if="m.role === 'user'"
+                  class="sc-ai-ava is-user"
+                  aria-hidden="true"
+                >
+                  我
+                </div>
               </div>
             </div>
+
+            <button
+              v-show="showBackToBottom"
+              class="sc-ai-back-bottom"
+              type="button"
+              @click="backToBottom"
+            >
+              <span aria-hidden="true">↓</span>
+              回到底部
+            </button>
           </div>
 
           <div class="sc-ai-composer">
@@ -672,6 +1512,7 @@ onBeforeUnmount(() => {
               v-model="input"
               class="sc-ai-input"
               rows="1"
+              aria-label="输入消息"
               placeholder="输入问题，Enter 发送，Shift + Enter 换行"
               @input="onInput"
               @keydown="onKeydown"
@@ -680,7 +1521,8 @@ onBeforeUnmount(() => {
               class="sc-ai-send"
               type="button"
               :class="{ 'is-stop': sending }"
-              :disabled="!sending && !input.trim()"
+              :disabled="!sending && (loadingConv || !input.trim())"
+              :title="sending ? '停止生成' : '发送（Enter）'"
               @click="onSendClick"
             >
               {{ sending ? '停止' : '发送' }}
@@ -688,7 +1530,10 @@ onBeforeUnmount(() => {
           </div>
           <div class="sc-ai-hint">
             <span>Enter 发送 · Shift + Enter 换行</span>
-            <span v-if="loadingConv">加载会话中…</span>
+            <span v-if="sending" class="sc-ai-hint-busy">
+              可关闭窗口，生成会继续
+            </span>
+            <span v-else-if="loadingConv">加载会话中…</span>
           </div>
         </section>
       </div>
@@ -697,137 +1542,369 @@ onBeforeUnmount(() => {
 </template>
 
 <style>
+/* 根节点不建立 stacking context；FAB 通过 Teleport 直接挂在 body 上。 */
 .sc-ai-assist-root {
-  position: relative;
-  z-index: 0;
+  display: contents;
+}
+
+.sc-ai-fab,
+.sc-ai-assist-modal,
+.sc-ai-assist-popper {
+  --sc-ai-bg: var(--el-bg-color);
+  --sc-ai-panel: var(--el-fill-color-lighter);
+  --sc-ai-soft: var(--el-fill-color-light);
+  --sc-ai-hover: var(--el-fill-color-light);
+  --sc-ai-text: var(--el-text-color-primary);
+  --sc-ai-text-2: var(--el-text-color-regular);
+  --sc-ai-text-muted: var(--el-text-color-regular);
+  --sc-ai-border: var(--el-border-color-lighter);
+  --sc-ai-border-strong: var(--el-border-color);
+  --sc-ai-primary: var(--el-color-primary);
+  --sc-ai-on-primary: var(--el-color-white);
+  --sc-ai-danger: var(--el-color-danger);
+  --sc-ai-success: var(--el-color-success);
+  --sc-ai-warning: var(--el-color-warning);
+  --sc-ai-code-bg: var(--el-fill-color-light);
+  --sc-ai-primary-soft: color-mix(
+    in srgb,
+    var(--sc-ai-primary) 10%,
+    var(--sc-ai-bg)
+  );
+  --sc-ai-danger-soft: color-mix(
+    in srgb,
+    var(--sc-ai-danger) 11%,
+    var(--sc-ai-bg)
+  );
+  --sc-ai-success-soft: color-mix(
+    in srgb,
+    var(--sc-ai-success) 12%,
+    var(--sc-ai-bg)
+  );
+  --sc-ai-warning-soft: color-mix(
+    in srgb,
+    var(--sc-ai-warning) 12%,
+    var(--sc-ai-bg)
+  );
+  --sc-ai-danger-ink: color-mix(
+    in srgb,
+    var(--sc-ai-danger) 70%,
+    var(--sc-ai-text)
+  );
+  --sc-ai-success-ink: color-mix(
+    in srgb,
+    var(--sc-ai-success) 58%,
+    var(--sc-ai-text)
+  );
+  --sc-ai-radius: 18px;
+  --sc-ai-shadow-dialog:
+    0 24px 64px rgb(0 0 0 / 20%), 0 2px 8px rgb(0 0 0 / 8%);
+  --sc-ai-shadow-small: 0 4px 14px rgb(0 0 0 / 12%);
+  --sc-ai-shadow-fab: 0 10px 26px
+    color-mix(in srgb, var(--sc-ai-primary) 32%, transparent);
+}
+
+/* playground 没有加载 Element Plus dark css-vars，因此按项目的 html.dark 约定覆写局部 token。 */
+html.dark .sc-ai-fab,
+html.dark .sc-ai-assist-modal,
+html.dark .sc-ai-assist-popper {
+  --sc-ai-bg: hsl(var(--popover));
+  --sc-ai-panel: hsl(var(--accent-lighter));
+  --sc-ai-soft: hsl(var(--accent));
+  --sc-ai-hover: hsl(var(--accent-hover));
+  --sc-ai-text: hsl(var(--foreground));
+  --sc-ai-text-2: hsl(var(--foreground) / 82%);
+  --sc-ai-text-muted: hsl(var(--muted-foreground));
+  --sc-ai-border: hsl(var(--border) / 70%);
+  --sc-ai-border-strong: hsl(var(--border));
+  --sc-ai-primary: hsl(var(--primary));
+  --sc-ai-on-primary: hsl(var(--primary-foreground));
+  --sc-ai-danger: hsl(var(--destructive));
+  --sc-ai-success: hsl(var(--success));
+  --sc-ai-warning: hsl(var(--warning));
+  --sc-ai-code-bg: hsl(var(--background-deep));
 }
 
 .sc-ai-fab {
   position: fixed;
   right: 26px;
   bottom: 30px;
-  z-index: 2100;
-  display: flex;
-  align-items: center;
+  z-index: 1700;
+  display: inline-flex;
   gap: 8px;
+  align-items: center;
   height: 48px;
-  padding: 0 18px 0 10px;
-  color: #fff;
+  padding: 0 16px 0 8px;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--sc-ai-on-primary);
+  white-space: nowrap;
   cursor: pointer;
-  background: linear-gradient(135deg, #2563eb, #7c3aed);
-  border: none;
+  background: var(--sc-ai-primary);
+  border: 1px solid transparent;
   border-radius: 999px;
-  box-shadow: 0 10px 28px rgb(37 99 235 / 32%);
-  transition: transform 0.18s ease, box-shadow 0.18s ease;
+  box-shadow: var(--sc-ai-shadow-fab), 0 2px 6px rgb(0 0 0 / 14%);
+  transition:
+    transform 0.18s ease,
+    box-shadow 0.18s ease,
+    filter 0.18s ease;
 }
 
 .sc-ai-fab:hover {
-  box-shadow: 0 14px 34px rgb(37 99 235 / 42%);
+  filter: brightness(1.04);
   transform: translateY(-2px);
+}
+
+.sc-ai-fab:active {
+  transform: translateY(0);
+}
+
+.sc-ai-fab:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--sc-ai-primary) 55%, transparent);
+  outline-offset: 3px;
 }
 
 .sc-ai-fab-mark {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   font-size: 12px;
-  font-weight: 700;
-  background: rgb(255 255 255 / 20%);
+  font-weight: 800;
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-bg);
   border-radius: 50%;
 }
 
 .sc-ai-fab-text {
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.01em;
+}
+
+.sc-ai-fab-busy {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  padding-left: 8px;
+  margin-left: 2px;
+  font-size: 12px;
+  font-weight: 500;
+  color: inherit;
+  border-left: 1px solid color-mix(in srgb, currentColor 35%, transparent);
+}
+
+.sc-ai-fab-busy-dot {
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
+  animation: sc-ai-pulse 1.1s ease-in-out infinite;
 }
 
 .sc-ai-assist-modal .el-dialog {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: min(920px, calc(100vw - 24px)) !important;
+  max-width: calc(100vw - 24px) !important;
+  height: min(760px, 90vh);
+  max-height: 90vh;
   padding: 0;
+  margin: 5vh auto !important;
   overflow: hidden;
-  border-radius: 16px;
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border);
+  border-radius: var(--sc-ai-radius);
+  box-shadow: var(--sc-ai-shadow-dialog);
 }
 
 .sc-ai-assist-modal .el-dialog__header {
-  padding: 14px 20px;
+  flex: 0 0 auto;
+  padding: 16px 20px 14px;
   margin: 0;
-  border-bottom: 1px solid #edf1f7;
+  border-bottom: 1px solid var(--sc-ai-border);
 }
 
 .sc-ai-assist-modal .el-dialog__headerbtn {
   top: 16px;
   right: 16px;
+  width: 32px;
+  height: 32px;
+  background: transparent;
+  border-radius: 8px;
+  transition: background 0.15s ease;
+}
+
+.sc-ai-assist-modal .el-dialog__headerbtn:hover {
+  background: var(--sc-ai-soft);
+}
+
+.sc-ai-assist-modal .el-dialog__headerbtn .el-dialog__close {
+  font-size: 18px;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-assist-modal .el-dialog__headerbtn:hover .el-dialog__close {
+  color: var(--sc-ai-text);
+}
+
+.sc-ai-assist-modal .el-dialog__headerbtn:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
 }
 
 .sc-ai-assist-modal .el-dialog__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
   padding: 0;
+  overflow: hidden;
 }
 
 .sc-ai-head {
   display: flex;
-  align-items: center;
   gap: 10px;
+  align-items: center;
+  min-width: 0;
+  padding-right: 34px;
 }
 
 .sc-ai-head-logo {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: center;
   width: 34px;
   height: 34px;
   font-size: 12px;
-  font-weight: 700;
-  color: #fff;
-  background: linear-gradient(135deg, #2563eb, #7c3aed);
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-primary-soft);
+  border: 1px solid color-mix(in srgb, var(--sc-ai-primary) 26%, var(--sc-ai-border));
   border-radius: 10px;
 }
 
+.sc-ai-head-copy {
+  flex: 1;
+  min-width: 0;
+}
+
 .sc-ai-head-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: #1d2129;
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--sc-ai-text);
 }
 
 .sc-ai-head-sub {
-  margin-top: 2px;
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-head-busy {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 5px;
+  align-items: center;
+  padding: 3px 9px;
+  margin-left: auto;
   font-size: 11.5px;
-  color: #94a3b8;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--sc-ai-text-2);
+  white-space: nowrap;
+  background: var(--sc-ai-warning-soft);
+  border: 1px solid color-mix(in srgb, var(--sc-ai-warning) 30%, var(--sc-ai-border));
+  border-radius: 999px;
+}
+
+.sc-ai-head-busy-dot {
+  width: 6px;
+  height: 6px;
+  background: var(--sc-ai-warning);
+  border-radius: 50%;
+  animation: sc-ai-pulse 1.1s ease-in-out infinite;
 }
 
 .sc-ai-body {
+  position: relative;
   display: flex;
-  height: min(68vh, 640px);
-  min-height: 460px;
-  background: #fff;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--sc-ai-bg);
 }
 
 .sc-ai-side {
   display: flex;
-  flex: 0 0 196px;
+  flex: 0 0 232px;
   flex-direction: column;
   min-width: 0;
-  background: #f8fafd;
-  border-right: 1px solid #edf1f7;
+  background: var(--sc-ai-panel);
+  border-right: 1px solid var(--sc-ai-border);
+}
+
+.sc-ai-side.is-collapsed {
+  display: none;
 }
 
 .sc-ai-side-head {
   display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
   align-items: center;
-  justify-content: space-between;
-  padding: 12px 14px 8px;
+  padding: 14px 12px 8px 14px;
+}
+
+.sc-ai-side-head-title {
   font-size: 12px;
   font-weight: 600;
-  color: #64748b;
+  color: var(--sc-ai-text-2);
 }
 
 .sc-ai-side-count {
-  padding: 1px 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
   font-size: 11px;
-  color: #64748b;
-  background: #e9eef7;
+  line-height: 1;
+  color: var(--sc-ai-text-2);
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border);
   border-radius: 999px;
+}
+
+.sc-ai-side-close {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  margin-left: auto;
+  font-size: 18px;
+  line-height: 1;
+  color: var(--sc-ai-text-muted);
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
+}
+
+.sc-ai-side-close:hover {
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-soft);
 }
 
 .sc-ai-conv-list {
@@ -835,76 +1912,117 @@ onBeforeUnmount(() => {
   min-height: 0;
   padding: 0 8px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .sc-ai-side-empty {
-  padding: 24px 8px;
-  font-size: 12px;
-  color: #94a3b8;
+  padding: 26px 8px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--sc-ai-text-muted);
   text-align: center;
 }
 
 .sc-ai-conv {
-  position: relative;
-  padding: 9px 24px 9px 10px;
+  display: flex;
+  gap: 4px;
+  align-items: stretch;
+  padding-right: 4px;
   margin-bottom: 4px;
-  cursor: pointer;
-  border-radius: 9px;
-  transition: background 0.14s;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease;
 }
 
 .sc-ai-conv:hover {
-  background: #eef3fb;
+  background: var(--sc-ai-soft);
 }
 
 .sc-ai-conv.active {
-  background: #e7efff;
+  background: var(--sc-ai-primary-soft);
+  border-color: color-mix(in srgb, var(--sc-ai-primary) 24%, var(--sc-ai-border));
+}
+
+.sc-ai-conv.is-disabled {
+  opacity: 0.62;
+}
+
+.sc-ai-conv-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 4px 8px 10px;
+  font: inherit;
+  color: var(--sc-ai-text);
+  text-align: left;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+}
+
+.sc-ai-conv-main:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: -2px;
+}
+
+.sc-ai-conv.is-disabled .sc-ai-conv-main {
+  cursor: not-allowed;
 }
 
 .sc-ai-conv-title {
+  display: block;
   overflow: hidden;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
-  color: #334155;
+  color: var(--sc-ai-text);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .sc-ai-conv-meta {
-  margin-top: 2px;
+  display: block;
   overflow: hidden;
-  font-size: 10.5px;
-  color: #94a3b8;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--sc-ai-text-muted);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+/* 删除按钮始终可见（触屏设备没有 hover）。 */
 .sc-ai-conv-del {
-  position: absolute;
-  top: 50%;
-  right: 5px;
-  width: 20px;
-  height: 20px;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-self: center;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
   padding: 0;
-  font-size: 15px;
-  line-height: 18px;
-  color: #94a3b8;
+  color: var(--sc-ai-text-muted);
   cursor: pointer;
   background: transparent;
-  border: none;
-  border-radius: 6px;
-  opacity: 0;
-  transform: translateY(-50%);
-  transition: opacity 0.14s, background 0.14s;
-}
-
-.sc-ai-conv:hover .sc-ai-conv-del {
+  border: 0;
+  border-radius: 7px;
   opacity: 1;
+  transition:
+    background 0.14s ease,
+    color 0.14s ease;
 }
 
-.sc-ai-conv-del:hover {
-  color: #ef4444;
-  background: #fee2e2;
+.sc-ai-conv-del:hover:not(:disabled) {
+  color: var(--sc-ai-danger-ink);
+  background: var(--sc-ai-danger-soft);
+}
+
+.sc-ai-conv-del:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 1px;
 }
 
 .sc-ai-conv-del:disabled {
@@ -913,24 +2031,40 @@ onBeforeUnmount(() => {
 }
 
 .sc-ai-new-btn {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 5px;
+  align-items: center;
+  justify-content: center;
   margin: 8px;
   padding: 9px 10px;
+  font-family: inherit;
   font-size: 12.5px;
   font-weight: 500;
-  color: #2563eb;
+  color: var(--sc-ai-text-2);
   cursor: pointer;
-  background: #fff;
-  border: 1px dashed #bfd3fb;
-  border-radius: 9px;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 10px;
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease;
 }
 
-.sc-ai-new-btn:hover {
-  background: #eef4ff;
+.sc-ai-new-btn:hover:not(:disabled) {
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-soft);
+  border-color: color-mix(in srgb, var(--sc-ai-primary) 45%, var(--sc-ai-border-strong));
+}
+
+.sc-ai-new-btn:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
 }
 
 .sc-ai-new-btn:disabled {
   cursor: not-allowed;
-  opacity: 0.5;
+  opacity: 0.45;
 }
 
 .sc-ai-main {
@@ -938,52 +2072,252 @@ onBeforeUnmount(() => {
   flex: 1;
   flex-direction: column;
   min-width: 0;
-  background: #fff;
+  min-height: 0;
+  background: var(--sc-ai-bg);
 }
 
 .sc-ai-toolbar {
   display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   align-items: center;
+  padding: 10px 16px;
+  background: var(--sc-ai-bg);
+  border-bottom: 1px solid var(--sc-ai-border);
+}
+
+.sc-ai-toolbar-main {
+  display: flex;
+  flex: 1 1 250px;
   gap: 8px;
-  padding: 9px 14px;
-  border-bottom: 1px solid #f1f5f9;
+  align-items: center;
+  min-width: 0;
+}
+
+.sc-ai-toolbar-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 10px;
+  align-items: center;
+  margin-left: auto;
 }
 
 .sc-ai-tool-btn {
-  padding: 5px 9px;
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 10px;
+  font-family: inherit;
   font-size: 12.5px;
-  color: #475569;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--sc-ai-text-2);
+  white-space: nowrap;
   cursor: pointer;
-  background: #fff;
-  border: 1px solid #e2e8f0;
-  border-radius: 7px;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 8px;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
 }
 
-.sc-ai-tool-btn:hover {
-  color: #2563eb;
-  background: #f4f8ff;
-  border-color: #bfd3fb;
+.sc-ai-tool-btn:hover:not(:disabled) {
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-soft);
+}
+
+.sc-ai-tool-btn:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 1px;
 }
 
 .sc-ai-tool-btn:disabled {
   cursor: not-allowed;
-  opacity: 0.5;
+  opacity: 0.45;
 }
 
-.sc-ai-toolbar-spacer {
+.sc-ai-tool-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--sc-ai-text-2);
+  background: var(--sc-ai-soft);
+  border-radius: 999px;
+}
+
+.sc-ai-tool-new {
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-primary-soft);
+  border-color: transparent;
+}
+
+.sc-ai-tool-new:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--sc-ai-primary) 17%, var(--sc-ai-bg));
+  border-color: color-mix(in srgb, var(--sc-ai-primary) 28%, var(--sc-ai-border));
+}
+
+.sc-ai-toolbar-main .sc-ai-model-select {
+  flex: 1 1 150px;
+  width: auto;
+  min-width: 0;
+  max-width: 340px;
+}
+
+.sc-ai-assist-modal .sc-ai-model-select .el-select__wrapper {
+  min-height: 32px;
+  padding: 3px 10px;
+  font-size: 12.5px;
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-soft);
+  border-radius: 8px;
+  box-shadow: 0 0 0 1px var(--sc-ai-border-strong) inset;
+}
+
+.sc-ai-assist-modal .sc-ai-model-select .el-select__wrapper:hover {
+  box-shadow: 0 0 0 1px
+    color-mix(in srgb, var(--sc-ai-primary) 55%, var(--sc-ai-border-strong)) inset;
+}
+
+.sc-ai-assist-modal .sc-ai-model-select .el-select__wrapper.is-focused {
+  box-shadow:
+    0 0 0 1px var(--sc-ai-primary) inset,
+    0 0 0 3px color-mix(in srgb, var(--sc-ai-primary) 16%, transparent);
+}
+
+.sc-ai-assist-modal .sc-ai-model-select .el-select__selected-item {
+  color: var(--sc-ai-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-ai-assist-modal .sc-ai-model-select .el-select__placeholder {
+  color: var(--sc-ai-text);
+}
+
+.sc-ai-assist-modal .sc-ai-model-select .el-select__caret {
+  font-size: 14px;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-tools-toggle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 6px;
+  align-items: center;
+  font-size: 12.5px;
+  color: var(--sc-ai-text-2);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.sc-ai-tools-toggle.is-on .sc-ai-tools-label {
+  color: var(--sc-ai-text);
+}
+
+.sc-ai-tools-toggle .el-switch {
+  --el-switch-on-color: var(--sc-ai-primary);
+  --el-switch-off-color: var(--sc-ai-border-strong);
+}
+
+.sc-ai-assist-popper.el-popper {
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border);
+  border-radius: 10px;
+  box-shadow: var(--sc-ai-shadow-small);
+}
+
+.sc-ai-assist-popper .el-popper__arrow::before {
+  background: var(--sc-ai-bg);
+  border-color: var(--sc-ai-border);
+}
+
+.sc-ai-assist-popper .el-select-dropdown {
+  background: transparent;
+}
+
+.sc-ai-assist-popper .el-select-dropdown__item {
+  font-size: 13px;
+  color: var(--sc-ai-text-2);
+}
+
+.sc-ai-assist-popper .el-select-dropdown__item:hover,
+.sc-ai-assist-popper .el-select-dropdown__item.is-hovering {
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-soft);
+}
+
+.sc-ai-assist-popper .el-select-dropdown__item.is-selected {
+  font-weight: 600;
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-primary-soft);
+}
+
+.sc-ai-assist-popper .el-select-group__title {
+  font-size: 12px;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-busy-note {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 8px;
+  align-items: center;
+  padding: 7px 16px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-2);
+  background: var(--sc-ai-warning-soft);
+  border-bottom: 1px solid
+    color-mix(in srgb, var(--sc-ai-warning) 28%, var(--sc-ai-border));
+}
+
+.sc-ai-busy-note .sc-ai-spinner {
+  color: var(--sc-ai-warning);
+}
+
+.sc-ai-spinner {
+  box-sizing: border-box;
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  border: 2px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: sc-ai-spin 0.8s linear infinite;
+}
+
+.sc-ai-messages-wrap {
+  position: relative;
+  display: flex;
   flex: 1;
-}
-
-.sc-ai-model-select {
-  width: 290px;
+  min-height: 0;
 }
 
 .sc-ai-messages {
   flex: 1;
-  min-height: 0;
-  padding: 18px 18px 10px;
+  min-width: 0;
+  padding: 20px 20px 14px;
   overflow-y: auto;
-  background: #f8fafc;
+  outline: none;
+  overscroll-behavior: contain;
+}
+
+.sc-ai-messages:focus-visible {
+  box-shadow: inset 0 0 0 2px
+    color-mix(in srgb, var(--sc-ai-primary) 55%, transparent);
 }
 
 .sc-ai-empty {
@@ -992,7 +2326,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   min-height: 100%;
-  padding: 20px 10px;
+  padding: 24px 12px;
   text-align: center;
 }
 
@@ -1000,60 +2334,77 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 48px;
-  height: 48px;
-  margin-bottom: 12px;
-  font-size: 15px;
-  font-weight: 700;
-  color: #fff;
-  background: linear-gradient(135deg, #2563eb, #7c3aed);
-  border-radius: 15px;
-  box-shadow: 0 8px 20px rgb(37 99 235 / 24%);
+  width: 52px;
+  height: 52px;
+  margin-bottom: 14px;
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-primary-soft);
+  border: 1px solid color-mix(in srgb, var(--sc-ai-primary) 24%, var(--sc-ai-border));
+  border-radius: 16px;
 }
 
 .sc-ai-empty-title {
-  font-size: 17px;
-  font-weight: 600;
-  color: #1e293b;
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--sc-ai-text);
 }
 
 .sc-ai-empty-desc {
-  margin-top: 6px;
+  max-width: 440px;
+  margin: 6px 0 0;
   font-size: 12.5px;
-  color: #94a3b8;
+  line-height: 1.65;
+  color: var(--sc-ai-text-muted);
 }
 
 .sc-ai-suggests {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-  max-width: 520px;
-  margin-top: 18px;
+  width: min(560px, 100%);
+  margin-top: 16px;
 }
 
 .sc-ai-suggest {
-  padding: 7px 12px;
+  padding: 10px 12px;
+  font-family: inherit;
   font-size: 12.5px;
-  color: #475569;
+  line-height: 1.5;
+  color: var(--sc-ai-text-2);
+  text-align: left;
   cursor: pointer;
-  background: #fff;
-  border: 1px solid #e2e8f0;
-  border-radius: 999px;
-  transition: all 0.14s;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border);
+  border-radius: 10px;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease;
 }
 
 .sc-ai-suggest:hover {
-  color: #2563eb;
-  background: #eef4ff;
-  border-color: #bfd3fb;
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-primary-soft);
+  border-color: color-mix(in srgb, var(--sc-ai-primary) 28%, var(--sc-ai-border));
+}
+
+.sc-ai-suggest:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
 }
 
 .sc-ai-row {
   display: flex;
+  gap: 10px;
   align-items: flex-start;
-  gap: 8px;
-  margin-bottom: 14px;
+  margin-bottom: 16px;
+}
+
+.sc-ai-row:last-child {
+  margin-bottom: 0;
 }
 
 .sc-ai-row.user {
@@ -1062,56 +2413,75 @@ onBeforeUnmount(() => {
 
 .sc-ai-ava {
   display: inline-flex;
-  flex: 0 0 28px;
+  flex: 0 0 30px;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   margin-top: 2px;
   font-size: 11px;
   font-weight: 700;
-  color: #2563eb;
-  background: #e8f0ff;
-  border-radius: 9px;
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-primary-soft);
+  border: 1px solid color-mix(in srgb, var(--sc-ai-primary) 22%, var(--sc-ai-border));
+  border-radius: 10px;
 }
 
 .sc-ai-ava.is-user {
-  color: #7c3aed;
-  background: #f1eafe;
+  color: var(--sc-ai-text-2);
+  background: var(--sc-ai-soft);
+  border-color: var(--sc-ai-border);
 }
 
 .sc-ai-msg-wrap {
-  min-width: 0;
-  max-width: 78%;
-}
-
-.sc-ai-row.user .sc-ai-msg-wrap {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
+  min-width: 0;
+  max-width: 84%;
+}
+
+.sc-ai-row.assistant .sc-ai-msg-wrap {
+  flex: 1;
+  align-items: stretch;
+  max-width: 100%;
 }
 
 .sc-ai-msg {
-  padding: 10px 13px;
+  box-sizing: border-box;
+  padding: 12px 14px;
+  overflow-wrap: anywhere;
   font-size: 13.5px;
   line-height: 1.75;
-  color: #1e293b;
-  overflow-wrap: anywhere;
-  background: #fff;
-  border: 1px solid #e6edf6;
-  border-radius: 4px 12px 12px 12px;
-  box-shadow: 0 1px 2px rgb(15 23 42 / 3%);
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-panel);
+  border: 1px solid var(--sc-ai-border);
+  border-radius: 4px 14px 14px 14px;
 }
 
-.sc-ai-msg.is-user {
-  color: #fff;
-  background: linear-gradient(135deg, #2563eb, #3b82f6);
-  border: none;
-  border-radius: 12px 4px 12px 12px;
+.sc-ai-row.user .sc-ai-msg {
+  max-width: 100%;
+  background: var(--sc-ai-primary-soft);
+  border-color: color-mix(in srgb, var(--sc-ai-primary) 24%, var(--sc-ai-border));
+  border-radius: 14px 4px 14px 14px;
 }
 
 .sc-ai-msg.is-error {
-  border-color: #fecaca;
+  background: var(--sc-ai-danger-soft);
+  border-color: color-mix(in srgb, var(--sc-ai-danger) 65%, var(--sc-ai-border));
+}
+
+.sc-ai-run-error {
+  margin-top: 2px;
+  color: var(--sc-ai-danger);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sc-ai-md + .sc-ai-run-error {
+  margin-top: 10px;
 }
 
 .sc-ai-user-text {
@@ -1134,8 +2504,9 @@ onBeforeUnmount(() => {
 .sc-ai-md h3,
 .sc-ai-md h4 {
   margin: 10px 0 6px;
-  font-weight: 600;
-  color: #0f172a;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--sc-ai-text);
 }
 
 .sc-ai-md h2 {
@@ -1151,7 +2522,7 @@ onBeforeUnmount(() => {
 }
 
 .sc-ai-md ul {
-  padding-left: 18px;
+  padding-left: 20px;
   margin: 0 0 8px;
 }
 
@@ -1159,15 +2530,25 @@ onBeforeUnmount(() => {
   margin: 2px 0;
 }
 
+.sc-ai-md code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
 .sc-ai-md .code-block {
+  box-sizing: border-box;
+  max-width: 100%;
+  max-height: 360px;
   padding: 10px 12px;
   margin: 8px 0;
-  overflow-x: auto;
-  font-family: Menlo, Consolas, monospace;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
-  line-height: 1.65;
-  color: #e2e8f0;
-  background: #1e293b;
+  line-height: 1.6;
+  color: var(--sc-ai-text);
+  white-space: pre;
+  tab-size: 2;
+  background: var(--sc-ai-code-bg);
+  border: 1px solid var(--sc-ai-border);
   border-radius: 8px;
 }
 
@@ -1177,33 +2558,46 @@ onBeforeUnmount(() => {
 
 .sc-ai-md .inline-code {
   padding: 1px 5px;
-  font-family: Menlo, Consolas, monospace;
-  font-size: 12px;
-  color: #c7254e;
-  background: #f1f5f9;
+  font-size: 0.92em;
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-soft);
+  border: 1px solid var(--sc-ai-border);
   border-radius: 4px;
 }
 
 .sc-ai-typing {
   display: flex;
-  gap: 4px;
+  gap: 8px;
   align-items: center;
-  padding: 3px 0 1px;
+  padding: 2px 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-muted);
 }
 
-.sc-ai-typing span {
-  width: 6px;
-  height: 6px;
-  background: #94a3b8;
+.sc-ai-md + .sc-ai-typing {
+  margin-top: 6px;
+}
+
+.sc-ai-typing-dots {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+}
+
+.sc-ai-typing-dots i {
+  width: 5px;
+  height: 5px;
+  background: currentColor;
   border-radius: 50%;
-  animation: sc-ai-bounce 1.2s infinite ease-in-out;
+  animation: sc-ai-bounce 1.2s ease-in-out infinite;
 }
 
-.sc-ai-typing span:nth-child(2) {
+.sc-ai-typing-dots i:nth-child(2) {
   animation-delay: 0.15s;
 }
 
-.sc-ai-typing span:nth-child(3) {
+.sc-ai-typing-dots i:nth-child(3) {
   animation-delay: 0.3s;
 }
 
@@ -1221,73 +2615,403 @@ onBeforeUnmount(() => {
   }
 }
 
+@keyframes sc-ai-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes sc-ai-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+
+  50% {
+    opacity: 1;
+  }
+}
+
+.sc-ai-steps {
+  box-sizing: border-box;
+  width: 100%;
+  margin-bottom: 8px;
+  overflow: hidden;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border);
+  border-radius: 12px;
+}
+
+.sc-ai-steps-toggle {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--sc-ai-text-2);
+  text-align: left;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+}
+
+.sc-ai-steps-toggle:hover {
+  background: var(--sc-ai-soft);
+}
+
+.sc-ai-steps-toggle:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: -2px;
+}
+
+.sc-ai-steps-chevron {
+  display: inline-block;
+  flex: 0 0 auto;
+  color: var(--sc-ai-text-muted);
+  transition: transform 0.15s ease;
+}
+
+.sc-ai-steps-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.sc-ai-steps-title {
+  flex: 0 0 auto;
+  font-weight: 600;
+  color: var(--sc-ai-text);
+}
+
+.sc-ai-steps-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--sc-ai-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-ai-steps-toggle.is-error .sc-ai-steps-summary {
+  color: var(--sc-ai-danger-ink);
+}
+
+.sc-ai-steps-toggle .sc-ai-spinner {
+  color: var(--sc-ai-primary);
+}
+
+.sc-ai-steps-body {
+  padding: 0 10px 8px;
+  border-top: 1px solid var(--sc-ai-border);
+}
+
+.sc-ai-step-list {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.sc-ai-step {
+  padding: 8px 0;
+  border-bottom: 1px dashed var(--sc-ai-border);
+}
+
+.sc-ai-step:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.sc-ai-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: center;
+}
+
+.sc-ai-step-head > .sc-ai-spinner {
+  color: var(--sc-ai-primary);
+}
+
+.sc-ai-step-icon {
+  display: inline-flex;
+  flex: 0 0 18px;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--sc-ai-text-2);
+  background: var(--sc-ai-soft);
+  border-radius: 50%;
+}
+
+.sc-ai-step.is-success .sc-ai-step-icon {
+  color: var(--sc-ai-success-ink);
+  background: var(--sc-ai-success-soft);
+}
+
+.sc-ai-step.is-error .sc-ai-step-icon {
+  color: var(--sc-ai-danger-ink);
+  background: var(--sc-ai-danger-soft);
+}
+
+.sc-ai-step-title {
+  flex: 1 1 120px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--sc-ai-text);
+}
+
+.sc-ai-step-state {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-2);
+  background: var(--sc-ai-soft);
+  border-radius: 999px;
+}
+
+.sc-ai-step.is-success .sc-ai-step-state {
+  color: var(--sc-ai-success-ink);
+  background: var(--sc-ai-success-soft);
+}
+
+.sc-ai-step.is-error .sc-ai-step-state {
+  color: var(--sc-ai-danger-ink);
+  background: var(--sc-ai-danger-soft);
+}
+
+.sc-ai-step-duration {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-muted);
+  white-space: nowrap;
+}
+
+.sc-ai-step-name {
+  margin: 2px 0 0 26px;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-step-error {
+  max-height: 180px;
+  padding: 6px 8px;
+  margin-top: 6px;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--sc-ai-danger-ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--sc-ai-danger-soft);
+  border-left: 2px solid var(--sc-ai-danger);
+  border-radius: 4px;
+}
+
+.sc-ai-step-detail {
+  margin-top: 6px;
+  margin-left: 26px;
+}
+
+.sc-ai-step-detail > summary {
+  display: inline-block;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--sc-ai-text-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.sc-ai-step-detail > summary:hover {
+  color: var(--sc-ai-text);
+}
+
+.sc-ai-step-detail > summary:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.sc-ai-step-panels {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.sc-ai-step-panel-label {
+  margin-bottom: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-step-pre {
+  box-sizing: border-box;
+  max-width: 100%;
+  max-height: 200px;
+  padding: 8px 10px;
+  margin: 0;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--sc-ai-text-2);
+  white-space: pre;
+  tab-size: 2;
+  background: var(--sc-ai-code-bg);
+  border: 1px solid var(--sc-ai-border);
+  border-radius: 8px;
+  overscroll-behavior: contain;
+}
+
 .sc-ai-msg-actions {
   display: flex;
   gap: 6px;
   margin-top: 4px;
+  padding: 0 2px;
 }
 
 .sc-ai-copy {
-  padding: 0;
-  font-size: 11px;
-  color: #94a3b8;
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  padding: 2px 6px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--sc-ai-text-muted);
   cursor: pointer;
   background: transparent;
-  border: none;
+  border: 0;
+  border-radius: 6px;
 }
 
 .sc-ai-copy:hover {
-  color: #2563eb;
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-soft);
+}
+
+.sc-ai-copy:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 1px;
+}
+
+.sc-ai-back-bottom {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  z-index: 1;
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  height: 30px;
+  padding: 0 12px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--sc-ai-text-2);
+  white-space: nowrap;
+  cursor: pointer;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 999px;
+  box-shadow: var(--sc-ai-shadow-small);
+  transform: translateX(-50%);
+}
+
+.sc-ai-back-bottom:hover {
+  color: var(--sc-ai-text);
+  border-color: var(--sc-ai-primary);
+}
+
+.sc-ai-back-bottom:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
 }
 
 .sc-ai-composer {
   display: flex;
+  flex: 0 0 auto;
   gap: 8px;
   align-items: flex-end;
-  padding: 10px 14px 6px;
-  background: #fff;
-  border-top: 1px solid #edf1f7;
+  padding: 12px 16px 8px;
+  background: var(--sc-ai-bg);
+  border-top: 1px solid var(--sc-ai-border);
 }
 
 .sc-ai-input {
+  box-sizing: border-box;
   flex: 1;
-  min-height: 38px;
+  min-width: 0;
+  min-height: 40px;
   max-height: 132px;
-  padding: 9px 11px;
+  padding: 9px 12px;
   overflow-y: auto;
-  font-family: inherit;
+  font: inherit;
   font-size: 13.5px;
   line-height: 1.5;
-  color: #1e293b;
+  color: var(--sc-ai-text);
   resize: none;
   outline: none;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
-  transition: border-color 0.14s, box-shadow 0.14s;
+  background: var(--sc-ai-soft);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 12px;
+  transition:
+    border-color 0.14s ease,
+    box-shadow 0.14s ease,
+    background 0.14s ease;
+}
+
+.sc-ai-input::placeholder {
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-input:hover {
+  border-color: color-mix(in srgb, var(--sc-ai-primary) 42%, var(--sc-ai-border-strong));
 }
 
 .sc-ai-input:focus {
-  background: #fff;
-  border-color: #93b4fb;
-  box-shadow: 0 0 0 3px rgb(59 130 246 / 10%);
+  background: var(--sc-ai-bg);
+  border-color: var(--sc-ai-primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sc-ai-primary) 16%, transparent);
 }
 
 .sc-ai-send {
-  height: 38px;
+  flex: 0 0 auto;
+  height: 40px;
   padding: 0 18px;
+  font-family: inherit;
   font-size: 13px;
   font-weight: 600;
-  color: #fff;
+  color: var(--sc-ai-on-primary);
+  white-space: nowrap;
   cursor: pointer;
-  background: linear-gradient(135deg, #2563eb, #3b82f6);
-  border: none;
-  border-radius: 10px;
-  transition: opacity 0.14s;
+  background: var(--sc-ai-primary);
+  border: 1px solid transparent;
+  border-radius: 12px;
+  transition:
+    filter 0.14s ease,
+    background 0.14s ease;
 }
 
-.sc-ai-send.is-stop {
-  background: #64748b;
+.sc-ai-send:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+
+.sc-ai-send:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
 }
 
 .sc-ai-send:disabled {
@@ -1295,85 +3019,137 @@ onBeforeUnmount(() => {
   opacity: 0.45;
 }
 
+.sc-ai-send.is-stop {
+  color: var(--sc-ai-danger-ink);
+  background: var(--sc-ai-danger-soft);
+  border-color: color-mix(in srgb, var(--sc-ai-danger) 40%, var(--sc-ai-border));
+}
+
 .sc-ai-hint {
   display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 4px 12px;
   justify-content: space-between;
-  padding: 0 14px 8px;
-  font-size: 10.5px;
-  color: #94a3b8;
-  background: #fff;
+  padding: 0 16px 10px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--sc-ai-text-muted);
+  background: var(--sc-ai-bg);
 }
 
-@media (max-width: 720px) {
-  .sc-ai-assist-modal .el-dialog {
-    width: calc(100vw - 28px) !important;
-    margin-top: 4vh !important;
-  }
-
-  .sc-ai-side {
-    flex-basis: 150px;
-  }
-
-  .sc-ai-model-select {
-    width: 190px;
-  }
+.sc-ai-hint-busy {
+  color: var(--sc-ai-text-2);
 }
 
-@media (prefers-color-scheme: dark) {
-  .sc-ai-body,
-  .sc-ai-main,
-  .sc-ai-toolbar,
-  .sc-ai-composer,
-  .sc-ai-hint {
-    background: #111827;
-    border-color: #263244;
+.sc-ai-side-backdrop {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .sc-ai-side {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 3;
+    display: none;
+    flex-basis: auto;
+    width: min(300px, 86vw);
+    border-right: 1px solid var(--sc-ai-border);
+    box-shadow: 12px 0 32px rgb(0 0 0 / 20%);
   }
 
-  .sc-ai-side {
-    background: #0b1220;
-    border-color: #263244;
+  .sc-ai-side.is-mobile-open,
+  .sc-ai-side.is-collapsed.is-mobile-open {
+    display: flex;
+  }
+
+  .sc-ai-side-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    display: block;
+    background: var(--el-overlay-color-lighter);
+  }
+
+  .sc-ai-side-close {
+    display: inline-flex;
+  }
+
+  .sc-ai-toolbar {
+    gap: 8px;
+    padding: 8px 12px;
+  }
+
+  .sc-ai-toolbar-main {
+    flex-basis: 100%;
+  }
+
+  .sc-ai-toolbar-actions {
+    flex: 1 1 100%;
+    justify-content: space-between;
+    margin-left: 0;
+  }
+
+  .sc-ai-toolbar-main .sc-ai-model-select {
+    max-width: none;
+  }
+
+  .sc-ai-busy-note {
+    padding: 7px 12px;
   }
 
   .sc-ai-messages {
-    background: #0f172a;
+    padding: 16px 14px 12px;
   }
 
-  .sc-ai-head-title,
-  .sc-ai-msg,
-  .sc-ai-md h2,
-  .sc-ai-md h3,
-  .sc-ai-md h4 {
-    color: #e2e8f0;
+  .sc-ai-msg-wrap {
+    max-width: 92%;
   }
 
-  .sc-ai-msg {
-    background: #172133;
-    border-color: #253247;
+  .sc-ai-composer {
+    padding: 10px 12px 6px;
   }
 
-  .sc-ai-input {
-    color: #e2e8f0;
-    background: #1a2434;
-    border-color: #2c3b52;
+  .sc-ai-hint {
+    padding: 0 12px 8px;
   }
 
-  .sc-ai-conv-title {
-    color: #cbd5e1;
+  .sc-ai-head {
+    padding-right: 30px;
   }
 
-  .sc-ai-conv:hover {
-    background: #172133;
+  .sc-ai-head-sub {
+    display: none;
   }
 
-  .sc-ai-conv.active {
-    background: #1d2b45;
+  .sc-ai-fab {
+    right: 14px;
+    bottom: 18px;
+    height: 44px;
+    padding: 0 14px 0 6px;
   }
 
-  .sc-ai-tool-btn,
-  .sc-ai-suggest {
-    color: #cbd5e1;
-    background: #172133;
-    border-color: #2c3b52;
+  .sc-ai-fab-mark {
+    width: 30px;
+    height: 30px;
+  }
+}
+
+@media (max-width: 560px) {
+  .sc-ai-suggests {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sc-ai-fab,
+  .sc-ai-steps-chevron,
+  .sc-ai-spinner,
+  .sc-ai-typing-dots i,
+  .sc-ai-fab-busy-dot,
+  .sc-ai-head-busy-dot {
+    transition: none;
+    animation: none;
   }
 }
 </style>

@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import require_perm
-from app.models.ai import AiConfig, AiConversation, AiMessage, AiProvider, AiUsage
+from app.models.ai import AiConfig, AiConversation, AiMessage, AiProvider, AiRun, AiRunStep, AiUsage
 from app.models.user import User
 from app.utils.response import fail_response, success_response
 
@@ -596,6 +596,102 @@ def _ensure_conversation(
     return conv
 
 
+async def _agent_chat_stream(
+    body: Dict[str, Any],
+    db: Session,
+    current_user: User,
+):
+    """mode='agent'：只读工具调用闭环的 SSE 流（循环编排在 app.services.ai_agent）。"""
+    from app.services import ai_agent
+
+    cfg = _get_config(db)
+    provider = _pick_provider(db, body.get("providerId"))
+    if not provider:
+        return fail_response(message="还没有配置可用的服务商，请先到 AI 管理添加", code=4002)
+
+    model = body.get("model") or provider.model or cfg.model
+
+    # 已有会话以 DB 历史为准；新会话（或 conversationId 无效）才用客户端 history。
+    existing_conv = None
+    requested_conv_id = body.get("conversationId")
+    if requested_conv_id:
+        existing_conv = (
+            db.query(AiConversation)
+            .filter(
+                AiConversation.id == requested_conv_id,
+                AiConversation.user_id == current_user.id,
+            )
+            .first()
+        )
+    messages = _prepare_messages(db, cfg, current_user, body, existing_conv)
+    if not messages or messages[-1].get("role") != "user":
+        return fail_response(message="对话内容不能为空", code=4000)
+    # 取消的运行可能留下空 assistant 内容；空的历史消息不能传给上游。
+    messages = [
+        m
+        for m in messages
+        if m.get("role") == "system"
+        or (isinstance(m.get("content"), str) and m["content"].strip())
+    ]
+    if not messages or messages[-1].get("role") != "user":
+        return fail_response(message="对话内容不能为空", code=4000)
+    messages = ai_agent.append_agent_system_prompt(messages)
+
+    provider_snapshot = ai_agent.snapshot_provider(provider)
+    provider_id = provider.id
+    provider_name = provider.name
+    user_id = current_user.id
+
+    conv = _ensure_conversation(db, current_user, body, provider, model)
+    conv_id = conv.id
+
+    payload = _build_payload(cfg, provider, messages, body.get("overrides"), True)
+    payload["model"] = model
+    user_content = messages[-1]["content"]
+
+    async def event_generator():
+        started = time.time()
+        try:
+            async for event in ai_agent.run_agent_events(
+                user_id=user_id,
+                conversation_id=conv_id,
+                provider=provider_snapshot,
+                model=model,
+                messages=messages,
+                params=_chat_params(payload),
+                user_content=user_content,
+                provider_id=provider_id,
+                provider_name=provider_name,
+                started=started,
+            ):
+                yield ai_agent.sse_event(event)
+        except Exception as exc:  # noqa: BLE001
+            # run_agent_events 已负责收尾；这里兜底极端情况并保持 SSE 契约。
+            yield ai_agent.sse_event(
+                {
+                    "type": "error",
+                    "error": "Agent 执行失败："
+                    + ai_agent.safe_exception_text(exc, [provider_snapshot.api_key]),
+                    "conversationId": conv_id,
+                }
+            )
+            yield ai_agent.sse_event(
+                {
+                    "type": "done",
+                    "done": True,
+                    "conversationId": conv_id,
+                    "latencyMs": int((time.time() - started) * 1000),
+                    "usage": {},
+                }
+            )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @router.post("/chat", summary="AI 对话（非流式）", dependencies=[Depends(require_perm("ai.chat.view"))])
 async def chat(
     body: Dict[str, Any],
@@ -681,6 +777,12 @@ async def chat_stream(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    mode = str(body.get("mode") or "chat").strip().lower()
+    if mode not in ("chat", "agent"):
+        return fail_response(message="不支持的对话模式，仅支持 chat 或 agent", code=4000)
+    if mode == "agent":
+        return await _agent_chat_stream(body, db, current_user)
+
     cfg = _get_config(db)
     provider = _pick_provider(db, body.get("providerId"))
     if not provider:
@@ -724,7 +826,7 @@ async def chat_stream(
         except Exception as e:  # noqa: BLE001
             status = "error"
             error_msg = str(e)
-            yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'error': str(e), 'conversationId': conv_id}, ensure_ascii=False)}\n\n"
         finally:
             latency = int((time.time() - started) * 1000)
             reply = "".join(collected)
@@ -860,23 +962,66 @@ def get_conversation(
         .order_by(AiMessage.id)
         .all()
     )
+    runs = (
+        db.query(AiRun)
+        .filter(AiRun.conversation_id == conv.id)
+        .order_by(AiRun.id)
+        .all()
+    )
+    run_by_message = {r.assistant_message_id: r for r in runs if r.assistant_message_id}
+    steps_by_run: Dict[int, List[AiRunStep]] = {}
+    run_ids = [r.id for r in runs]
+    if run_ids:
+        all_steps = (
+            db.query(AiRunStep)
+            .filter(AiRunStep.run_id.in_(run_ids))
+            .order_by(AiRunStep.run_id, AiRunStep.seq, AiRunStep.id)
+            .all()
+        )
+        for step in all_steps:
+            steps_by_run.setdefault(step.run_id, []).append(step)
+
+    messages_out: List[Dict[str, Any]] = []
+    for m in msgs:
+        item: Dict[str, Any] = {
+            "id": m.id,
+            "role": m.role,
+            "content": m.content,
+            "tokens": m.tokens,
+            "createTime": m.create_time.strftime("%H:%M:%S")
+            if m.create_time
+            else None,
+        }
+        if m.role == "assistant":
+            run = run_by_message.get(m.id)
+            if run is not None:
+                item["steps"] = [
+                    {
+                        "id": s.id,
+                        "name": s.name,
+                        "title": s.title,
+                        "args": s.args if isinstance(s.args, dict) else {},
+                        "result": s.result if s.result is not None else "",
+                        "ok": bool(s.ok),
+                        "error": s.error,
+                        "durationMs": int(s.duration_ms or 0),
+                    }
+                    for s in steps_by_run.get(run.id, [])
+                ]
+                item["runStatus"] = run.status
+                # 错误原因在刷新后也要能看见（例如模型超时且没有正文）。
+                item["runError"] = (run.error or "")[:2000] or None
+            else:
+                item["steps"] = []
+                item["runStatus"] = None
+                item["runError"] = None
+        messages_out.append(item)
     return success_response(
         data={
             "id": conv.id,
             "title": conv.title,
             "model": conv.model,
-            "messages": [
-                {
-                    "id": m.id,
-                    "role": m.role,
-                    "content": m.content,
-                    "tokens": m.tokens,
-                    "createTime": m.create_time.strftime("%H:%M:%S")
-                    if m.create_time
-                    else None,
-                }
-                for m in msgs
-            ],
+            "messages": messages_out,
         }
     )
 
@@ -916,11 +1061,26 @@ def delete_conversation(
             AiConversation.id == conversation_id,
             AiConversation.user_id == current_user.id,
         )
+        .with_for_update()
         .first()
     )
     if not conv:
         return fail_response(message="会话不存在", code=4004)
-    db.query(AiMessage).filter(AiMessage.conversation_id == conv.id).delete()
+    active_run = (
+        db.query(AiRun.id)
+        .filter(AiRun.conversation_id == conv.id, AiRun.status == "running")
+        .first()
+    )
+    if active_run is not None:
+        # running run 还在写 step / 消息，删除会绕过每用户仅 1 个 run 的约束，
+        # 也会让旧生成器在已删行上继续执行。先拒绝；用户停止生成后即可删除。
+        db.rollback()
+        return fail_response(message="会话正在生成回复，请先停止生成后再删除", code=409)
+    run_ids = [row[0] for row in db.query(AiRun.id).filter(AiRun.conversation_id == conv.id).all()]
+    if run_ids:
+        db.query(AiRunStep).filter(AiRunStep.run_id.in_(run_ids)).delete(synchronize_session=False)
+    db.query(AiRun).filter(AiRun.conversation_id == conv.id).delete(synchronize_session=False)
+    db.query(AiMessage).filter(AiMessage.conversation_id == conv.id).delete(synchronize_session=False)
     db.delete(conv)
     db.commit()
     return success_response(message="已删除")
