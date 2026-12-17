@@ -53,7 +53,7 @@ def _tpl(name: str) -> dict:
 
 
 def parse_markdown(md: str) -> list[tuple[str, str]]:
-    """返回 [(kind, text)]，kind ∈ h1|h2|h3|li|p|code|table"""
+    """返回 [(kind, text)]，kind ∈ h1|h2|h3|li|p|code|table|img"""
     blocks: list[tuple[str, str]] = []
     lines = (md or "").replace("\r", "").split("\n")
     in_code = False
@@ -76,7 +76,10 @@ def parse_markdown(md: str) -> list[tuple[str, str]]:
         stripped = line.strip()
         if not stripped:
             continue
-        if re.match(r"^#{1,3}\s+", stripped):
+        img_m = re.match(r"^!\[([^\]]*)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)\s*$", stripped)
+        if img_m:
+            blocks.append(("img", (img_m.group(1) or "").strip() + "\n" + img_m.group(2).strip()))
+        elif re.match(r"^#{1,3}\s+", stripped):
             level = len(stripped) - len(stripped.lstrip("#"))
             blocks.append((f"h{level}", stripped.lstrip("#").strip()))
         elif re.match(r"^[-*+]\s+", stripped):
@@ -104,14 +107,39 @@ def _plain(text: str) -> str:
     return text.strip()
 
 
+def _resolve_image(url: str, images: dict | None) -> bytes | None:
+    """按完整 URL / 相对路径 / 文件名匹配图片字节。"""
+    if not images:
+        return None
+    url = (url or "").strip()
+    if not url:
+        return None
+    if url in images:
+        return images[url]
+    clean = url.split("?")[0].split("#")[0]
+    if clean in images:
+        return images[clean]
+    base = clean.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    for key, val in images.items():
+        kname = str(key).split("?")[0].split("#")[0].rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        if kname == base:
+            return val
+    return None
+
+
+def _img_parts(text: str) -> tuple[str, str]:
+    alt, _, url = (text or "").partition("\n")
+    return alt.strip(), url.strip()
+
+
 # ---------------------------------------------------------------- Word
 
 
-def render_docx(title: str, markdown: str, template: str = "simple") -> bytes:
+def render_docx(title: str, markdown: str, template: str = "simple", images: dict | None = None) -> bytes:
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml.ns import qn
-    from docx.shared import Pt, RGBColor
+    from docx.shared import Cm, Pt, RGBColor
 
     tpl = _tpl(template)
     doc = Document()
@@ -156,6 +184,25 @@ def render_docx(title: str, markdown: str, template: str = "simple") -> bytes:
             run.bold = True
             run.font.size = Pt(13 if kind == "h2" else 11.5)
             run.font.color.rgb = RGBColor(*tpl["docx_heading_rgb"])
+        elif kind == "img":
+            alt, url = _img_parts(text)
+            data = _resolve_image(url, images)
+            if data:
+                try:
+                    p = doc.add_paragraph()
+                    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    p.add_run().add_picture(io.BytesIO(data), width=Cm(15))
+                    if alt:
+                        cap = doc.add_paragraph()
+                        cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                        cr = cap.add_run(alt)
+                        cr.italic = True
+                        cr.font.size = Pt(9)
+                        cr.font.color.rgb = RGBColor(0x6B, 0x72, 0x80)
+                    continue
+                except Exception:  # noqa: BLE001
+                    pass
+            doc.add_paragraph("[图片] " + (alt or url))
         elif kind == "li":
             doc.add_paragraph(_plain(text), style="List Bullet")
         elif kind == "table":
@@ -231,6 +278,10 @@ def render_pptx(title: str, markdown: str, template: str = "simple") -> bytes:
                 cur_items.append(plain[:110] + "…")
         elif kind == "table":
             cur_items.append(" | ".join(text.split("|")))
+        elif kind == "img":
+            alt, _url = _img_parts(text)
+            if alt:
+                cur_items.append("[图片] " + alt)
     if cur_title or cur_items:
         slides.append((cur_title or title, cur_items))
 
@@ -262,13 +313,14 @@ def render_pptx(title: str, markdown: str, template: str = "simple") -> bytes:
 # ---------------------------------------------------------------- PDF
 
 
-def render_pdf(title: str, markdown: str, template: str = "simple") -> bytes:
+def render_pdf(title: str, markdown: str, template: str = "simple", images: dict | None = None) -> bytes:
     from reportlab.lib.enums import TA_CENTER
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import mm
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+    from reportlab.platypus import Image as RLImage
     from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer
 
     tpl = _tpl(template)
@@ -314,6 +366,27 @@ def render_pdf(title: str, markdown: str, template: str = "simple") -> bytes:
             story.append(Paragraph(_escape(" | ".join(text.split("|"))), styles["p"]))
         elif kind == "code":
             story.append(Paragraph(_escape(text).replace("\n", "<br/>"), styles["p"]))
+        elif kind == "img":
+            alt, url = _img_parts(text)
+            data = _resolve_image(url, images)
+            added = False
+            if data:
+                try:
+                    from PIL import Image as PILImage
+
+                    with PILImage.open(io.BytesIO(data)) as im:
+                        iw, ih = im.size
+                    max_w = 160 * mm
+                    w = min(max_w, float(iw))
+                    h = float(ih) * (w / float(iw)) if iw else w
+                    story.append(RLImage(io.BytesIO(data), width=w, height=h))
+                    added = True
+                except Exception:  # noqa: BLE001
+                    added = False
+            if alt:
+                story.append(Paragraph(_escape(alt), styles["sub"]))
+            if not added:
+                story.append(Paragraph(_escape("[图片] " + (alt or url)), styles["p"]))
         else:
             story.append(Paragraph(plain, styles["p"]))
 

@@ -39,6 +39,14 @@ from app.core.perms import require_perm
 from app.models.biz import BizPptDoc, BizPptTemplate
 from app.models.user import User
 from app.utils.response import fail_response, success_response
+from app.core.report_files import (
+    collect_outbox_media,
+    format_instruction,
+    render_fallback_file,
+    safe_file_name,
+    save_report_file,
+    wait_outbox_artifact,
+)
 
 router = APIRouter()
 
@@ -1363,7 +1371,10 @@ async def _wait_text(outbox: str, timeout: int = 2700) -> Optional[str]:
         except OSError:
             files = []
         if files:
-            files.sort(key=lambda f: os.path.getmtime(os.path.join(outbox, f)), reverse=True)
+            files.sort(
+                key=lambda f: (f.lower() == "report.md", os.path.getmtime(os.path.join(outbox, f))),
+                reverse=True,
+            )
             path = os.path.join(outbox, files[0])
             size = os.path.getsize(path)
             if size > 200 and size == last:
@@ -1382,6 +1393,8 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
     t = TASKS[tid]
     try:
         expert = body.get("expertId") or DEFAULT_EXPERT
+        fmt = (body.get("format") or "md").lower()
+        t["format"] = fmt
         t["start"] = time.time()
         _step(tid, "连接 octop", "ok", OCTOP_URL)
         agent = ensure_agent(expert)
@@ -1399,7 +1412,7 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
             except OSError:
                 pass
         for f in os.listdir(outbox):
-            if f.lower().endswith((".md", ".txt", ".markdown")):
+            if f.lower().endswith((".md", ".txt", ".markdown", ".docx", ".pdf", ".pptx")):
                 try:
                     os.remove(os.path.join(outbox, f))
                 except OSError:
@@ -1464,7 +1477,7 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
                 "\n你已接入 self-controlled MCP 服务（工具：project_overview / list_tables / describe_table / "
                 "list_datasets / preview_dataset / report_history / query_readonly / api_routes），"
                 "需要明细数据请直接调用 MCP 工具查询真实数据库。"
-                "\n交付：Markdown 全文写到 outbox/report.md。"
+                "\n交付：把报告正文写入 outbox/report.md（Markdown，供系统预览）。"
             )
         else:
             prompt = (
@@ -1478,6 +1491,8 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
         if _tpl_note2 and _tpl_note2 not in prompt:
             prompt += _tpl_note2
         prompt = prompt.replace("{period}", _period_txt).replace("{template}", _tpl_name2)
+        # 运行时格式约束：覆盖提示词库里的「输出纯 Markdown」等冲突要求
+        prompt += format_instruction(fmt, "octop")
         t["prompt"] = prompt
         io.open(os.path.join(inbox, "task.md"), "w", encoding="utf-8").write(prompt)
 
@@ -1540,13 +1555,52 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
         if not text:
             _finish(tid, ok=False, error="专家追问 3 轮并重连重问后仍未产出报告文件")
             return
+        # 1) 图片素材落到 /uploads/report-media/{tid}/，并把 Markdown 里的相对引用改写为可访问 URL
+        md2, media = collect_outbox_media(tid, outbox, text)
+        title_txt = (t.get("title") or "octop 文字报告").strip() or "octop 文字报告"
+        file_info = None
+        if fmt in ("docx", "pdf"):
+            started = float(t.get("start") or 0)
+            artifact = wait_outbox_artifact(outbox, fmt, started_at=started, timeout=180)
+            if artifact:
+                try:
+                    with open(artifact, "rb") as _fh:
+                        _fdata = _fh.read()
+                    file_info = save_report_file(tid, _fdata, fmt)
+                    _step(
+                        tid,
+                        "取回专家产物",
+                        "ok",
+                        f"{os.path.basename(artifact)} · {max(1, len(_fdata) // 1024)} KB（图表已嵌入）",
+                    )
+                except Exception as _ae:  # noqa: BLE001
+                    _step(tid, "取回专家产物", "warn", f"{type(_ae).__name__}: {str(_ae)[:160]}")
+                    file_info = None
+            if not file_info:
+                try:
+                    _fdata = render_fallback_file(
+                        fmt, title_txt, md2, template=(body.get("template") or "simple"), images=media
+                    )
+                    file_info = save_report_file(tid, _fdata, fmt)
+                    _step(
+                        tid,
+                        "生成文件",
+                        "ok",
+                        f"专家未落盘 {fmt.upper()}，已由系统转换 · {max(1, len(_fdata) // 1024)} KB",
+                    )
+                except Exception as _fe:  # noqa: BLE001
+                    _step(tid, "生成文件", "warn", f"{type(_fe).__name__}: {str(_fe)[:160]}，本次仅保留 Markdown")
+                    file_info = None
+
+        file_name = safe_file_name(title_txt, fmt) if file_info else ""
         doc_id = None
         try:
             _db = SessionLocal()
             _doc = BizPptDoc(
-                name=(t.get("title") or "octop 文字报告")[:180],
-                doc_type="md",
-                content=text,
+                name=title_txt[:180],
+                doc_type=(fmt if file_info and fmt in ("docx", "pdf") else "md"),
+                content=md2,
+                file_url=(file_info or {}).get("fileUrl"),
                 source="octop",
                 task_id=tid,
                 username=body.get("username") or "admin",
@@ -1557,11 +1611,22 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
             _db.close()
             t["docId"] = doc_id
             t["kind"] = "report"
-            _step(tid, "入库", "ok", f"我的文档 #{doc_id} · {len(text)} 字")
+            _step(tid, "入库", "ok", f"我的文档 #{doc_id} · {len(md2)} 字")
         except Exception:  # noqa: BLE001
             pass
-        t["output"] = {"markdown": text, "docId": doc_id}
-        _step(tid, "完成", "ok", f"{len(text)} 字")
+        t["format"] = fmt
+        t["fileName"] = file_name
+        t["filePath"] = (file_info or {}).get("filePath", "")
+        t["downloadUrl"] = (file_info or {}).get("downloadUrl", "")
+        t["output"] = {
+            "markdown": md2,
+            "docId": doc_id,
+            "format": fmt,
+            "fileName": file_name,
+            "downloadUrl": (file_info or {}).get("downloadUrl", ""),
+            "fileUrl": (file_info or {}).get("fileUrl", ""),
+        }
+        _step(tid, "完成", "ok", f"{len(md2)} 字" + (" · 文件已生成" if file_info else ""))
         _finish(tid, ok=True)
     except Exception as exc:  # noqa: BLE001
         _finish(tid, ok=False, error=f"{type(exc).__name__}: {exc}"[:300])
@@ -1595,7 +1660,10 @@ def _wait_text_sync(outbox: str) -> Optional[str]:
         return None
     if not files:
         return None
-    files.sort(key=lambda f: os.path.getmtime(os.path.join(outbox, f)), reverse=True)
+    files.sort(
+        key=lambda f: (f.lower() == "report.md", os.path.getmtime(os.path.join(outbox, f))),
+        reverse=True,
+    )
     return io.open(os.path.join(outbox, files[0]), encoding="utf-8", errors="replace").read()
 
 

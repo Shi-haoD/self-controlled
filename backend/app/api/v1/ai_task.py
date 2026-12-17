@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import FileResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -35,6 +36,7 @@ from app.models.biz import BizAiTask, BizDaily, BizLedger, BizPlan
 from app.models.user import User
 from app.utils.record_scope import work_record_clause
 from app.utils.response import fail_response, success_response
+from app.core.report_files import format_instruction, render_fallback_file, safe_file_name, save_report_file
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +104,7 @@ DEFAULT_PROMPTS: Dict[str, str] = {
         "`## 能力成长`（技术、协作、项目管理三方面，各 1-2 句，要有事实支撑）、"
         "`## 不足与改进`（诚实、具体、可执行）、`## 下一步规划`（3 条，与部门目标对齐）。\n"
         "3. 语气正式但平实，站在「我做了什么、带来什么价值」的角度，不夸大。\n"
-        "4. 输出纯 Markdown，适合直接打印成 PDF。"
+        "4. 正文用 Markdown 撰写；最终交付格式（Word / PDF / Markdown）以任务末尾的【输出格式】为准。"
     ),
     "wecom": (
         "你是企业微信周报助手。把给定的工作数据改写成可以直接粘贴到企业微信的周报。\n"
@@ -532,6 +534,9 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
                 "ok",
                 "已按提示词要求剔除：" + "、".join(_names) + "（模型不会再看到这部分数据）",
             )
+        fmt = (body.get("format") or "md").lower()
+        # 输出格式约束必须在提示词库/自定义内容之后追加，且优先级最高（DB 提示词可能写着「输出纯 Markdown」）
+        prompt += format_instruction(fmt, "local")
         _KIND_LABEL = {"weekly": "周报", "monthly": "月报", "yearly": "年终总结", "shuzhi": "述职报告", "述职": "述职报告"}
         _period0 = (digest.get("period") or "").strip()
         _finish(
@@ -618,16 +623,32 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
             )
 
         _step(tid, "排版整理", "ok", "Markdown 已清理")
-        fmt = (body.get("format") or "md").lower()
         doc_id = None
+        file_info = None
+        report_title = (body.get("title") or f"{_KIND_LABEL.get(kind, '报告')} {_period0}").strip() or "AI 报告"
+        if fmt in ("docx", "pdf"):
+            try:
+                _data = render_fallback_file(
+                    fmt, report_title, markdown, template=(body.get("template") or "simple")
+                )
+                file_info = save_report_file(tid, _data, fmt)
+                _step(
+                    tid,
+                    "生成文件",
+                    "ok",
+                    f"已生成真实 {fmt.upper()} 文件（{max(1, len(_data) // 1024)} KB），可直接下载 / 在「我的文档」查看",
+                )
+            except Exception as _fe:  # noqa: BLE001
+                logger.warning("报告文件生成失败：%s", _fe)
+                _step(tid, "生成文件", "warn", f"{_fe.__class__.__name__}: {str(_fe)[:160]}，本次仅保留 Markdown")
         try:
             from app.models.biz import BizPptDoc as _BizDoc
 
-            _kind = str(body.get("kind") or body.get("reportKind") or "report")
             _doc = _BizDoc(
-                name=(body.get("title") or f"{_kind} 报告 {body.get('start') or ''} {body.get('end') or ''}").strip()[:180],
-                doc_type="md",
+                name=report_title[:180],
+                doc_type=(fmt if fmt in ("docx", "pdf") else "md"),
                 content=markdown,
+                file_url=(file_info or {}).get("fileUrl"),
                 source="ai",
                 task_id=tid,
                 username=username or "admin",
@@ -638,7 +659,7 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
             _step(tid, "入库", "ok", f"我的文档 #{doc_id}")
         except Exception:  # noqa: BLE001
             db.rollback()
-        _step(tid, "完成", "ok", f"格式：{fmt}")
+        _step(tid, "完成", "ok", f"格式：{fmt}" + (" · 文件已生成" if file_info else ""))
         _finish(
             tid,
             status="done",
@@ -646,6 +667,9 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
             aiUsed=used_ai,
             format=fmt,
             docId=doc_id,
+            fileName=(safe_file_name(report_title, fmt) if file_info else ""),
+            filePath=(file_info or {}).get("filePath", ""),
+            downloadUrl=(file_info or {}).get("downloadUrl", ""),
         )
     except Exception as e:  # noqa: BLE001
         _step(tid, "生成失败", "error", f"{e.__class__.__name__}: {str(e)[:200]}")
@@ -2505,7 +2529,7 @@ async def task_get(tid: str, current_user: User = Depends(get_current_user)):
                         "output": {
                             "fileName": row.output_file_name or "",
                             "pageCount": row.page_count or 0,
-                            "downloadUrl": ("/api/v1/ppt/gen/" + tid + "/file") if row.output_file_path else "",
+                            "downloadUrl": ("/api/v1/report/file/" + tid) if row.output_file_path else "",
                             "docId": None,
                         },
                     }
@@ -2541,11 +2565,68 @@ async def task_get(tid: str, current_user: User = Depends(get_current_user)):
             "output": {
                 "fileName": t.get("fileName") or "",
                 "pageCount": t.get("pageCount") or 0,
-                "downloadUrl": ("/api/v1/ppt/gen/" + tid + "/file") if t.get("filePath") else "",
+                "downloadUrl": t.get("downloadUrl") or (("/api/v1/ppt/gen/" + tid + "/file") if t.get("filePath") else ""),
                 "docId": t.get("docId"),
             },
         }
     )
+
+
+@router.get("/report/file/{tid}", summary="下载 AI 报告文件（Word / PDF / PPT）")
+async def report_file(
+    tid: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """报告页下载：按任务归属校验，返回真实文件（docx/pdf），文件名友好。"""
+    if not re.match(r"^[A-Za-z0-9_-]{6,64}$", tid or ""):
+        return fail_response(message="非法的任务 ID", code=4004)
+    is_admin = (current_user.username or "") == "admin"
+    path = ""
+    file_name = ""
+    t = AI_TASKS.get(tid)
+    if t:
+        if t.get("user_id") and not is_admin and t.get("user_id") != current_user.id:
+            return fail_response(message="无权下载该报告", code=4003)
+        path = t.get("filePath") or ""
+        file_name = t.get("fileName") or ""
+    if not path or not os.path.isfile(path):
+        row = db.query(BizAiTask).filter(BizAiTask.task_id == tid).first()
+        if row is not None:
+            if row.user_id and not is_admin and row.user_id != current_user.id:
+                return fail_response(message="无权下载该报告", code=4003)
+            path = row.output_file_path or ""
+            file_name = file_name or row.output_file_name or ""
+    if not path or not os.path.isfile(path):
+        from app.models.biz import BizPptDoc as _BizDoc
+
+        doc = db.query(_BizDoc).filter(_BizDoc.task_id == tid).first()
+        if doc is not None:
+            owner = (doc.username or username_of(current_user)).strip()
+            if not is_admin and owner and owner != username_of(current_user):
+                return fail_response(message="无权下载该报告", code=4003)
+            rel = (doc.file_url or "").strip()
+            if rel.startswith("/uploads/"):
+                path = os.path.join(
+                    os.environ.get("UPLOAD_DIR", "/app/uploads"), rel[len("/uploads/") :]
+                )
+            file_name = file_name or f"{doc.name or 'AI 报告'}.{str(doc.doc_type or 'docx').lower()}"
+    if not path or not os.path.isfile(path):
+        return fail_response(message="文件不存在或已过期", code=4004)
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    media = {
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "pdf": "application/pdf",
+        "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "md": "text/markdown; charset=utf-8",
+    }.get(ext, "application/octet-stream")
+    if not file_name:
+        file_name = os.path.basename(path)
+    return FileResponse(path, media_type=media, filename=file_name)
+
+
+def username_of(user: User) -> str:
+    return (user.username or "").strip()
 
 
 @router.get(

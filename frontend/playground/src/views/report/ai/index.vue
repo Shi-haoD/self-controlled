@@ -360,6 +360,38 @@ async function exportText(f: 'docx' | 'pdf' | 'pptx', text: string, title: strin
   }
 }
 
+/** 服务端已生成真实文件：直接下载，不再用前端 Markdown 重复导出 */
+async function downloadReportFile(d: any): Promise<boolean> {
+  const out = d?.output || d || {};
+  const url = out.downloadUrl || d?.downloadUrl || '';
+  if (!url) return false;
+  const name = out.fileName || d?.fileName || ('AI 报告.' + (out.format || d?.format || 'docx'));
+  try {
+    await pptApi.genDownload(url, name);
+    message.success('已下载 ' + name);
+    return true;
+  } catch (e: any) {
+    message.error(e?.message || '下载失败');
+    return false;
+  }
+}
+
+/** 下载当前预览格式；若当前格式不是服务端已生成的格式，则按 Markdown 重新导出 */
+async function downloadCurrent() {
+  const r: any = result.value;
+  if (!r) return;
+  const fmt = previewFmt.value;
+  if (fmt === 'md') {
+    downloadMd();
+    return;
+  }
+  if (r.downloadUrl && String(r.format || '').toLowerCase() === fmt) {
+    await downloadReportFile(r);
+    return;
+  }
+  await exportText(fmt as any, r.markdown || '', (r.title || typeLabel.value + '报告') + ' ' + (r.period || ''));
+}
+
 async function copyWeekly() {
   try {
     await navigator.clipboard.writeText(weeklyText.value);
@@ -672,8 +704,12 @@ async function openHistory(it: any) {
           aiUsed: true,
           taskId: tid,
           fromHistory: true,
+          format: out.format || d?.format || 'md',
+          downloadUrl: out.downloadUrl || d?.downloadUrl || '',
+          fileName: out.fileName || d?.fileName || '',
         } as any;
         editMd.value = md;
+        previewFmt.value = (out.format || d?.format || 'md') as any;
         rightTab.value = 'result';
         if (!md) message.warning('这条记录没有保存正文（旧数据），只能看执行过程');
       } else {
@@ -710,8 +746,12 @@ async function openHistory(it: any) {
         aiUsed: !!d?.aiUsed,
         taskId: it.taskId,
         fromHistory: true,
+        format: d?.format || 'md',
+        downloadUrl: d?.output?.downloadUrl || '',
+        fileName: d?.output?.fileName || '',
       };
       editMd.value = d?.content || '';
+      previewFmt.value = (d?.format || 'md') as any;
       steps.value = d?.steps || [];
     }
     histDetail.value = { ...it, ...d, promptSource: d?.promptSource || it.promptSource || '' };
@@ -872,13 +912,20 @@ async function generate() {
           markdown: d.content,
           aiUsed: d.aiUsed,
           digest: d.digest || d.brief || {},
+          format: d.format || format.value,
+          downloadUrl: d.output?.downloadUrl || '',
+          fileName: d.output?.fileName || '',
         };
         editMd.value = d.content || '';
-        previewFmt.value = format.value;
+        previewFmt.value = (d.format || format.value) as any;
         rightTab.value = 'result';
         message.success(d.aiUsed ? 'AI 已生成' : 'AI 不可用，已用数据模板生成');
-        if (format.value !== 'md' && d.content) {
-          void exportText(format.value, d.content, `${typeLabel.value}报告 ${d.period || ''}`);
+        if (format.value !== 'md') {
+          if (d.output?.downloadUrl) {
+            void downloadReportFile(d);
+          } else {
+            message.warning('文件生成失败，可在下方重新导出');
+          }
         }
       },
       (m) => message.error(m),
@@ -983,7 +1030,7 @@ const pptOpen = ref(false);
 const engine = ref<'local' | 'octop'>('local');
 const octopKind = ref<'ppt' | 'report'>('ppt');
 const pptYear = ref<number>(new Date().getFullYear());
-const pptDatasets = ref<string[]>(['daily_by_project', 'daily_by_month', 'ledger']);
+const pptDatasets = ref<string[]>(['daily_by_project', 'daily_by_month', 'ledger', 'plan', 'issue', 'daily_by_type', 'study']);
 const pptExpert = ref('drcnet-report');
 const octopModel = ref('');
 const octopModels = ref<any[]>([]);
@@ -1140,14 +1187,21 @@ async function pollPpt() {
             markdown: md,
             aiUsed: true,
             digest: {},
+            format: out.format || format.value,
+            downloadUrl: out.downloadUrl || '',
+            fileName: out.fileName || '',
           };
           editMd.value = md;
-          previewFmt.value = format.value;
+          previewFmt.value = (out.format || format.value) as any;
           pptOpen.value = false;
           rightTab.value = 'result';
           message.success('专家已生成报告');
           if (format.value !== 'md') {
-            void exportText(format.value as any, md, `${typeLabel.value}报告 ${start.value} ~ ${end.value}`);
+            if (out.downloadUrl) {
+              void downloadReportFile(d);
+            } else {
+              message.warning('专家未产出该格式文件，可在下方重新导出');
+            }
           }
           return;
         }
@@ -1925,7 +1979,7 @@ onMounted(async () => {
           <!-- Word / PPT / PDF：浏览器无法内嵌，给下载 + 大纲 -->
           <div v-if="previewFmt !== 'md'" class="mb-3 rounded bg-blue-50 px-3 py-2 text-xs text-blue-700 dark:bg-blue-900/20">
             已按 {{ previewFmt.toUpperCase() }} 生成，点右侧「打印 / 导出 PDF」或下方按钮下载；下方是它的内容大纲（可编辑）。
-            <button class="ml-2 underline" @click="exportText(previewFmt as any, result.markdown, `${result.title || '报告'} ${result.period}`)">
+            <button class="ml-2 underline" @click="downloadCurrent()">
               下载 {{ previewFmt.toUpperCase() }}
             </button>
           </div>
