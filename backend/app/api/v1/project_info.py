@@ -15,6 +15,7 @@ from app.core.perms import require_perm
 from app.models.biz import (
     BizBug,
     BizDaily,
+    BizIssue,
     BizLedger,
     BizPlan,
     BizProject,
@@ -55,6 +56,54 @@ def _ids(v: Optional[str]) -> List[int]:
     except Exception:  # noqa: BLE001
         return []
 
+
+
+def _clean_architecture(items: Any) -> List[Dict[str, str]]:
+    """清洗前端传来的项目架构字段：[{label, value}]"""
+    out: List[Dict[str, str]] = []
+    if not isinstance(items, list):
+        return out
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        label = str(it.get("label") or "").strip()[:60]
+        value = str(it.get("value") or "").strip()
+        if label or value:
+            out.append({"label": label, "value": value[:4000]})
+        if len(out) >= 80:
+            break
+    return out
+
+
+def _architecture(info: "BizProjectInfo | None") -> List[Dict[str, str]]:
+    """读取项目架构；旧数据没有 architecture 时，把 node/nginx 旧字段迁移成两项。"""
+    items = _clean_architecture(_parse(info.architecture if info else None))
+    if items:
+        return items
+    legacy: List[Dict[str, str]] = []
+    if info and (info.node_version or "").strip():
+        legacy.append({"label": "Node 版本", "value": info.node_version.strip()})
+    if info and (info.nginx_conf or "").strip():
+        legacy.append({"label": "Nginx 地址", "value": info.nginx_conf.strip()})
+    return legacy
+
+
+def _arch_value(items: List[Dict[str, str]], label: str) -> str:
+    for it in items:
+        if it.get("label") == label:
+            return it.get("value") or ""
+    return ""
+
+
+def _update_arch_value(items: List[Dict[str, str]], label: str, value: str) -> List[Dict[str, str]]:
+    found = False
+    for it in items:
+        if it.get("label") == label:
+            it["value"] = value
+            found = True
+    if not found and value:
+        items.append({"label": label, "value": value})
+    return [it for it in items if it.get("label") != label or (it.get("value") or "").strip()]
 
 def _parse(v: Optional[str]) -> List[Dict[str, Any]]:
     if not v:
@@ -144,6 +193,7 @@ def list_info(
         if keyword and keyword.lower() not in (p.name or "").lower():
             continue
         info = infos.get(p.id)
+        arch = _architecture(info)
         out.append(
             {
                 "id": info.id if info else None,
@@ -156,8 +206,11 @@ def list_info(
                 "localFile": (info.local_file if info else None) or "",
                 "onlineUrl": (info.online_url if info else None) or p.online_url or "",
                 "svnUrl": (info.svn_url if info else None) or "",
-                "nginxConf": (info.nginx_conf if info else None) or "",
-                "nodeVersion": (info.node_version if info else None) or "",
+                "nginxConf": _arch_value(arch, "Nginx 地址")
+                or ((info.nginx_conf if info else None) or ""),
+                "nodeVersion": _arch_value(arch, "Node 版本")
+                or ((info.node_version if info else None) or ""),
+                "architecture": arch,
                 "remark": (info.remark if info else None) or "",
                 "attachments": _parse(info.attachments if info else None),
                 "status": p.status,
@@ -212,6 +265,30 @@ def save_info(
         row = BizProjectInfo(project_id=pid)
         db.add(row)
 
+    # 项目改名：同步所有按项目名称关联的表，避免工时/缺陷/台账统计对不上
+    old_name = project.name
+    if "projectName" in body:
+        new_name = (body.get("projectName") or "").strip()
+        if not new_name:
+            return fail_response(message="项目名称不能为空", code=4000)
+        if new_name != old_name:
+            dup = (
+                db.query(BizProject)
+                .filter(BizProject.name == new_name, BizProject.id != project.id)
+                .first()
+            )
+            if dup:
+                return fail_response(message="项目名称已存在，请换一个名称", code=4000)
+            project.name = new_name
+            for model, col in (
+                (BizDaily, BizDaily.project),
+                (BizLedger, BizLedger.project),
+                (BizBug, BizBug.project_name),
+                (BizIssue, BizIssue.project),
+                (BizProjectInfo, BizProjectInfo.project_name),
+            ):
+                db.query(model).filter(col == old_name).update({col: new_name}, synchronize_session=False)
+
     row.project_name = project.name
     for key, col in (
         ("localFile", "local_file"),
@@ -223,6 +300,19 @@ def save_info(
     ):
         if key in body:
             setattr(row, col, (body[key] or None))
+    if "architecture" in body:
+        row.architecture = json.dumps(_clean_architecture(body.get("architecture")), ensure_ascii=False)
+        # 架构是唯一数据源：清掉旧字段，避免清空架构后又从旧列回退显示
+        row.node_version = None
+        row.nginx_conf = None
+    elif "nodeVersion" in body or "nginxConf" in body:
+        # 兼容旧客户端：把 node / nginx 并入架构字段
+        items = _architecture(row)
+        if "nodeVersion" in body:
+            items = _update_arch_value(items, "Node 版本", str(body.get("nodeVersion") or "").strip())
+        if "nginxConf" in body:
+            items = _update_arch_value(items, "Nginx 地址", str(body.get("nginxConf") or "").strip())
+        row.architecture = json.dumps(items, ensure_ascii=False)
     if "attachments" in body:
         row.attachments = json.dumps(body["attachments"], ensure_ascii=False)
 
@@ -257,6 +347,7 @@ def project_detail(
     if not p:
         return fail_response(message="项目不存在", code=4004)
     info = db.query(BizProjectInfo).filter(BizProjectInfo.project_id == project_id).first()
+    arch = _architecture(info)
 
     days = (
         db.query(BizDaily)
@@ -302,8 +393,11 @@ def project_detail(
                 "localFile": info.local_file if info else "",
                 "onlineUrl": (info.online_url if info else "") or p.online_url or "",
                 "svnUrl": info.svn_url if info else "",
-                "nginxConf": info.nginx_conf if info else "",
-                "nodeVersion": info.node_version if info else "",
+                "nginxConf": _arch_value(arch, "Nginx 地址")
+                or ((info.nginx_conf if info else None) or ""),
+                "nodeVersion": _arch_value(arch, "Node 版本")
+                or ((info.node_version if info else None) or ""),
+                "architecture": arch,
                 "remark": info.remark if info else "",
                 "attachments": _parse(info.attachments if info else None),
             },

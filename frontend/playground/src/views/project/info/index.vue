@@ -2,6 +2,7 @@
 /**
  * 项目管理 · 项目信息知识库（个人维护）
  * 铺满宽度、可拖拽排序、可改紧急度/项目状态
+ * 项目架构支持自定义字段，可在表格行内或编辑弹窗中修改
  */
 import { computed, onMounted, reactive, ref } from 'vue';
 
@@ -11,14 +12,88 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 
 import { requestClient } from '#/api/request';
 
+type ArchItem = { label: string; value: string };
+
 const accessStore = useAccessStore();
 const apiBase = (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
+
+const ARCH_PRESETS = [
+  'Node 版本',
+  'Vue 版本',
+  'Spring Boot',
+  '数据库',
+  'Redis',
+  'Nginx 地址',
+  '后端地址',
+  '部署目录',
+];
+
+function cloneArch(list: any): ArchItem[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((x) => x && typeof x === 'object')
+    .map((x) => ({ label: String(x.label || ''), value: String(x.value || '') }));
+}
+
+function cleanArch(list: ArchItem[]): ArchItem[] {
+  return (list || [])
+    .map((x) => ({ label: (x.label || '').trim(), value: (x.value || '').trim() }))
+    .filter((x) => x.label || x.value);
+}
+
+function addArchField(list: ArchItem[]) {
+  list.push({ label: '', value: '' });
+}
+
+function normalizeRow(row: any) {
+  let arch = cloneArch(row.architecture);
+  // 兼容尚未升级的后端：旧 node / nginx 字段仍能显示出来
+  if (!arch.length) {
+    if (row.nodeVersion) arch.push({ label: 'Node 版本', value: row.nodeVersion });
+    if (row.nginxConf) arch.push({ label: 'Nginx 地址', value: row.nginxConf });
+  }
+  return { ...row, architecture: arch };
+}
 
 const loading = ref(false);
 const rows = ref<any[]>([]);
 const keyword = ref('');
 const saving = ref(false);
 const uploading = ref(false);
+
+/* ---------------- 项目架构行内编辑 ---------------- */
+const archEditId = ref<number | null>(null);
+const archDraft = ref<ArchItem[]>([]);
+const archSaving = ref(false);
+
+function startArchEdit(row: any) {
+  archEditId.value = row.projectId;
+  archDraft.value = cloneArch(row.architecture);
+  if (!archDraft.value.length) addArchField(archDraft.value);
+}
+
+function cancelArchEdit() {
+  archEditId.value = null;
+  archDraft.value = [];
+}
+
+async function saveInlineArch(row: any) {
+  const items = cleanArch(cloneArch(archDraft.value));
+  if (items.some((i) => !i.label)) return ElMessage.warning('请填写项目架构的字段名');
+  if (items.some((i) => !i.value)) return ElMessage.warning('请填写项目架构的字段内容');
+  archSaving.value = true;
+  try {
+    await requestClient.post('/project/info', { projectId: row.projectId, architecture: items });
+    row.architecture = items;
+    archEditId.value = null;
+    archDraft.value = [];
+    ElMessage.success('项目架构已保存');
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || '项目架构保存失败');
+  } finally {
+    archSaving.value = false;
+  }
+}
 
 const dialog = ref(false);
 const form = reactive<any>({
@@ -27,13 +102,20 @@ const form = reactive<any>({
   localFile: '',
   onlineUrl: '',
   svnUrl: '',
-  nginxConf: '',
-  nodeVersion: '',
   remark: '',
+  architecture: [] as ArchItem[],
   attachments: [],
   ownerIds: [],
   deptIds: [],
 });
+
+function addArchPreset(label: string) {
+  if (form.architecture.some((x: ArchItem) => (x.label || '').trim() === label)) {
+    ElMessage.info('已经添加过「' + label + '」');
+    return;
+  }
+  form.architecture.push({ label, value: '' });
+}
 
 const createDialog = ref(false);
 
@@ -71,11 +153,14 @@ const filtered = computed(() =>
   rows.value.filter((r) => {
     if (!keyword.value) return true;
     const k = keyword.value.toLowerCase();
-    return (
-      (r.projectName || '').toLowerCase().includes(k) ||
-      (r.localFile || '').toLowerCase().includes(k) ||
-      (r.onlineUrl || '').toLowerCase().includes(k)
-    );
+    const archText = (r.architecture || [])
+      .map((a: ArchItem) => (a.label || '') + ' ' + (a.value || ''))
+      .join(' ');
+    const haystack = [r.projectName, r.localFile, r.onlineUrl, r.svnUrl, r.remark, archText]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(k);
   }),
 );
 
@@ -86,7 +171,7 @@ async function load() {
   loading.value = true;
   try {
     const res: any = await requestClient.get('/project/info');
-    rows.value = res || [];
+    rows.value = (res || []).map(normalizeRow);
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.message || '加载失败（需要 project.detail.view 权限）');
   } finally {
@@ -214,7 +299,7 @@ async function confirmCreate() {
   if (!hit) return ElMessage.warning('请选择一个项目');
   try {
     await requestClient.post('/project/info', { projectId: hit.id, projectName: hit.name, attachments: [] });
-    ElMessage.success(`已为「${hit.name}」新增信息`);
+    ElMessage.success('已为「' + hit.name + '」新增信息');
     createDialog.value = false;
     await load();
   } catch (e: any) {
@@ -223,15 +308,15 @@ async function confirmCreate() {
 }
 
 function openEdit(row: any) {
+  if (archEditId.value !== null) cancelArchEdit();
   Object.assign(form, {
     projectId: row.projectId,
     projectName: row.projectName,
     localFile: row.localFile || '',
     onlineUrl: row.onlineUrl || '',
     svnUrl: row.svnUrl || '',
-    nginxConf: row.nginxConf || '',
-    nodeVersion: row.nodeVersion || '',
     remark: row.remark || '',
+    architecture: cloneArch(row.architecture),
     attachments: [...(row.attachments || [])],
     ownerIds: Array.isArray(row.ownerIds) ? [...row.ownerIds] : [],
     deptIds: Array.isArray(row.deptIds) ? [...row.deptIds] : [],
@@ -240,9 +325,26 @@ function openEdit(row: any) {
 }
 
 async function save() {
+  if (!form.projectName || !form.projectName.trim()) {
+    return ElMessage.warning('请填写项目名称');
+  }
+  const arch = cleanArch(cloneArch(form.architecture));
+  if (arch.some((i) => !i.label)) return ElMessage.warning('请填写项目架构的字段名');
+  if (arch.some((i) => !i.value)) return ElMessage.warning('请填写项目架构的字段内容');
   saving.value = true;
   try {
-    await requestClient.post('/project/info', form);
+    await requestClient.post('/project/info', {
+      projectId: form.projectId,
+      projectName: form.projectName.trim(),
+      localFile: form.localFile,
+      onlineUrl: form.onlineUrl,
+      svnUrl: form.svnUrl,
+      remark: form.remark,
+      architecture: arch,
+      attachments: form.attachments,
+      ownerIds: form.ownerIds,
+      deptIds: form.deptIds,
+    });
     ElMessage.success('已保存');
     dialog.value = false;
     await load();
@@ -255,16 +357,20 @@ async function save() {
 
 async function removeInfo(row: any) {
   try {
-    await ElMessageBox.confirm(`删除「${row.projectName}」的项目信息？项目本身仍保留在项目列表里。`, '删除信息', {
-      type: 'warning',
-      confirmButtonText: '删除信息',
-      cancelButtonText: '取消',
-    });
+    await ElMessageBox.confirm(
+      '删除「' + row.projectName + '」的项目信息？项目本身仍保留在项目列表里。',
+      '删除信息',
+      {
+        type: 'warning',
+        confirmButtonText: '删除信息',
+        cancelButtonText: '取消',
+      },
+    );
   } catch {
     return;
   }
   try {
-    await requestClient.delete(`/project/info/${row.projectId}`, { params: { withProject: 0 } });
+    await requestClient.delete('/project/info/' + row.projectId, { params: { withProject: 0 } });
     ElMessage.success('已删除信息');
     await load();
   } catch (e: any) {
@@ -275,7 +381,7 @@ async function removeInfo(row: any) {
 async function removeProject(row: any) {
   try {
     await ElMessageBox.confirm(
-      `删除「${row.projectName}」的信息，并删除项目本体？\n（如果该项目已有工作记录，项目会被保留）`,
+      '删除「' + row.projectName + '」的信息，并删除项目本体？（如果该项目已有工作记录，项目会被保留）',
       '删除项目',
       { type: 'warning', confirmButtonText: '连项目一起删', cancelButtonText: '取消' },
     );
@@ -283,7 +389,7 @@ async function removeProject(row: any) {
     return;
   }
   try {
-    const res: any = await requestClient.delete(`/project/info/${row.projectId}`, { params: { withProject: 1 } });
+    const res: any = await requestClient.delete('/project/info/' + row.projectId, { params: { withProject: 1 } });
     ElMessage.success(res?.message || '已删除');
     await load();
   } catch (e: any) {
@@ -301,9 +407,9 @@ async function onUpload(e: Event) {
   try {
     const fd = new FormData();
     fd.append('file', file);
-    const resp = await fetch(`${apiBase}/project/upload`, {
+    const resp = await fetch(apiBase + '/project/upload', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${accessStore.accessToken}` },
+      headers: { Authorization: 'Bearer ' + accessStore.accessToken },
       body: fd,
     });
     const data = await resp.json();
@@ -346,166 +452,228 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="flex h-full w-full min-w-0 flex-col gap-2 p-2">
-    <!-- 工具栏 -->
-    <div
-      class="flex flex-wrap items-center gap-2 rounded-lg border bg-white px-3.5 py-2.5 text-sm dark:border-gray-700 dark:bg-gray-900"
-    >
-      <span class="text-base font-semibold">项目信息知识库</span>
-      <span class="text-xs text-gray-400">共 {{ rows.length }} 个项目 · 个人维护 · 拖拽行可排序</span>
-      <el-input v-model="keyword" placeholder="搜索项目 / 文件 / 地址" clearable size="small" style="width: 220px" />
-      <div class="ml-auto flex gap-2">
-        <el-button size="small" @click="load">刷新</el-button>
-        <el-button size="small" type="primary" @click="openCreate">+ 新增项目信息</el-button>
+  <div class="h-full w-full min-w-0 overflow-y-auto p-2">
+    <div class="flex min-w-0 flex-col gap-2">
+      <!-- 工具栏 -->
+      <div
+        class="flex flex-wrap items-center gap-2 rounded-lg border bg-white px-3.5 py-2.5 text-sm dark:border-gray-700 dark:bg-gray-900"
+      >
+        <span class="text-base font-semibold">项目信息知识库</span>
+        <span class="text-xs text-gray-400">共 {{ rows.length }} 个项目 · 个人维护 · 拖拽行可排序 · 项目架构可在行内修改</span>
+        <el-input
+          v-model="keyword"
+          placeholder="搜索项目 / 文件 / 地址 / 架构"
+          clearable
+          size="small"
+          style="width: 250px"
+        />
+        <div class="ml-auto flex gap-2">
+          <el-button size="small" @click="load">刷新</el-button>
+          <el-button size="small" type="primary" @click="openCreate">+ 新增项目信息</el-button>
+        </div>
       </div>
-    </div>
 
-    <!-- 表格：铺满、无横向滚动 -->
-    <div v-loading="loading" class="flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
-      <div class="min-w-0 flex-1 overflow-x-auto overflow-y-auto">
-        <table class="w-full table-fixed text-sm" style="min-width: 1180px">
-          <colgroup>
-            <col style="width: 3%" />
-            <col style="width: 16%" />
-            <col style="width: 15%" />
-            <col style="width: 8%" />
-            <col style="width: 14%" />
-            <col style="width: 9%" />
-            <col style="width: 8%" />
-            <col style="width: 4%" />
-            <col style="width: 5%" />
-            <col style="width: 8%" />
-            <col style="width: 8%" />
-            <col style="width: 10%" />
-          </colgroup>
-          <thead class="sticky top-0 z-10 bg-gray-50 text-xs text-gray-500 dark:bg-gray-800">
-            <tr>
-              <th class="border-b px-1 py-2 text-center font-normal">排序</th>
-              <th class="border-b px-2 py-2 text-left font-normal">项目名称</th>
-              <th class="border-b px-2 py-2 text-left font-normal">本地文件名称</th>
-              <th class="border-b px-2 py-2 text-left font-normal">线上地址</th>
-              <th class="border-b px-2 py-2 text-left font-normal">svn 地址</th>
-              <th class="border-b px-2 py-2 text-left font-normal">nginx</th>
-              <th class="border-b px-2 py-2 text-left font-normal">备注</th>
-              <th class="border-b px-1 py-2 text-center font-normal">附件</th>
-              <th class="border-b px-1 py-2 text-center font-normal">node</th>
-              <th class="border-b px-2 py-2 text-left font-normal">紧急度</th>
-              <th class="border-b px-2 py-2 text-left font-normal">状态</th>
-            <th class="sticky right-0 z-20 border-b bg-gray-50 px-2 py-2 text-right font-normal dark:bg-gray-800">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="(r, i) in filtered"
-              :key="r.projectId"
-              :data-row="i"
-              class="hover:bg-gray-50 dark:hover:bg-gray-800"
-              :class="[overIndex === i ? 'bg-primary/5' : '', dragIndex === i ? 'opacity-50' : '']"
-            >
-              <td class="border-b px-1 py-1.5 text-center text-xs dark:border-gray-800">
-                <div class="flex flex-col items-center leading-none">
-                  <span
-                    class="cursor-grab select-none text-gray-300 hover:text-primary"
-                    title="按住拖拽排序"
-                    @mousedown="startRowDrag(i, $event)"
-                  >
-                    ⠿
-                  </span>
-                  <span class="mt-0.5 text-[10px] text-gray-400">{{ i + 1 }}</span>
-                </div>
-              </td>
-              <td class="truncate border-b px-2 py-1.5 dark:border-gray-800" :title="r.projectName">
-                {{ r.projectName }}
-              </td>
-              <td
-                class="truncate border-b px-2 py-1.5 text-xs text-gray-600 dark:border-gray-800 dark:text-gray-300"
-                :title="r.localFile"
+      <!-- 表格：页面纵向滚动，表格内部横向滚动，操作列吸附右侧 -->
+      <div
+        v-loading="loading"
+        class="w-full min-w-0 overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
+      >
+        <div class="overflow-x-auto">
+          <table class="w-full table-fixed text-sm" style="min-width: 1600px">
+            <colgroup>
+              <col style="width: 44px" />
+              <col style="width: 180px" />
+              <col style="width: 150px" />
+              <col style="width: 80px" />
+              <col style="width: 160px" />
+              <col style="width: 420px" />
+              <col style="width: 150px" />
+              <col style="width: 48px" />
+              <col style="width: 90px" />
+              <col style="width: 110px" />
+              <col style="width: 120px" />
+            </colgroup>
+            <thead class="bg-gray-50 text-xs text-gray-500 dark:bg-gray-800">
+              <tr>
+                <th class="border-b px-1 py-2 text-center font-normal dark:border-gray-700">排序</th>
+                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">项目名称</th>
+                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">本地文件名称</th>
+                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">线上地址</th>
+                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">svn 地址</th>
+                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">项目架构</th>
+                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">备注</th>
+                <th class="border-b px-1 py-2 text-center font-normal dark:border-gray-700">附件</th>
+                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">紧急度</th>
+                <th class="border-b px-2 py-2 text-left font-normal dark:border-gray-700">状态</th>
+                <th
+                  class="sticky right-0 z-20 border-b bg-gray-50 px-2 py-2 text-right font-normal dark:border-gray-700 dark:bg-gray-800"
+                >
+                  操作
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="(r, i) in filtered"
+                :key="r.projectId"
+                :data-row="i"
+                class="group hover:bg-gray-50 dark:hover:bg-gray-800"
+                :class="[overIndex === i ? 'bg-primary/5' : '', dragIndex === i ? 'opacity-50' : '']"
               >
-                {{ r.localFile || '-' }}
-              </td>
-              <td class="border-b px-2 py-1.5 text-xs dark:border-gray-800">
-                <a v-if="r.onlineUrl" :href="r.onlineUrl" target="_blank" class="text-primary" :title="r.onlineUrl">
-                  打开 ↗
-                </a>
-                <span v-else class="text-gray-400">-</span>
-              </td>
-              <td class="truncate border-b px-2 py-1.5 text-xs text-gray-500 dark:border-gray-800" :title="r.svnUrl">
-                {{ r.svnUrl || '-' }}
-              </td>
-              <td class="truncate border-b px-2 py-1.5 text-xs text-gray-500 dark:border-gray-800" :title="r.nginxConf">
-                {{ r.nginxConf || '-' }}
-              </td>
-              <td class="truncate border-b px-2 py-1.5 text-xs text-gray-500 dark:border-gray-800" :title="r.remark">
-                {{ r.remark || '-' }}
-              </td>
-              <td class="border-b px-1 py-1.5 text-center text-xs dark:border-gray-800">
-                <span v-if="r.attachments?.length" class="text-primary">{{ r.attachments.length }}</span>
-                <span v-else class="text-gray-300">-</span>
-              </td>
-              <td class="border-b px-1 py-1.5 text-center text-xs dark:border-gray-800">
-                {{ r.nodeVersion || '-' }}
-              </td>
-              <td class="border-b px-2 py-1.5 dark:border-gray-800" @click.stop>
-                <el-select
-                  :model-value="r.priority || '中'"
-                  size="small"
-                  style="width: 76px"
-                  @change="(v: string) => quick(r, { priority: v })"
-                >
-                  <el-option v-for="p in PRIORITY" :key="p" :label="p" :value="p">
-                    <span :class="p === '高' ? 'text-rose-600' : p === '中' ? 'text-amber-600' : 'text-gray-500'">
-                      {{ p }}
+                <td class="border-b px-1 py-1.5 text-center align-top text-xs dark:border-gray-800">
+                  <div class="flex flex-col items-center leading-none">
+                    <span
+                      class="cursor-grab select-none text-gray-300 hover:text-primary"
+                      title="按住拖拽排序"
+                      @mousedown="startRowDrag(i, $event)"
+                    >
+                      ⠿
                     </span>
-                  </el-option>
-                </el-select>
-              </td>
-              <td class="border-b px-2 py-1.5 dark:border-gray-800">
-                <el-select
-                  :model-value="r.status || '进行中'"
-                  size="small"
-                  style="width: 100%"
-                  @change="(v: string) => quick(r, { status: v })"
+                    <span class="mt-0.5 text-[10px] text-gray-400">{{ i + 1 }}</span>
+                  </div>
+                </td>
+                <td class="border-b px-2 py-1.5 align-top font-medium dark:border-gray-800">
+                  <div class="whitespace-pre-wrap break-words">{{ r.projectName }}</div>
+                </td>
+                <td
+                  class="border-b px-2 py-1.5 align-top text-xs text-gray-600 dark:border-gray-800 dark:text-gray-300"
                 >
-                  <el-option v-for="s in STATUS" :key="s" :label="s" :value="s" />
-                </el-select>
-              </td>
-              <td class="sticky right-0 z-10 whitespace-nowrap border-b bg-white px-2 py-1 text-right align-middle dark:border-gray-800 dark:bg-gray-900">
-                <div class="action-bar flex items-center justify-end gap-2">
-                  <el-button
-                    link
-                    size="small"
-                    type="primary"
-                    class="!h-5 !p-0 !text-xs !leading-5"
-                    @click="openEdit(r)"
+                  <div class="whitespace-pre-wrap break-all">{{ r.localFile || '-' }}</div>
+                </td>
+                <td class="border-b px-2 py-1.5 align-top text-xs dark:border-gray-800">
+                  <a
+                    v-if="r.onlineUrl"
+                    :href="r.onlineUrl"
+                    target="_blank"
+                    class="text-primary break-all"
+                    :title="r.onlineUrl"
                   >
-                    编辑
-                  </el-button>
-                  <el-dropdown
+                    打开 ↗
+                  </a>
+                  <span v-else class="text-gray-400">-</span>
+                </td>
+                <td
+                  class="border-b px-2 py-1.5 align-top text-xs text-gray-500 dark:border-gray-800 dark:text-gray-400"
+                >
+                  <div class="whitespace-pre-wrap break-all">{{ r.svnUrl || '-' }}</div>
+                </td>
+                <td class="border-b px-2 py-1.5 align-top text-xs dark:border-gray-800">
+                  <template v-if="archEditId === r.projectId">
+                    <div class="space-y-1.5">
+                      <div v-for="(item, ai) in archDraft" :key="ai" class="arch-edit-row">
+                        <el-input v-model="item.label" size="small" placeholder="字段名" />
+                        <el-input
+                          v-model="item.value"
+                          size="small"
+                          type="textarea"
+                          :autosize="{ minRows: 1, maxRows: 6 }"
+                          placeholder="内容"
+                        />
+                        <el-button link size="small" type="danger" @click="archDraft.splice(ai, 1)">删</el-button>
+                      </div>
+                      <div class="flex flex-wrap items-center justify-between gap-1">
+                        <el-button link size="small" type="primary" @click="addArchField(archDraft)">
+                          + 添加字段
+                        </el-button>
+                        <div class="flex items-center gap-2">
+                          <el-button link size="small" :disabled="archSaving" @click="cancelArchEdit">取消</el-button>
+                          <el-button size="small" type="primary" :loading="archSaving" @click="saveInlineArch(r)">
+                            保存
+                          </el-button>
+                        </div>
+                      </div>
+                    </div>
+                  </template>
+                  <template v-else>
+                    <div v-if="r.architecture?.length" class="space-y-0.5">
+                      <div v-for="(a, ai) in r.architecture" :key="ai" class="flex items-start gap-1">
+                        <span class="flex-none font-medium text-gray-500 dark:text-gray-400">
+                          {{ a.label || '字段' }}：
+                        </span>
+                        <span class="min-w-0 flex-1 whitespace-pre-wrap break-words text-gray-700 dark:text-gray-200">
+                          {{ a.value || '-' }}
+                        </span>
+                      </div>
+                    </div>
+                    <span v-else class="text-gray-400">未填写</span>
+                    <div class="mt-1">
+                      <el-button link size="small" type="primary" @click="startArchEdit(r)">编辑架构</el-button>
+                    </div>
+                  </template>
+                </td>
+                <td
+                  class="border-b px-2 py-1.5 align-top text-xs text-gray-500 dark:border-gray-800 dark:text-gray-400"
+                >
+                  <div class="whitespace-pre-wrap break-words">{{ r.remark || '-' }}</div>
+                </td>
+                <td class="border-b px-1 py-1.5 text-center align-top text-xs dark:border-gray-800">
+                  <span v-if="r.attachments?.length" class="text-primary">{{ r.attachments.length }}</span>
+                  <span v-else class="text-gray-300">-</span>
+                </td>
+                <td class="border-b px-2 py-1.5 align-top dark:border-gray-800" @click.stop>
+                  <el-select
+                    :model-value="r.priority || '中'"
                     size="small"
-                    trigger="click"
-                    class="flex items-center"
-                    @command="(c: string) => onRowCommand(c, r)"
+                    style="width: 76px"
+                    @change="(v: string) => quick(r, { priority: v })"
                   >
-                    <el-button link size="small" type="danger" class="!h-5 !p-0 !text-xs !leading-5">
-                      删除 ▾
+                    <el-option v-for="p in PRIORITY" :key="p" :label="p" :value="p">
+                      <span :class="p === '高' ? 'text-rose-600' : p === '中' ? 'text-amber-600' : 'text-gray-500'">
+                        {{ p }}
+                      </span>
+                    </el-option>
+                  </el-select>
+                </td>
+                <td class="border-b px-2 py-1.5 align-top dark:border-gray-800">
+                  <el-select
+                    :model-value="r.status || '进行中'"
+                    size="small"
+                    style="width: 100%"
+                    @change="(v: string) => quick(r, { status: v })"
+                  >
+                    <el-option v-for="s in STATUS" :key="s" :label="s" :value="s" />
+                  </el-select>
+                </td>
+                <td
+                  class="sticky right-0 z-10 whitespace-nowrap border-b bg-white px-2 py-1 text-right align-middle group-hover:bg-gray-50 dark:border-gray-800 dark:bg-gray-900 dark:group-hover:bg-gray-800"
+                >
+                  <div class="action-bar flex items-center justify-end gap-2">
+                    <el-button
+                      link
+                      size="small"
+                      type="primary"
+                      class="!h-5 !p-0 !text-xs !leading-5"
+                      @click="openEdit(r)"
+                    >
+                      编辑
                     </el-button>
-                    <template #dropdown>
-                      <el-dropdown-menu>
-                        <el-dropdown-item command="up">上移</el-dropdown-item>
-                        <el-dropdown-item command="down">下移</el-dropdown-item>
-                        <el-dropdown-item command="info" divided>只删信息（保留项目）</el-dropdown-item>
-                        <el-dropdown-item command="project">删信息 + 项目</el-dropdown-item>
-                      </el-dropdown-menu>
-                    </template>
-                  </el-dropdown>
-                </div>
-              </td>
-            </tr>
-            <tr v-if="!filtered.length">
-              <td colspan="12" class="py-16 text-center text-xs text-gray-400">没有数据</td>
-            </tr>
-          </tbody>
-        </table>
+                    <el-dropdown
+                      size="small"
+                      trigger="click"
+                      class="flex items-center"
+                      @command="(c: string) => onRowCommand(c, r)"
+                    >
+                      <el-button link size="small" type="danger" class="!h-5 !p-0 !text-xs !leading-5">
+                        删除 ▾
+                      </el-button>
+                      <template #dropdown>
+                        <el-dropdown-menu>
+                          <el-dropdown-item command="up">上移</el-dropdown-item>
+                          <el-dropdown-item command="down">下移</el-dropdown-item>
+                          <el-dropdown-item command="info" divided>只删信息（保留项目）</el-dropdown-item>
+                          <el-dropdown-item command="project">删信息 + 项目</el-dropdown-item>
+                        </el-dropdown-menu>
+                      </template>
+                    </el-dropdown>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="!filtered.length">
+                <td colspan="11" class="py-16 text-center text-xs text-gray-400">没有数据</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -518,7 +686,14 @@ onMounted(() => {
         </el-radio-group>
       </div>
       <template v-if="!newProjectMode">
-        <el-select v-model="createForm.projectId" filterable clearable placeholder="选择还没建信息的项目" style="width: 100%" size="small">
+        <el-select
+          v-model="createForm.projectId"
+          filterable
+          clearable
+          placeholder="选择还没建信息的项目"
+          style="width: 100%"
+          size="small"
+        >
           <el-option v-for="c in candidates" :key="c.id" :label="c.name" :value="c.id" />
         </el-select>
         <div class="mt-2 text-xs text-gray-400">共 {{ candidates.length }} 个项目还没有信息</div>
@@ -534,8 +709,14 @@ onMounted(() => {
     </el-dialog>
 
     <!-- 编辑 -->
-    <el-dialog v-model="dialog" :title="form.projectName || '项目信息'" width="640px" draggable append-to-body>
+    <el-dialog v-model="dialog" :title="form.projectName || '项目信息'" width="760px" draggable append-to-body>
       <el-form label-width="130px" size="small">
+        <el-form-item label="项目名称" required>
+          <el-input v-model="form.projectName" maxlength="150" placeholder="项目名称" />
+          <div class="mt-1 text-xs text-gray-400">
+            改名会同步更新工作记录、台账、缺陷、问题中的项目名称
+          </div>
+        </el-form-item>
         <el-form-item label="负责人">
           <el-select
             v-model="form.ownerIds"
@@ -571,11 +752,36 @@ onMounted(() => {
         <el-form-item label="svn 地址">
           <el-input v-model="form.svnUrl" />
         </el-form-item>
-        <el-form-item label="测试服务器 nginx">
-          <el-input v-model="form.nginxConf" placeholder="如：/etc/nginx/conf.d/xx.conf" />
-        </el-form-item>
-        <el-form-item label="node 版本">
-          <el-input v-model="form.nodeVersion" placeholder="如：18" />
+        <el-form-item label="项目架构">
+          <div class="w-full space-y-2">
+            <div v-for="(item, ai) in form.architecture" :key="ai" class="arch-edit-row arch-form-row">
+              <el-input v-model="item.label" size="small" placeholder="字段名" />
+              <el-input
+                v-model="item.value"
+                size="small"
+                type="textarea"
+                :autosize="{ minRows: 1, maxRows: 6 }"
+                placeholder="内容，如：Node 20 / Vue 3 / Spring Boot 3 / PostgreSQL 16"
+              />
+              <el-button link size="small" type="danger" @click="form.architecture.splice(ai, 1)">删</el-button>
+            </div>
+            <div
+              v-if="!form.architecture.length"
+              class="rounded border border-dashed px-2 py-1.5 text-xs text-gray-400 dark:border-gray-700"
+            >
+              暂无项目架构信息，点击下方「添加字段」或常用字段开始填写
+            </div>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <el-button size="small" @click="addArchField(form.architecture)">+ 添加字段</el-button>
+              <span class="text-xs text-gray-400">常用：</span>
+              <el-button v-for="p in ARCH_PRESETS" :key="p" link type="primary" size="small" @click="addArchPreset(p)">
+                {{ p }}
+              </el-button>
+            </div>
+            <div class="text-xs text-gray-400">
+              可以自由填写前端/后端技术栈、数据库、Nginx 地址、部署目录等，所有字段都会展示在表格的项目架构列中
+            </div>
+          </div>
         </el-form-item>
         <el-form-item label="备注">
           <el-input v-model="form.remark" type="textarea" :rows="2" />
@@ -592,7 +798,9 @@ onMounted(() => {
               <el-button link size="small" type="primary" @click="preview(f)">预览</el-button>
               <el-button link size="small" type="danger" @click="removeAttachment(i)">删</el-button>
             </div>
-            <label class="inline-flex cursor-pointer items-center rounded border border-dashed px-2 py-1 text-xs text-gray-400 hover:border-primary">
+            <label
+              class="inline-flex cursor-pointer items-center rounded border border-dashed px-2 py-1 text-xs text-gray-400 hover:border-primary"
+            >
               <input type="file" class="hidden" @change="onUpload" />
               + 上传附件（≤30MB）
             </label>
@@ -610,10 +818,25 @@ onMounted(() => {
     <el-dialog v-model="previewOpen" :title="previewTitle" width="820px" draggable append-to-body>
       <img v-if="previewKind === 'image'" :src="previewUrl" class="max-h-[70vh] w-full object-contain" />
       <iframe v-else-if="previewKind === 'pdf'" :src="previewUrl" class="h-[70vh] w-full" />
-      <pre v-else-if="previewKind === 'text'" class="max-h-[70vh] overflow-auto whitespace-pre-wrap rounded bg-gray-50 p-3 text-xs dark:bg-gray-800">{{ previewText }}</pre>
+      <pre
+        v-else-if="previewKind === 'text'"
+        class="max-h-[70vh] overflow-auto whitespace-pre-wrap rounded bg-gray-50 p-3 text-xs dark:bg-gray-800"
+      >{{ previewText }}</pre>
       <div v-else class="py-10 text-center text-sm text-gray-500">
         Office 文件无法浏览器内预览，<a :href="previewUrl" target="_blank" class="text-primary">点击下载</a>
       </div>
     </el-dialog>
   </div>
 </template>
+
+<style scoped>
+.arch-edit-row {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr) 28px;
+  gap: 6px;
+  align-items: start;
+}
+.arch-edit-row.arch-form-row {
+  grid-template-columns: 160px minmax(0, 1fr) 28px;
+}
+</style>
