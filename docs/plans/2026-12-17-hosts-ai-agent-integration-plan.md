@@ -125,4 +125,5 @@ P0 是真实只读工具调用闭环；不做 SSH exec、浏览器、任意写�
 - 发现并修复：监控设置取消后重开时 el-input-number 仍显示已废弃的 1 天草稿（已保存值仍为 7 天，清理确认也用 7 天）。给设置 dialog 加 destroy-on-close 后重建部署；线上复测重开显示 30/7。
 - 独立复审修复：非 admin `report_history` 只返回本人任务、删除 running 会话返回 409 并加会话行锁、agent 失败原因 `runError` 持久化/渲染、所有 SSE error 带 `conversationId` 且前端继续读到 done 才收尾；最终只读复审通过。
 - 最终线上错误路径冒烟：用无效模型分别打 legacy `mode=chat` 与 `mode=agent`，两者 error 与 done 的 `conversationId` 一致，agent 详情返回 `runStatus=error` 和 `runError`；两个探针会话已通过 API 删除，会话总数回到 10。
+- 交付提交：`97d0bf5`（feature 代码、测试与计划同批）；阿里云 59 接入仍需有效凭据。
 - 已知限制：未做截图像素级视觉验收（界面仅通过 a11y snapshot 与 DOM 尺寸/计算样式检查）；未做自动滚动、发送中关闭后后台生成与切换 guard 的完整浏览器端到端；非管理员 UI 未另建账号实测；Anthropic 工具协议仅离线测试，真实模型 E2E 用 DeepSeek；59 主机待用户凭据。极小的前端时序边界：error 已到、done 未到时立刻点停止，runStatus 会从 error 变 cancelled、暂不显示 runError（错误文本仍在内存；下一次正常刷新不依赖本次前端状态），不阻塞交付。
