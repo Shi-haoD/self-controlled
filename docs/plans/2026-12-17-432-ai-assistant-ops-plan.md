@@ -99,4 +99,6 @@
 - 已完成：Phase 1 悬浮 AI 助手（`AiAssistant.vue` 挂入 `layouts/basic.vue` 的 `#extra` 插槽），流式对话、停止、复制、历史会话、模型选择、多轮 history 均已验证；修复默认模型错误使用旧火山模型的问题（`ai.py` 改为 `body.model or provider.model or cfg.model`），提交 `1c69b7b`。
 - 已完成：服务器监控后端/前端/部署（见第 5 节），线上已验证。
 - 已完成：服务器清理（2026-12-17）。删除 DeerFlow 4 个容器（frontend/gateway/nginx/redis）、2 个镜像（deer-flow-backend 2.9GB、deer-flow-frontend 3.98GB）、deer-flow_redis-data 卷；docker builder prune -af 释放 1.602GB；移除未使用的 deer-flow/1panel 等网络；清理 /tmp 中旧部署包。根盘由 36G/40G（94%）降至 28G/40G（74%，可用 10G）。1Panel systemd 服务 inactive，未卸载。self_backend/self_frontend/self_postgres/octop 均正常，self.liushihao.top 200。
-- 待办：每周定时更新 MCP 与 octop 知识库/skill 及知识库迁移自 self；主机管理（多机器列表、实时监控、发送指令、连接电脑与服务器）。
+- 已完成：每周技能文档与 Octop 知识库同步。新增 `scripts/sync_skill_kb.py`（本地生成 + 上传 + 远端执行）与 `scripts/sync_octop_kb.py`（容器内按文件名更新/创建知识库文档并回读校验）；`gen_skill_docs.py` 生成 194 个 API 路由、46 张表、33 个页面、9 个数据集、35 个权限模块、9 个 MCP 工具。Octop 知识库 D1G6HF 共 7 篇文档全部校验 ok（updated 0 / skipped 7）。提交 `d920f08`。已创建每周定时任务（周五 22:00 Asia/Shanghai）自动执行。
+- 已完成：主机管理（`/hosts`，管理员菜单「主机管理」）。后端 `backend/app/models/host.py`（`sys_host`、`sys_host_command_log`）、`backend/app/api/v1/hosts.py`（CRUD、测试连接、实时指标、远程命令、命令日志，paramiko SSH，linux/windows 采集，凭据 Fernet 加密），依赖新增 `paramiko>=3.4.0`；前端 `views/hosts/index.vue` + `api/hosts/index.ts` + 路由模块。已验证腾讯云服务器主机（id=1，ubuntu SSH key）：测试连接、指标自刷新、图表、编辑留空密钥、远程命令 `uptime` 均正常。
+- 待办：补充用户 Windows 电脑主机（需提供地址/用户名/认证方式或是否可通过 SSH）；知识库体系进一步迁移到 self（当前以 self skills 为源同步到 Octop KB）；Windows 主机采集/命令尚未实机验证。
