@@ -2,12 +2,12 @@
 
 日期：2026-12-17
 范围：Self Controlled（线上 `http://self.liushihao.top`，后端 FastAPI + PostgreSQL，前端 Vben Admin playground）
-状态：P0 已实现并上线（2026-12-17）；阿里云 59 主机仍待有效凭据，未录入。本计划取代旧版 `2026-12-17-432-ai-assistant-ops-plan.md` 里“Phase 2 才考虑工具”的旧结论；旧版保留作历史记录。
+状态：P0 已实现并上线（2026-12-17）；阿里云 59 主机已接入并通过验收。本计划取代旧版 `2026-12-17-432-ai-assistant-ops-plan.md` 里“Phase 2 才考虑工具”的旧结论；旧版保留作历史记录。
 
 ## 1. 本轮要解决的问题
 
 1. 主机管理和服务器监控两个管理员菜单的能力割裂、样式与信息层级不统一；要让管理员只进一个工作台就能看本机和 SSH 主机。
-2. 阿里云 59.110.52.22 还没有可用的 SSH 凭据，先确定接入方式和缺口，不用假数据填主机列表。
+2. 把阿里云 59.110.52.22 接入主机列表并验证 SSH 连接、真实指标、资源趋势与远程命令。
 3. 悬浮 AI 助手 dialog 偏丑、响应式差；图标会被部分区域遮住（stacking context 根因）；历史、滚动、后台生成等状态不清晰。
 4. 当前 `/api/v1/ai/chat/stream` 只是原生模型对话，没有工具调用 loop。需要把 Octop 的“模型 → 选择工具 → 执行 → 结果回灌 → 形成回答 → 留痕”流程接进 self 现有 AI 体系，而不是伪造步骤或搬一整套平台。
 
@@ -27,9 +27,9 @@
 
 ### 2.2 阿里云 59 主机
 
-- 目标 IP：`59.110.52.22`（现有 frps 入口机，但不能假设身份/权限）。
-- 当前缺口：不知道 SSH 端口（默认尝试 22）、用户名、密钥或密码。曾用本机现有 key 尝试 ubuntu/ecs-user/admin 均 publickey 拒绝。
-- 本轮先完成主机工作台；**拿到端口 + 用户名 + 认证方式 + 凭据后**通过现有 hosts API 录入并验证。不在 UI 或源码写假在线记录，不记录密码明文。
+- 目标：`59.110.52.22`，阿里云 CentOS 8，2 核 1.7 GiB，承载 frps / Caddy / PostgreSQL。
+- 通过现有 hosts API 录入为 id=2「阿里云服务器」：`root@59.110.52.22:22`，`osType=linux`，`authType=password`；凭据只存入 hosts 数据，不在源码、文档或日志中写明文，不在 UI 或源码写假在线记录。
+- 线上验收：测试连接成功，实时指标为真实远程采集，资源趋势有采样曲线，远程命令 `echo SELF_ALIYUN_OK` 成功并写入命令记录。
 
 ### 2.3 AI 悬浮助手
 
@@ -114,16 +114,17 @@ P0 是真实只读工具调用闭环；不做 SSH exec、浏览器、任意写�
 - [x] agent 模式产生真实工具步骤，SSE 与刷新后历史恢复在线上 DeepSeek 对话验证；普通 chat 路径由单测覆盖，mode 缺省仍为 chat。
 - [x] 权限重验、query/tail_logs 门控、轮次/工具数/超时/并发/断流/跨用户隔离、错误事件会话 ID 契约由 backend/tests 的 28 个 pytest 覆盖并通过。
 - [x] 前端 production build 成功并部署；后端镜像重建部署，线上 /docs=200，新表与每用户 running 唯一索引存在。
-- [ ] 阿里云 59 接入：仅当用户提供有效端口/用户名/认证方式/凭据后录入并测试（仍阻塞，未造假在线数据）。
+- [x] 阿里云 59 接入：通过 hosts API 录入 id=2，SSH root@59.110.52.22:22 测试成功；真实指标显示 2 核、内存约 49%、磁盘约 33%、运行 317 天；资源趋势 2 张图有 5/60 点；无害 `echo SELF_ALIYUN_OK` 退出码 0、耗时 266 ms 并进入命令记录；未执行危险命令。
 
 ## 7. 实施进展与证据（2026-12-17）
 
 - 交付范围：主机工作台（frontend/playground/src/views/hosts/index.vue 及 hosts/components 的 LocalMonitorPanel、HostCommandConsole、HostFormDialog、HostStatusBadge）；monitor.ts 隐藏并重定向、monitor/index.vue 仅兜底；AI 助手（AiAssistant.vue、api/ai/index.ts）；原生只读 Agent（backend/app/services/ai_agent.py、core/ai_client.py、api/v1/ai.py、models/ai.py、core/database.py、backend/tests/）。
 - 部署：服务器 /opt/self-controlled 重建并 up -d backend，启动时建 ai_run、ai_run_step 与 uq_ai_run_running_user；前端 dist 复制到 /opt/self-controlled/frontend-dist，nginx -t/reload 成功，最终入口 index-index-DtpjN5wf.js（公网下载 206875 B，SHA256 e5a5caaea78bfb5d8379db3219d3691cfff57dac72e3501973ee0198b2b20123），整页加载确认命中新入口。部署前有 backups 备份。
 - 自动测试：backend/tests 28 passed，覆盖 OpenAI/Anthropic 流式工具参数累积、工具请求格式、逐次权限重验、超时、轮次/调用上限、断流取消、同用户并发、跨用户隔离、历史 steps/删除/runStatus/runError、旧 chat 兼容，以及 busy/模型异常/超时/轮次超限/旧 chat/agent wrapper 的 error→done conversationId 契约。
-- 线上冒烟：/#/hosts?source=local 显示真实本机指标、3 张曲线、8 个进程；SSH 资源趋势 9/60 点、远程命令和 2 条命令记录正常；FAB 父链为 body、点击命中，AI dialog 打开时 z-index 2004 > FAB 1700 且 FAB display:none；窄屏 720×900 无横向溢出；旧 agent 会话显示「只读工具步骤」及 project_overview。
+- 线上冒烟：/#/hosts?source=local 显示真实本机指标、3 张曲线、8 个进程；腾讯云 SSH 资源趋势 9/60 点、远程命令和 2 条命令记录正常；FAB 父链为 body、点击命中，AI dialog 打开时 z-index 2004 > FAB 1700 且 FAB display:none；窄屏 720×900 无横向溢出；旧 agent 会话显示「只读工具步骤」及 project_overview。
+- 阿里云 59 接入证据（2026-12-17 22:50）：线上 hosts 列表 2 台 SSH 主机均 online，页面 URL `/#/hosts?source=2` 为阿里云服务器；主机名 iZ2ze9oggu9i9jjfxukyz9Z，CentOS Linux 8（4.18.0-348.7.1.el8_5.x86_64）、2 核、内存 852 MB / 1.7 GB、磁盘 13.1 GB / 39.9 GB、运行 317 天 8 小时；资源趋势显示 5/60 点、2 个 canvas；命令记录显示 #3 `echo SELF_ALIYUN_OK` 退出码 0、266 ms、admin；console 0 errors。概览只展示 SSH 可采字段，不伪造磁盘 IO/Top8。
 - 发现并修复：监控设置取消后重开时 el-input-number 仍显示已废弃的 1 天草稿（已保存值仍为 7 天，清理确认也用 7 天）。给设置 dialog 加 destroy-on-close 后重建部署；线上复测重开显示 30/7。
 - 独立复审修复：非 admin `report_history` 只返回本人任务、删除 running 会话返回 409 并加会话行锁、agent 失败原因 `runError` 持久化/渲染、所有 SSE error 带 `conversationId` 且前端继续读到 done 才收尾；最终只读复审通过。
 - 最终线上错误路径冒烟：用无效模型分别打 legacy `mode=chat` 与 `mode=agent`，两者 error 与 done 的 `conversationId` 一致，agent 详情返回 `runStatus=error` 和 `runError`；两个探针会话已通过 API 删除，会话总数回到 10。
-- 交付提交：`97d0bf5`（feature 代码、测试与计划同批）；阿里云 59 接入仍需有效凭据。
-- 已知限制：未做截图像素级视觉验收（界面仅通过 a11y snapshot 与 DOM 尺寸/计算样式检查）；未做自动滚动、发送中关闭后后台生成与切换 guard 的完整浏览器端到端；非管理员 UI 未另建账号实测；Anthropic 工具协议仅离线测试，真实模型 E2E 用 DeepSeek；59 主机待用户凭据。极小的前端时序边界：error 已到、done 未到时立刻点停止，runStatus 会从 error 变 cancelled、暂不显示 runError（错误文本仍在内存；下一次正常刷新不依赖本次前端状态），不阻塞交付。
+- 交付提交：`97d0bf5`（feature 代码、测试与计划同批）、`d16a2a2`（计划补交付提交）；阿里云 59 接入为本轮线上 hosts 表数据（通过 API 录入，无代码改动），计划证据更新随本轮 docs commit。
+- 已知限制：未做截图像素级视觉验收（界面仅通过 a11y snapshot 与 DOM 尺寸/计算样式检查）；未做自动滚动、发送中关闭后后台生成与切换 guard 的完整浏览器端到端；非管理员 UI 未另建账号实测；Anthropic 工具协议仅离线测试，真实模型 E2E 用 DeepSeek；阿里云 59 只做了单次连接/指标/趋势/无害命令验收，未做长时间采集稳定性观察。极小的前端时序边界：error 已到、done 未到时立刻点停止，runStatus 会从 error 变 cancelled、暂不显示 runError（错误文本仍在内存；下一次正常刷新不依赖本次前端状态），不阻塞交付。
