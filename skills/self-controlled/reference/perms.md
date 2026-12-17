@@ -17,6 +17,7 @@
 | `project.config` | 项目配置 | view、manage | `project.config.view` `project.config.manage` |
 | `report.board` | 数据看板 | view | `report.board.view` |
 | `report.mindmap` | 思维导图 | view | `report.mindmap.view` |
+| `report.tools` | AI 工具与 Skill | view、use | `report.tools.view` `report.tools.use` |
 | `report.ai` | AI 报告 | view、generate | `report.ai.view` `report.ai.generate` |
 | `report.prompt` | 提示词管理 | view、update | `report.prompt.view` `report.prompt.update` |
 | `ai.automation` | 自动化 | view、update、run | `ai.automation.view` `ai.automation.update` `ai.automation.run` |

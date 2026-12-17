@@ -2,7 +2,7 @@
 
 > 自动生成。主键统一 `id`（自增）；时间字段多为 `create_time/update_time`。
 
-共 43 张表。
+共 46 张表。
 
 ## `ai_provider` — AiProvider
 
@@ -107,12 +107,12 @@
 ## `biz_ppt_doc` — BizPptDoc
 
 - 定义：`backend/app/models/biz.py`
-- 字段：`id`、`name`、`slides`、`slide_count`、`cover_color`、`template_id`、`source`、`file_url`、`task_id`、`username`、`create_time`、`update_time`
+- 字段：`id`、`name`、`slides`、`slide_count`、`cover_color`、`template_id`、`source`、`file_url`、`task_id`、`doc_type`、`content`、`username`、`create_time`、`update_time`
 
 ## `biz_project_info` — BizProjectInfo
 
 - 定义：`backend/app/models/biz.py`
-- 字段：`id`、`project_id`、`project_name`、`local_file`、`online_url`、`svn_url`、`nginx_conf`、`node_version`、`remark`、`attachments`、`create_time`、`update_time`
+- 字段：`id`、`project_id`、`project_name`、`local_file`、`online_url`、`svn_url`、`nginx_conf`、`node_version`、`architecture`、`remark`、`attachments`、`create_time`、`update_time`
 
 ## `biz_ledger` — BizLedger
 
@@ -143,6 +143,11 @@
 
 - 定义：`backend/app/models/biz.py`
 - 字段：`id`、`task_id`、`user_id`、`username`、`mode`、`kind`、`format`、`status`、`period`、`title`、`content`、`thinking`、`steps`、`brief` …（共 27 列）
+
+## `biz_site_content` — BizSiteContent
+
+- 定义：`backend/app/models/biz.py`
+- 字段：`id`、`key`、`title`、`content`、`source`、`update_time`
 
 ## `sys_department` — Department
 
@@ -198,6 +203,16 @@
 
 - 定义：`backend/app/models/system.py`
 - 字段：`id`、`user_id`、`role_code`、`permission_codes`、`create_time`、`update_time`
+
+## `sys_monitor_sample` — SystemMonitorSample
+
+- 定义：`backend/app/models/system.py`
+- 字段：`id`、`ts`、`cpu`、`mem_used`、`mem_total`、`swap_used`、`swap_total`、`load1`、`load5`、`load15`、`net_up`、`net_down`、`disk_read`、`disk_write` …（共 17 列）
+
+## `sys_monitor_setting` — SystemMonitorSetting
+
+- 定义：`backend/app/models/system.py`
+- 字段：`key`、`value`
 
 ## `sys_timezone` — TimeZone
 

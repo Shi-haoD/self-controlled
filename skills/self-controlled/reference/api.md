@@ -107,6 +107,7 @@
 | GET | `/api/v1/admin/depts/tree` |
 | GET | `/api/v1/admin/roles/{role_id}/users` |
 | GET | `/api/v1/admin/depts/{dept_id}/users` |
+| GET | `/api/v1/biz/site-content/{key}` |
 
 ## `/api/v1/report`（`export.py`）
 
@@ -135,6 +136,7 @@
 | GET | `/api/v1/report/prompts` |
 | POST | `/api/v1/report/task/start` |
 | GET | `/api/v1/report/task/{tid}` |
+| GET | `/api/v1/report/file/{tid}` |
 | GET | `/api/v1/report/tasks/history` |
 
 ## `/api/v1/ppt`（`ppt.py`）
@@ -294,3 +296,45 @@
 | --- | --- |
 | GET | `/api/v1/dataset/list` |
 | POST | `/api/v1/dataset/preview` |
+
+## `/api/v1/report`（`ai_tools.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/report/ai-tools/mcp/tools` |
+| POST | `/api/v1/report/ai-tools/mcp/call` |
+| GET | `/api/v1/report/ai-tools/mcp/calls` |
+| GET | `/api/v1/report/ai-tools/skills` |
+| GET | `/api/v1/report/ai-tools/skills/content` |
+| GET | `/api/v1/report/ai-tools/skills/check` |
+| POST | `/api/v1/report/ai-tools/mcp` |
+
+## `/api/v1/report`（`octop_ppt.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | `/api/v1/report/ppt/octop/report` |
+| GET | `/api/v1/report/ppt/octop/models` |
+| GET | `/api/v1/report/ppt/octop/experts` |
+| GET | `/api/v1/report/ppt/octop/tasks` |
+| GET | `/api/v1/report/ppt/octop/health` |
+| POST | `/api/v1/report/ppt/octop/start` |
+| GET | `/api/v1/report/ppt/octop/task/{tid}` |
+| GET | `/api/v1/report/ppt/doc/{doc_id}/slides` |
+| GET | `/api/v1/report/ppt/doc/{doc_id}/file` |
+
+## `/api/v1/local-ai`（`local_ai.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/local-ai/ui` |
+
+## `/api/v1/monitor`（`monitor.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/monitor/overview` |
+| GET | `/api/v1/monitor/history` |
+| GET | `/api/v1/monitor/settings` |
+| PUT | `/api/v1/monitor/settings` |
+| POST | `/api/v1/monitor/clean` |

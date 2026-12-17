@@ -17,9 +17,9 @@
 | learn | `/learn/docs` | 学习资料 | `learn/docs/index.vue` |  |
 | report | `/report/board` | 数据看板 | `report/board/index.vue` |  |
 | report | `/report/mindmap` | 思维导图 | `report/mindmap/index.vue` |  |
-| report | `/report/ppt` | PPT | `report/ppt/index.vue` |  |
+| report | `/report/ppt` | 我的文档 | `report/ppt/index.vue` |  |
 | report | `/report/ppt/gen` | 模板生成 | `report/ppt/gen/index.vue` | 是 |
-| report | `/report/ppt/preview` | PPT 预览 | `report/ppt/preview/index.vue` | 是 |
+| report | `/report/ppt/preview` | 文档预览 | `report/ppt/preview/index.vue` | 是 |
 | report | `/report/ppt/edit` | PPT 编辑 | `report/ppt/edit/index.vue` | 是 |
 | report | `/report/ai` | AI 报告 | `report/ai/index.vue` |  |
 | report | `/report/prompt` | 提示词管理 | `report/prompt/index.vue` |  |
