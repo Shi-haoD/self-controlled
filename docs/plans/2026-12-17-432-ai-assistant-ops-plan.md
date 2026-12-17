@@ -98,4 +98,5 @@
 ## 7. 实施进展（2026-12-17）
 - 已完成：Phase 1 悬浮 AI 助手（`AiAssistant.vue` 挂入 `layouts/basic.vue` 的 `#extra` 插槽），流式对话、停止、复制、历史会话、模型选择、多轮 history 均已验证；修复默认模型错误使用旧火山模型的问题（`ai.py` 改为 `body.model or provider.model or cfg.model`），提交 `1c69b7b`。
 - 已完成：服务器监控后端/前端/部署（见第 5 节），线上已验证。
-- 待办：DeerFlow 容器与镜像清理、Docker builder prune、/tmp 清理（1Panel 保留待确认）；每周定时更新 MCP 与 octop 知识库/skill 及知识库迁移自 self；主机管理（多机器列表、实时监控、发送指令、连接电脑与服务器）。
+- 已完成：服务器清理（2026-12-17）。删除 DeerFlow 4 个容器（frontend/gateway/nginx/redis）、2 个镜像（deer-flow-backend 2.9GB、deer-flow-frontend 3.98GB）、deer-flow_redis-data 卷；docker builder prune -af 释放 1.602GB；移除未使用的 deer-flow/1panel 等网络；清理 /tmp 中旧部署包。根盘由 36G/40G（94%）降至 28G/40G（74%，可用 10G）。1Panel systemd 服务 inactive，未卸载。self_backend/self_frontend/self_postgres/octop 均正常，self.liushihao.top 200。
+- 待办：每周定时更新 MCP 与 octop 知识库/skill 及知识库迁移自 self；主机管理（多机器列表、实时监控、发送指令、连接电脑与服务器）。
