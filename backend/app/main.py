@@ -8,7 +8,7 @@ import logging
 import sys
 from app.core.database import init_db, engine
 from app.models.base import Base as ModelBase
-from app.api.v1 import ai, ai_task, ai_tools, local_ai, octop_ppt, apikey, auth, automation, biz, bug, calendar, connmeta, custom, dataset, export, menu, mindmap, plan, ppt, project_info, projlink, prompt as prompt_api, report, screen, system, timezone, user, worklog
+from app.api.v1 import ai, ai_task, ai_tools, local_ai, monitor, octop_ppt, apikey, auth, automation, biz, bug, calendar, connmeta, custom, dataset, export, menu, mindmap, plan, ppt, project_info, projlink, prompt as prompt_api, report, screen, system, timezone, user, worklog
 from app.utils.response import fail_response
 
 # 上传文件（PPT 模板 / 封面）走静态目录
@@ -43,10 +43,13 @@ async def lifespan(app: FastAPI):
             import asyncio as _asyncio
 
             from app.api.v1.automation import scheduler_loop, seed_rest_days
+            from app.api.v1.monitor import sampler_loop
             from app.core.database import SessionLocal
 
             _asyncio.create_task(scheduler_loop(SessionLocal))
             logger.info("自动化调度已启动（每分钟检查）")
+            _asyncio.create_task(sampler_loop())
+            logger.info("服务器监控采样已启动")
             # 内置的法定节假日 / 补班日：启动时幂等同步进 biz_rest_day
             try:
                 _db = SessionLocal()
@@ -179,3 +182,5 @@ app.include_router(octop_ppt.router, prefix="/api/v1/report", tags=["OctopPpt"])
 app.include_router(prompt_api.router, prefix="/api/v1/prompt", tags=["Prompt"])
 # 本地 AI 模型（gateway 嵌入与管理员代理）
 app.include_router(local_ai.router, prefix="/api/v1/local-ai", tags=["LocalAI"])
+# 服务器监控
+app.include_router(monitor.router, prefix="/api/v1/monitor", tags=["Monitor"])
