@@ -98,6 +98,8 @@
 
 ## 9. 实施与验收证据（2026-12-18 CST）
 
+> 交付提交：`1fc589c`（P1/P2 实现、测试、计划与验收证据，已推送 main）。
+
 ### 9.1 落地范围
 
 - 后端新增 `backend/app/api/v1/ai_platform.py`（技能/知识/运行记录/评测/团队/定时 API）、`backend/app/api/v1/ai_control.py`（审批决策/回滚）、`backend/app/services/ai_scheduler.py`（lifespan 调度、条件 UPDATE 原子 claim、写入 SysMessage 通知）；扩展 `backend/app/api/v1/ai.py`、`ai_tools.py`、`backend/app/services/ai_agent.py`、`backend/app/models/ai.py`、`backend/app/core/database.py`、`perms.py` 与 `main.py`。
