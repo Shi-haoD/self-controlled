@@ -13,6 +13,7 @@ import { useAccessStore, useTabbarStore, useUserStore } from '@vben/stores';
 import { ElMessage, ElNotification } from 'element-plus';
 
 import { calendarApi } from '#/api/calendar';
+import AiAssistant from '#/components/ai-assistant/AiAssistant.vue';
 import { $t } from '#/locales';
 import { useAuthStore } from '#/store';
 import LoginForm from '#/views/_core/authentication/login.vue';
@@ -301,6 +302,7 @@ onUnmounted(() => {
       >
         <LoginForm />
       </AuthenticationLoginExpiredModal>
+      <AiAssistant />
     </template>
     <template #lock-screen>
       <LockScreen :avatar @to-login="handleLogout" />

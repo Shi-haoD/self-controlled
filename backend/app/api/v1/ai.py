@@ -607,7 +607,7 @@ async def chat(
     if not provider:
         return fail_response(message="还没有配置可用的服务商，请先到 AI 管理添加", code=4002)
 
-    model = body.get("model") or cfg.model or provider.model
+    model = body.get("model") or provider.model or cfg.model
     messages = _prepare_messages(db, cfg, current_user, body, None)
     if not messages or messages[-1]["role"] != "user":
         return fail_response(message="对话内容不能为空", code=4000)
@@ -686,7 +686,7 @@ async def chat_stream(
     if not provider:
         return fail_response(message="还没有配置可用的服务商，请先到 AI 管理添加", code=4002)
 
-    model = body.get("model") or cfg.model or provider.model
+    model = body.get("model") or provider.model or cfg.model
     messages = _prepare_messages(db, cfg, current_user, body, None)
     if not messages or messages[-1]["role"] != "user":
         return fail_response(message="对话内容不能为空", code=4000)

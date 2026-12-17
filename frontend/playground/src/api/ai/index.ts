@@ -13,6 +13,21 @@ export interface AiProvider {
   createTime?: string;
 }
 
+export interface AiPublicProvider {
+  id: number;
+  name: string;
+  baseUrl?: string;
+  protocol?: string;
+  model: string;
+  models?: string[];
+  modelsPreset?: string[];
+  enabled: number;
+  isDefault: number;
+  keyMask?: string;
+  hasKey?: boolean;
+  remark?: string;
+}
+
 export interface AiConfig {
   systemPrompt: string;
   model: string;
@@ -47,6 +62,9 @@ export interface AiConversation {
 export const aiApi = {
   // 服务商 / Key
   listProviders: () => requestClient.get<AiProvider[]>('/ai/providers'),
+  /** 普通登录用户可用的服务商/模型列表（不含密钥） */
+  publicProviders: () =>
+    requestClient.get<AiPublicProvider[]>('/apikey/providers'),
   /** 后端真正会用的默认模型（is_default 优先） */
   defaultModel: () =>
     requestClient.get<{ providerId: null | number; providerName: string; model: string }>(
