@@ -14,8 +14,9 @@ from sqlalchemy.orm import Session
 
 from app.api.v1.custom import _dec, _enc
 from app.core.deps import get_current_user, get_db
+from app.core.perms import is_superuser
 from app.models.host import HostCommandLog, ManagedHost
-from app.models.user import Role, User
+from app.models.user import User
 from app.utils.response import success_response
 
 router = APIRouter()
@@ -28,11 +29,8 @@ def require_host_admin(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> User:
-    role_code = ""
-    if current_user.role_id:
-        role = db.query(Role).filter(Role.id == current_user.role_id).first()
-        role_code = ((role.role_code if role else "") or "").strip().lower()
-    if (current_user.username or "").strip().lower() == "admin" or role_code == "admin":
+    # 统一走 is_superuser：账号/角色被停用后立即失去管理员能力。
+    if is_superuser(current_user, db):
         return current_user
     raise HTTPException(status_code=403, detail="仅管理员可使用主机管理")
 

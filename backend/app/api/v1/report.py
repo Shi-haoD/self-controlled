@@ -58,7 +58,7 @@ def dashboard(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    is_admin = (current_user.username or "") == "admin"
+    is_admin = is_superuser(current_user, db)
     months_range = _month_range(months)
 
     daily_q = db.query(BizDaily)
@@ -207,7 +207,7 @@ def mindmap(
         )
 
     if kind == "study":
-        is_admin = (current_user.username or "") == "admin"
+        is_admin = is_superuser(current_user, db)
         user_id = current_user.id
         studies_q = db.query(BizStudy)
         if not is_admin and user_id:
@@ -569,7 +569,7 @@ async def generate_report(
         if kind == "weekly":
             end = start + timedelta(days=6)
 
-    is_admin = (current_user.username or "") == "admin"
+    is_admin = is_superuser(current_user, db)
     digest = _data_digest(db, start, end, is_admin, current_user.id)
 
     from app.api.v1.prompt import get_prompt_text  # 本地导入，避免循环引用
@@ -999,7 +999,7 @@ async def weekly_text(
     monday = today - timedelta(days=today.weekday())
     sunday = monday + timedelta(days=6)
 
-    is_admin = (current_user.username or "") == "admin"
+    is_admin = is_superuser(current_user, db)
 
     # ---------- 本周完成情况：按项目聚合 ----------
     def _fetch(start_d, end_d):

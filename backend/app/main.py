@@ -8,7 +8,7 @@ import logging
 import sys
 from app.core.database import init_db, engine
 from app.models.base import Base as ModelBase
-from app.api.v1 import ai, ai_control, ai_platform, ai_task, ai_tools, hosts, local_ai, monitor, octop_ppt, apikey, auth, automation, biz, bug, calendar, connmeta, custom, dataset, export, menu, mindmap, plan, ppt, project_info, projlink, prompt as prompt_api, report, screen, system, timezone, user, worklog
+from app.api.v1 import ai, ai_control, ai_platform, ai_task, ai_tools, ai_workspace, hosts, local_ai, monitor, octop_ppt, apikey, auth, automation, biz, bug, calendar, connmeta, custom, dataset, export, menu, mindmap, plan, ppt, project_info, projlink, prompt as prompt_api, report, screen, system, timezone, user, worklog
 from app.utils.response import fail_response
 
 # 上传文件（PPT 模板 / 封面）走静态目录
@@ -150,6 +150,7 @@ app.include_router(system.router, prefix="/api/v1/system", tags=["System"])
 app.include_router(ai.router, prefix="/api/v1/ai", tags=["AI"])
 app.include_router(ai_platform.router, prefix="/api/v1/ai", tags=["AI Platform"])
 app.include_router(ai_control.router, prefix="/api/v1/ai", tags=["AI Approvals"])
+app.include_router(ai_workspace.router, prefix="/api/v1/ai", tags=["AI Workspace"])
 # 业务模块（日常记录 / 维护项目 / 项目 / 计划 / 问题 / 学习 / 配置）+ 系统管理
 app.include_router(biz.router, prefix="/api/v1", tags=["Biz"])
 # 汇报中心（看板数据 / 思维导图 / AI 报告 / CSV 导出）

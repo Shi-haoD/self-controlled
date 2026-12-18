@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 
 import { ElMessage } from 'element-plus';
 
@@ -21,6 +21,7 @@ import {
   parseToolList,
   prettyValue,
   runStatusMeta,
+  summarizeContext,
 } from './utils';
 
 defineOptions({ name: 'AiAgentRunsPanel' });
@@ -37,6 +38,8 @@ const STATUS_OPTIONS = [
 const loading = ref(false);
 const error = ref('');
 const rows = ref<AiRun[]>([]);
+const detail = ref<AiRunDetail | null>(null);
+const contextSummary = computed(() => summarizeContext(detail.value?.context));
 const total = ref(0);
 const page = ref(1);
 const pageSize = ref(20);
@@ -116,7 +119,6 @@ function onPageSizeChange(value: number) {
 const detailOpen = ref(false);
 const detailLoading = ref(false);
 const detailError = ref('');
-const detail = ref<AiRunDetail | null>(null);
 const detailId = ref<number | null>(null);
 
 async function fetchDetail() {
@@ -418,6 +420,44 @@ onMounted(() => {
               <div class="aia-kv-value">{{ fmtTime(detail.finishTime) }}</div>
             </div>
           </div>
+
+          <section v-if="contextSummary" class="aia-context" aria-label="执行上下文">
+            <div class="aia-section-title">执行上下文</div>
+            <div class="aia-kv-grid">
+              <div class="aia-kv">
+                <div class="aia-kv-label">专家</div>
+                <div class="aia-kv-value">
+                  {{ contextSummary.expertName || '普通助手' }}
+                  <span v-if="contextSummary.expertMeta" class="aia-muted aia-small">
+                    · {{ contextSummary.expertMeta }}
+                  </span>
+                </div>
+              </div>
+              <div class="aia-kv">
+                <div class="aia-kv-label">技能</div>
+                <div class="aia-kv-value">
+                  {{ contextSummary.skillName || '未使用技能' }}
+                  <span v-if="contextSummary.skillMeta" class="aia-muted aia-small">
+                    · {{ contextSummary.skillMeta }}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div v-if="contextSummary.allowedTools.length" class="aia-context-tools">
+              <span class="aia-kv-label">允许工具</span>
+              <div class="aia-tag-list">
+                <el-tag
+                  v-for="name in contextSummary.allowedTools"
+                  :key="name"
+                  size="small"
+                  type="info"
+                  effect="plain"
+                >
+                  {{ name }}
+                </el-tag>
+              </div>
+            </div>
+          </section>
 
           <div v-if="detail.error" class="aia-error" role="alert">
             {{ detail.error }}

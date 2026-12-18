@@ -253,24 +253,21 @@ def _coerce(col, value):
 
 
 def _writable_columns(model):
+    server_managed = {"id", "create_time", "update_time"}
+    # 首次登录改密标记只能由服务端显式赋值（建号/重置/改密），不能由通用 CRUD 请求改写。
+    if model is User:
+        server_managed.add("must_change_password")
     return [
         c
         for c in model.__table__.columns
-        if c.name not in ("id", "create_time", "update_time")
+        if c.name not in server_managed
     ]
-
-
-def _is_admin_user(obj) -> bool:
-    """判断用户是否管理员（role_id=1 或登录名为 admin），用于决定是否强制首次改密。"""
-    role_id = getattr(obj, "role_id", None)
-    username = (getattr(obj, "username", "") or "").strip().lower()
-    return role_id == 1 or username == "admin"
 
 
 # ---------------------------------------------------------------------------
 # 通用查询
 # ---------------------------------------------------------------------------
-def _apply_filters(query, model, params, searchable, user: Optional[User], scoped: bool):
+def _apply_filters(query, model, params, searchable, db: Session, user: Optional[User], scoped: bool):
     cols = {c.name: c for c in model.__table__.columns}
 
     for key, raw in params.items():
@@ -307,7 +304,7 @@ def _apply_filters(query, model, params, searchable, user: Optional[User], scope
 
     if scoped and user is not None and "user_id" in cols:
         # 日常记录/学习记录默认只看自己；管理员看全部
-        if getattr(user, "username", "") != "admin":
+        if not is_superuser(user, db):
             query = query.filter(cols["user_id"] == user.id)
 
     return query
@@ -407,7 +404,7 @@ def _list_entity(model, searchable, order_col, scoped, db, user, request: Reques
     page_size = min(int(params.get("pageSize") or 20), 5000)
 
     query = db.query(model)
-    query = _apply_filters(query, model, params, searchable, user, scoped)
+    query = _apply_filters(query, model, params, searchable, db, user, scoped)
 
     order_by = params.get("orderBy")
     if order_by and hasattr(model, order_by):
@@ -532,13 +529,13 @@ def _register(prefix: str, entities: Dict[str, Tuple], tag: str):
         # 项目：多选负责人/部门 → 同步成名称字符串（看板/统计按名称匹配）
         if model is BizProject:
             _sync_project_names(db, obj)
-        # 用户：密码加密 + 新建非管理员用户首次登录强制改密（admin 自身保持 False）
+        # 用户：密码加密 + 新建账号一律首次登录强制改密（含管理员，避免临时口令长期有效）
         if model is User:
             pwd = body.get("password") or "123456"
             obj.password = get_password_hash(pwd)
             if not obj.real_name:
                 obj.real_name = obj.username
-            obj.must_change_password = not _is_admin_user(obj)
+            obj.must_change_password = True
         # 日常记录：自动补填报人 + 计算工时差
         if model is BizDaily:
             obj.user_id = current_user.id
@@ -593,6 +590,8 @@ def _register(prefix: str, entities: Dict[str, Tuple], tag: str):
 
         if model is User and body.get("password"):
             obj.password = get_password_hash(body["password"])
+            # 管理员经通用编辑接口改密后，同样要求用户下次登录先改密。
+            obj.must_change_password = True
         if model is BizDaily:
             obj.diff_hours = round((obj.actual_hours or 0) - (obj.plan_hours or 0), 2)
         if model is BizProject:
@@ -993,7 +992,7 @@ def work_stats(
         q = q.filter(BizDaily.work_date >= date.fromisoformat(date_from[:10]))
     if date_to:
         q = q.filter(BizDaily.work_date <= date.fromisoformat(date_to[:10]))
-    if getattr(current_user, "username", "") != "admin":
+    if not is_superuser(current_user, db):
         q = q.filter(BizDaily.user_id == current_user.id)
 
     rows = q.all()
@@ -1188,8 +1187,9 @@ def reset_password(
         return fail_response(message="用户不存在", code=4004)
     pwd = body.get("password") or "123456"
     row.password = get_password_hash(pwd)
+    row.must_change_password = True
     db.commit()
-    return success_response(message="密码已重置")
+    return success_response(message="密码已重置，用户下次登录需修改密码")
 
 
 @router.post(

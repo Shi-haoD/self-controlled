@@ -8,6 +8,8 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import {
   aiApi,
   type AiConversation,
+  type AiExpert,
+  type AiExpertSummary,
   type AiMessageStep,
   type AiPublicProvider,
 } from '#/api/ai';
@@ -17,11 +19,20 @@ import {
   type AiCitation,
   type AiSkill,
 } from '#/api/ai/platform';
+import {
+  type AiDocumentArtifactInfo,
+  artifactOfResult,
+  downloadErrorText,
+  fmtBytes,
+  quickPromptsOf,
+  triggerBlobDownload,
+} from '#/views/ai/agent/utils';
 
 interface ChatStep extends AiMessageStep {
   running?: boolean;
   citations?: AiCitation[];
   approvalId?: null | number;
+  document?: AiDocumentArtifactInfo | null;
 }
 
 interface ChatApproval extends AiApproval {
@@ -38,6 +49,7 @@ interface ChatMsg {
   runError?: string;
   runId?: number;
   approvals?: ChatApproval[];
+  expert?: AiExpertSummary | null;
 }
 
 interface ModelGroup {
@@ -52,7 +64,12 @@ const apiBase =
 const TOOLS_STORAGE_KEY = 'sc-ai-assistant-readonly-tools';
 const NEAR_BOTTOM_GAP = 48;
 const toolsHint =
-  '开启后 AI 可以调用只读工具查询数据；关闭后仅进行普通对话。';
+  '开启后 AI 可以调用只读工具查询数据；关闭后仅进行普通对话，并取消已选专家。';
+const EXPERT_AUTO_NOTE = '已自动开启只读工具：专家仅支持 Agent 模式。';
+const EXPERT_OFF_NOTE =
+  '已关闭只读工具并取消专家选择：专家仅支持 Agent 模式，当前为普通对话。';
+const EXPERT_MISMATCH_NOTE =
+  '专家仅支持 Agent 模式。已取消专家选择，当前为普通对话。';
 
 const open = ref(false);
 const loaded = ref(false);
@@ -83,6 +100,29 @@ const skillId = ref<null | number>(null);
 const skills = ref<AiSkill[]>([]);
 const skillsLoading = ref(false);
 const skillsError = ref('');
+const experts = ref<AiExpert[]>([]);
+const expertsLoading = ref(false);
+const expertsError = ref('');
+const expertId = ref<null | number>(null);
+const expertModeNotice = ref('');
+const selectedExpert = computed<AiExpert | null>(
+  () => experts.value.find((expert) => expert.id === expertId.value) || null,
+);
+const selectedExpertSummary = computed<AiExpertSummary | null>(() => {
+  const expert = selectedExpert.value;
+  if (!expert) return null;
+  return {
+    id: expert.id,
+    code: expert.code,
+    name: expert.name,
+    emoji: expert.emoji,
+    version: versionText(expert.version),
+  };
+});
+const selectedExpertPrompts = computed<string[]>(() =>
+  selectedExpert.value ? quickPromptsOf(selectedExpert.value.quickPrompts) : [],
+);
+const downloadingArtifactId = ref<number | null>(null);
 const approvalBusyIds = ref<string[]>([]);
 const approvalNow = ref(Date.now());
 let approvalClock: number | undefined;
@@ -162,8 +202,48 @@ function saveToolsPreference(value: boolean) {
 
 watch(toolsEnabled, (value) => {
   saveToolsPreference(value);
-  if (value) void loadSkills();
+  if (value) {
+    if (expertModeNotice.value === EXPERT_OFF_NOTE) {
+      expertModeNotice.value = '';
+    }
+    void loadSkills();
+    return;
+  }
+  if (expertId.value !== null) {
+    expertId.value = null;
+    expertModeNotice.value = EXPERT_OFF_NOTE;
+    ElMessage.warning(EXPERT_OFF_NOTE);
+  }
 });
+
+watch(expertId, (value, oldValue) => {
+  if (value === null) {
+    if (oldValue !== null && expertModeNotice.value === EXPERT_AUTO_NOTE) {
+      expertModeNotice.value = '';
+    }
+    return;
+  }
+  if (toolsEnabled.value) {
+    expertModeNotice.value = '';
+    return;
+  }
+  // 专家只在 Agent 模式生效：选择专家时自动开启只读工具，绝不发出 expertId + chat。
+  toolsEnabled.value = true;
+  expertModeNotice.value = EXPERT_AUTO_NOTE;
+  ElMessage.warning(EXPERT_AUTO_NOTE);
+});
+
+function dismissExpertModeNotice() {
+  expertModeNotice.value = '';
+}
+
+/** 在切换模型、载入或新建会话后再次核对“专家必须处于 Agent 模式”的不变量。 */
+function ensureExpertModeConsistent() {
+  if (expertId.value === null || toolsEnabled.value) return;
+  expertId.value = null;
+  expertModeNotice.value = EXPERT_MISMATCH_NOTE;
+  ElMessage.warning(EXPERT_MISMATCH_NOTE);
+}
 
 function fmtTime(t?: string) {
   if (!t) return '';
@@ -329,7 +409,7 @@ function normalizeSteps(raw: unknown): ChatStep[] {
         typeof rawId === 'number' || typeof rawId === 'string'
           ? rawId
           : 'history-step-' + index;
-      return {
+      const step: ChatStep = {
         id,
         name:
           typeof value.name === 'string' && value.name ? value.name : '工具',
@@ -358,6 +438,8 @@ function normalizeSteps(raw: unknown): ChatStep[] {
         approvalId: numberOrNull(value.approvalId),
         running: false,
       };
+      step.document = documentOfStep(step);
+      return step;
     });
 }
 
@@ -447,6 +529,53 @@ function extractCitations(direct: unknown, result: unknown): AiCitation[] {
 function stepCitations(step: ChatStep): AiCitation[] {
   if (step.citations?.length) return step.citations;
   return extractCitations(undefined, step.result);
+}
+
+function documentOfStep(step: ChatStep): AiDocumentArtifactInfo | null {
+  if (step.ok === false || step.error) return null;
+  return artifactOfResult(step.result);
+}
+
+async function downloadDocument(doc: AiDocumentArtifactInfo) {
+  if (!doc.artifactId) {
+    ElMessage.error('文档缺少下载标识，请刷新会话后重试');
+    return;
+  }
+  if (downloadingArtifactId.value !== null) return;
+  downloadingArtifactId.value = doc.artifactId;
+  try {
+    const blob = await aiApi.downloadArtifact(doc.artifactId);
+    if (!(blob instanceof Blob)) {
+      throw new Error('服务端未返回文档文件');
+    }
+    if ((blob.type || '').includes('application/json')) {
+      let message = '文档下载失败，请稍后重试';
+      try {
+        const text = await blob.text();
+        try {
+          const parsed = JSON.parse(text) as Record<string, unknown>;
+          if (typeof parsed.message === 'string' && parsed.message) {
+            message = parsed.message;
+          } else if (typeof parsed.detail === 'string' && parsed.detail) {
+            message = parsed.detail;
+          }
+        } catch {
+          /* 不是 JSON 时使用兜底文案 */
+        }
+      } catch {
+        /* 读取错误响应失败时使用兜底文案 */
+      }
+      throw new Error(message);
+    }
+    triggerBlobDownload(blob, doc.filename || 'document');
+    ElMessage.success('文档已开始下载');
+  } catch (error) {
+    ElMessage.error(
+      await downloadErrorText(error, '文档下载失败，请稍后重试'),
+    );
+  } finally {
+    downloadingArtifactId.value = null;
+  }
 }
 
 function citationTitle(citation: AiCitation) {
@@ -755,6 +884,97 @@ function skillLabel(skill: AiSkill) {
   return skill.title + (skill.version ? ' · v' + skill.version : '');
 }
 
+function versionText(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed || undefined;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return undefined;
+}
+
+function normalizeExpertSummary(raw: unknown): AiExpertSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  const id = numberOrNull(value.id);
+  const name = typeof value.name === 'string' ? value.name.trim() : '';
+  const code = typeof value.code === 'string' ? value.code.trim() : '';
+  if (id === null && !name && !code) return null;
+  const summary: AiExpertSummary = {};
+  if (id !== null) summary.id = id;
+  if (code) summary.code = code;
+  if (name) summary.name = name;
+  if (typeof value.emoji === 'string' && value.emoji) summary.emoji = value.emoji;
+  const version = versionText(value.version);
+  if (version) summary.version = version;
+  return summary;
+}
+
+function expertFromContext(raw: unknown): AiExpertSummary | null {
+  let context = raw;
+  if (typeof context === 'string') {
+    try {
+      context = JSON.parse(context);
+    } catch {
+      return null;
+    }
+  }
+  if (!context || typeof context !== 'object') return null;
+  const value = context as Record<string, unknown>;
+  return normalizeExpertSummary(
+    value.expert ?? value.expertInfo ?? value.expert_info,
+  );
+}
+
+function expertBadgeName(expert: AiExpertSummary) {
+  return [expert.emoji, expert.name || expert.code || 'AI 专家']
+    .filter(Boolean)
+    .join(' ');
+}
+
+function expertBadgeMeta(expert: AiExpertSummary) {
+  const parts: string[] = [];
+  if (expert.code && expert.code !== expert.name) parts.push(expert.code);
+  if (expert.version) parts.push('v' + expert.version);
+  return parts.join(' · ');
+}
+
+function expertOptionLabel(expert: AiExpert) {
+  const emoji = expert.emoji ? expert.emoji + ' ' : '';
+  const name = expert.name || expert.code || '未命名专家';
+  return emoji + name + (expert.tagline ? ' · ' + expert.tagline : '');
+}
+
+async function loadExperts() {
+  if (expertsLoading.value) return;
+  expertsLoading.value = true;
+  expertsError.value = '';
+  try {
+    const response = await aiApi.listExperts();
+    const rows: AiExpert[] = Array.isArray(response)
+      ? (response as unknown as AiExpert[])
+      : Array.isArray((response as { items?: AiExpert[] }).items)
+        ? (response as { items: AiExpert[] }).items
+        : [];
+    const usable = rows.filter(
+      (expert) => expert.enabled !== false && expert.enabled !== 0,
+    );
+    experts.value = usable;
+    if (
+      expertId.value !== null &&
+      !usable.some((expert) => expert.id === expertId.value)
+    ) {
+      expertId.value = null;
+    }
+  } catch (error) {
+    expertsError.value = errorMessage(error, '加载专家失败');
+  } finally {
+    expertsLoading.value = false;
+  }
+}
+
 
 function isStepsOpen(index: number) {
   return !closedStepGroups.value.has(index);
@@ -868,6 +1088,8 @@ function newConversation() {
   input.value = '';
   autoFollow.value = true;
   showBackToBottom.value = false;
+  expertModeNotice.value = '';
+  ensureExpertModeConsistent();
   nextTick(() => {
     resizeInput();
     inputRef.value?.focus();
@@ -902,6 +1124,7 @@ async function selectConversation(c: AiConversation) {
               ? m.runError
               : undefined,
           runId: runId !== null && runId > 0 ? runId : undefined,
+          expert: expertFromContext(raw.context),
           approvals: [],
         };
       });
@@ -911,6 +1134,8 @@ async function selectConversation(c: AiConversation) {
     mobileHistoryOpen.value = false;
     autoFollow.value = true;
     showBackToBottom.value = false;
+    expertModeNotice.value = '';
+    ensureExpertModeConsistent();
     scrollToBottom(true);
   } catch (e: unknown) {
     ElMessage.error(errorMessage(e, '加载会话失败'));
@@ -967,6 +1192,20 @@ async function send() {
     ElMessage.info('会话正在加载，请稍候');
     return;
   }
+  const mode: 'agent' | 'chat' = toolsEnabled.value ? 'agent' : 'chat';
+  // 发送前的最后防线：专家只属于 Agent 模式，不能静默降级为 chat。
+  if (mode === 'chat' && expertId.value !== null) {
+    expertId.value = null;
+    expertModeNotice.value = EXPERT_MISMATCH_NOTE;
+    ElMessage.warning(
+      '专家仅支持 Agent 模式，本次未发送；已取消专家选择，请确认后重试。',
+    );
+    return;
+  }
+  expertModeNotice.value = '';
+  const expertForRun = mode === 'agent' ? expertId.value : null;
+  const expertSummaryForRun =
+    mode === 'agent' ? selectedExpertSummary.value : null;
 
   const history = messages.value
     .filter(
@@ -986,6 +1225,7 @@ async function send() {
     content: '',
     pending: true,
     steps: [],
+    expert: expertSummaryForRun,
     approvals: [],
   });
   input.value = '';
@@ -996,7 +1236,6 @@ async function send() {
   scrollToBottom(true);
   const ctrl = new AbortController();
   abortCtrl.value = ctrl;
-  const mode = toolsEnabled.value ? 'agent' : 'chat';
 
   try {
     const payload: Record<string, any> = {
@@ -1006,6 +1245,7 @@ async function send() {
       mode,
     };
     if (conversationId.value) payload.conversationId = conversationId.value;
+    if (expertForRun !== null) payload.expertId = expertForRun;
     if (mode === 'agent' && skillId.value !== null) {
       payload.skillId = skillId.value;
     }
@@ -1110,6 +1350,9 @@ async function send() {
             current.runStatus = 'running';
             const runId = numberOrNull(obj.runId);
             if (runId !== null && runId > 0) current.runId = runId;
+            const expert =
+              normalizeExpertSummary(obj.expert) ?? expertFromContext(obj);
+            if (expert) current.expert = expert;
           }
           break;
         }
@@ -1131,6 +1374,7 @@ async function send() {
                 ? obj.title
                 : undefined,
             args: obj.args,
+            document: null,
             running: true,
           });
           scrollToBottom();
@@ -1154,6 +1398,9 @@ async function send() {
             typeof obj.durationMs === 'number' ? obj.durationMs : undefined;
           if (typeof obj.error === 'string') step.error = obj.error;
           step.citations = extractCitations(obj.citations, step.result);
+          const approvalId = numberOrNull(obj.approvalId);
+          if (approvalId !== null) step.approvalId = approvalId;
+          step.document = documentOfStep(step);
           scrollToBottom();
           break;
         }
@@ -1539,6 +1786,7 @@ watch(open, async (visible) => {
   }
   await ensureLoaded();
   if (!open.value) return;
+  void loadExperts();
   if (toolsEnabled.value) void loadSkills();
   await nextTick();
   autoFollow.value = true;
@@ -1738,7 +1986,9 @@ onBeforeUnmount(() => {
                 size="small"
                 class="sc-ai-model-select"
                 placeholder="默认模型"
+                aria-label="选择模型"
                 popper-class="sc-ai-assist-popper"
+                @change="ensureExpertModeConsistent"
               >
                 <el-option :label="defaultLabel" value="" />
                 <el-option-group
@@ -1756,11 +2006,52 @@ onBeforeUnmount(() => {
               </el-select>
 
               <el-select
+                v-model="expertId"
+                size="small"
+                class="sc-ai-model-select sc-ai-expert-select"
+                placeholder="普通助手（不使用专家）"
+                aria-label="选择 AI 专家"
+                popper-class="sc-ai-assist-popper"
+                :loading="expertsLoading"
+                :disabled="sending || loadingConv"
+                :title="
+                  expertsError ||
+                  (toolsEnabled
+                    ? '选择 AI 专家'
+                    : '选择专家将自动开启只读工具（专家仅支持 Agent 模式）')
+                "
+              >
+                <el-option label="普通助手（不使用专家）" :value="null" />
+                <el-option
+                  v-for="e in experts"
+                  :key="e.id"
+                  :label="expertOptionLabel(e)"
+                  :value="e.id"
+                />
+                <template #empty>
+                  <div class="sc-ai-skill-empty">
+                    <template v-if="expertsLoading">正在加载专家…</template>
+                    <template v-else-if="expertsError">{{ expertsError }}</template>
+                    <template v-else>暂无可用专家</template>
+                  </div>
+                </template>
+              </el-select>
+              <span
+                v-if="expertsError"
+                class="sc-ai-skill-error"
+                :title="expertsError"
+              >
+                专家加载失败
+                <button type="button" @click="loadExperts">重试</button>
+              </span>
+
+              <el-select
                 v-if="toolsEnabled"
                 v-model="skillId"
                 size="small"
                 class="sc-ai-model-select sc-ai-skill-select"
                 placeholder="选择技能"
+                aria-label="选择技能（Agent 模式）"
                 popper-class="sc-ai-assist-popper"
                 :disabled="sending || loadingConv"
                 :title="skillsError || '技能（Agent 模式）'"
@@ -1818,6 +2109,23 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <div
+            v-if="expertModeNotice"
+            class="sc-ai-mode-note"
+            role="status"
+            aria-live="polite"
+          >
+            <span class="sc-ai-mode-note-text">{{ expertModeNotice }}</span>
+            <button
+              type="button"
+              class="sc-ai-mode-note-close"
+              aria-label="关闭专家模式提示"
+              @click="dismissExpertModeNotice"
+            >
+              ×
+            </button>
+          </div>
+
           <div v-if="sending" class="sc-ai-busy-note" role="status">
             <span class="sc-ai-spinner" aria-hidden="true"></span>
             <span>
@@ -1834,22 +2142,59 @@ onBeforeUnmount(() => {
               @scroll="onMessagesScroll"
             >
               <div v-if="!messages.length" class="sc-ai-empty">
-                <div class="sc-ai-empty-logo" aria-hidden="true">AI</div>
-                <h3 class="sc-ai-empty-title">有什么可以帮你？</h3>
-                <p class="sc-ai-empty-desc">
-                  工作记录、项目信息、述职报告都可以直接问；需要查数据时可以使用只读工具。
-                </p>
-                <div class="sc-ai-suggests">
-                  <button
-                    v-for="s in suggestions"
-                    :key="s"
-                    class="sc-ai-suggest"
-                    type="button"
-                    @click="useSuggestion(s)"
-                  >
-                    {{ s }}
-                  </button>
+                <div
+                  class="sc-ai-empty-logo"
+                  :class="{ 'is-expert': !!selectedExpert }"
+                  aria-hidden="true"
+                >
+                  {{ selectedExpert?.emoji || 'AI' }}
                 </div>
+                <template v-if="selectedExpert">
+                  <h3 class="sc-ai-empty-title">{{ selectedExpert.name }}</h3>
+                  <p v-if="selectedExpert.tagline" class="sc-ai-expert-tagline">
+                    {{ selectedExpert.tagline }}
+                  </p>
+                  <p class="sc-ai-empty-desc">
+                    {{
+                      selectedExpert.welcome ||
+                      selectedExpert.description ||
+                      '在下方输入你的需求，开始与专家对话。'
+                    }}
+                  </p>
+                  <template v-if="selectedExpertPrompts.length">
+                    <div class="sc-ai-expert-prompts">
+                      <button
+                        v-for="(prompt, pi) in selectedExpertPrompts"
+                        :key="'expert-prompt-' + pi"
+                        class="sc-ai-suggest sc-ai-expert-prompt"
+                        type="button"
+                        @click="useSuggestion(prompt)"
+                      >
+                        {{ prompt }}
+                      </button>
+                    </div>
+                    <p class="sc-ai-expert-prompts-hint">
+                      点击问题仅填入输入框，可修改后发送
+                    </p>
+                  </template>
+                </template>
+                <template v-else>
+                  <h3 class="sc-ai-empty-title">有什么可以帮你？</h3>
+                  <p class="sc-ai-empty-desc">
+                    工作记录、项目信息、述职报告都可以直接问；需要查数据时可以使用只读工具。
+                  </p>
+                  <div class="sc-ai-suggests">
+                    <button
+                      v-for="s in suggestions"
+                      :key="s"
+                      class="sc-ai-suggest"
+                      type="button"
+                      @click="useSuggestion(s)"
+                    >
+                      {{ s }}
+                    </button>
+                  </div>
+                </template>
               </div>
 
               <div
@@ -1866,6 +2211,21 @@ onBeforeUnmount(() => {
                   AI
                 </div>
                 <div class="sc-ai-msg-wrap">
+                  <div
+                    v-if="m.role === 'assistant' && m.expert"
+                    class="sc-ai-expert-badge"
+                  >
+                    <span class="sc-ai-expert-badge-name">{{
+                      expertBadgeName(m.expert)
+                    }}</span>
+                    <span
+                      v-if="expertBadgeMeta(m.expert)"
+                      class="sc-ai-expert-badge-meta"
+                    >
+                      {{ expertBadgeMeta(m.expert) }}
+                    </span>
+                  </div>
+
                   <section
                     v-if="m.steps && m.steps.length"
                     class="sc-ai-steps"
@@ -1969,6 +2329,50 @@ onBeforeUnmount(() => {
                               </div>
                             </div>
                           </details>
+
+                          <div v-if="s.document" class="sc-ai-doc-card">
+                            <div class="sc-ai-doc-icon" aria-hidden="true">
+                              {{ (s.document.format || 'DOC').toUpperCase() }}
+                            </div>
+                            <div class="sc-ai-doc-main">
+                              <div class="sc-ai-doc-title">
+                                {{
+                                  s.document.title ||
+                                  s.document.filename ||
+                                  '生成的文档'
+                                }}
+                              </div>
+                              <div class="sc-ai-doc-meta">
+                                <span v-if="s.document.format">{{
+                                  s.document.format.toUpperCase()
+                                }}</span>
+                                <span
+                                  v-if="typeof s.document.sizeBytes === 'number'"
+                                >{{ fmtBytes(s.document.sizeBytes) }}</span>
+                                <span v-if="s.document.filename">{{
+                                  s.document.filename
+                                }}</span>
+                              </div>
+                              <div v-if="s.document.note" class="sc-ai-doc-note">
+                                {{ s.document.note }}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              class="sc-ai-doc-download"
+                              :disabled="
+                                !s.document.artifactId ||
+                                downloadingArtifactId !== null
+                              "
+                              @click="downloadDocument(s.document)"
+                            >
+                              {{
+                                downloadingArtifactId === s.document.artifactId
+                                  ? '下载中…'
+                                  : '下载文档'
+                              }}
+                            </button>
+                          </div>
 
                           <div
                             v-if="stepCitations(s).length"
@@ -2288,6 +2692,7 @@ onBeforeUnmount(() => {
   --sc-ai-shadow-small: 0 4px 14px rgb(0 0 0 / 12%);
   --sc-ai-shadow-fab: 0 10px 26px
     color-mix(in srgb, var(--sc-ai-primary) 32%, transparent);
+  color-scheme: light;
 }
 
 /* playground 没有加载 Element Plus dark css-vars，因此按项目的 html.dark 约定覆写局部 token。 */
@@ -2309,6 +2714,7 @@ html.dark .sc-ai-assist-popper {
   --sc-ai-success: hsl(var(--success));
   --sc-ai-warning: hsl(var(--warning));
   --sc-ai-code-bg: hsl(var(--background-deep));
+  color-scheme: dark;
 }
 
 .sc-ai-fab {
@@ -2388,6 +2794,16 @@ html.dark .sc-ai-assist-popper {
   background: currentColor;
   border-radius: 50%;
   animation: sc-ai-pulse 1.1s ease-in-out infinite;
+}
+
+/* 所有自定义按钮、折叠标题均提供可见键盘焦点环。 */
+.sc-ai-assist-modal :where(button, a[href], summary, [tabindex]:not([tabindex='-1'])):focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
+}
+
+.sc-ai-assist-modal :where(button:disabled, [aria-disabled='true']) {
+  cursor: not-allowed;
 }
 
 .sc-ai-assist-modal .el-dialog {
@@ -2777,6 +3193,7 @@ html.dark .sc-ai-assist-popper {
 .sc-ai-toolbar-main {
   display: flex;
   flex: 1 1 250px;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: center;
   min-width: 0;
@@ -2954,6 +3371,54 @@ html.dark .sc-ai-assist-popper {
 .sc-ai-assist-popper .el-select-group__title {
   font-size: 12px;
   color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-mode-note {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 16px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-2);
+  background: var(--sc-ai-primary-soft);
+  border-bottom: 1px solid
+    color-mix(in srgb, var(--sc-ai-primary) 24%, var(--sc-ai-border));
+}
+
+.sc-ai-mode-note-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sc-ai-mode-note-close {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  color: var(--sc-ai-text-muted);
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+}
+
+.sc-ai-mode-note-close:hover {
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-soft);
+}
+
+.sc-ai-mode-note-close:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
 }
 
 .sc-ai-busy-note {
@@ -3766,6 +4231,16 @@ html.dark .sc-ai-assist-popper {
   cursor: pointer;
   background: none;
   border: 0;
+  border-radius: 3px;
+}
+
+.sc-ai-skill-error button:hover {
+  text-decoration: none;
+}
+
+.sc-ai-skill-error button:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
 }
 
 /* 知识库引用来源 */
@@ -4098,6 +4573,171 @@ html.dark .sc-ai-assist-popper {
   opacity: 0.55;
 }
 
+/* 专家选择与身份徽标 */
+.sc-ai-toolbar-main .sc-ai-expert-select {
+  flex: 1 1 180px;
+  max-width: 320px;
+}
+
+.sc-ai-empty-logo.is-expert {
+  font-size: 24px;
+  line-height: 1;
+}
+
+.sc-ai-expert-tagline {
+  margin: 6px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--sc-ai-primary);
+  overflow-wrap: anywhere;
+}
+
+.sc-ai-expert-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+  width: min(640px, 100%);
+  margin-top: 16px;
+}
+
+.sc-ai-expert-prompts .sc-ai-expert-prompt {
+  flex: 0 1 auto;
+  width: auto;
+  max-width: 100%;
+}
+
+.sc-ai-expert-prompts-hint {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-expert-badge {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 9px;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  background: var(--sc-ai-primary-soft);
+  border: 1px solid color-mix(in srgb, var(--sc-ai-primary) 24%, var(--sc-ai-border));
+  border-radius: 999px;
+}
+
+.sc-ai-expert-badge-name {
+  font-weight: 600;
+  color: var(--sc-ai-text);
+  overflow-wrap: anywhere;
+}
+
+.sc-ai-expert-badge-meta {
+  font-size: 11px;
+  color: var(--sc-ai-text-muted);
+}
+
+/* generate_document 文档卡片 */
+.sc-ai-doc-card {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  margin-top: 10px;
+  background: color-mix(in srgb, var(--sc-ai-primary) 5%, var(--sc-ai-bg));
+  border: 1px solid color-mix(in srgb, var(--sc-ai-primary) 22%, var(--sc-ai-border));
+  border-radius: 12px;
+}
+
+.sc-ai-doc-icon {
+  display: inline-flex;
+  flex: 0 0 40px;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  overflow: hidden;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--sc-ai-primary);
+  background: var(--sc-ai-primary-soft);
+  border-radius: 10px;
+}
+
+.sc-ai-doc-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sc-ai-doc-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--sc-ai-text);
+  overflow-wrap: anywhere;
+}
+
+.sc-ai-doc-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-doc-meta span {
+  overflow-wrap: anywhere;
+}
+
+.sc-ai-doc-note {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-2);
+}
+
+.sc-ai-doc-download {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 12px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--sc-ai-on-primary);
+  white-space: nowrap;
+  cursor: pointer;
+  background: var(--sc-ai-primary);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  transition: filter 0.14s ease;
+}
+
+.sc-ai-doc-download:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+
+.sc-ai-doc-download:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
+}
+
+.sc-ai-doc-download:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 @media (max-width: 760px) {
   .sc-ai-toolbar-main {
     flex-wrap: wrap;
@@ -4156,6 +4796,7 @@ html.dark .sc-ai-assist-popper {
     max-width: none;
   }
 
+  .sc-ai-mode-note,
   .sc-ai-busy-note {
     padding: 7px 12px;
   }
@@ -4200,6 +4841,27 @@ html.dark .sc-ai-assist-popper {
 @media (max-width: 560px) {
   .sc-ai-suggests {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sc-ai-expert-prompts {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .sc-ai-expert-prompts .sc-ai-expert-prompt {
+    width: 100%;
+  }
+
+  .sc-ai-doc-card {
+    flex-wrap: wrap;
+  }
+
+  .sc-ai-doc-main {
+    flex: 1 1 calc(100% - 50px);
+  }
+
+  .sc-ai-doc-download {
+    width: 100%;
   }
 }
 

@@ -11,7 +11,7 @@ from fastapi import APIRouter, Body, Depends
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
-from app.core.perms import require_perm
+from app.core.perms import is_superuser, require_perm
 from app.models.ai import AiApiKey, AiConfig, AiKeyAudit, AiProvider
 from app.models.user import User
 from app.utils.response import fail_response, success_response
@@ -142,8 +142,8 @@ def _row(k: AiApiKey, with_full: bool = False) -> Dict[str, Any]:
     }
 
 
-def _is_admin(user: User) -> bool:
-    return getattr(user, "username", "") == "admin"
+def _is_admin(user: User, db: Session) -> bool:
+    return is_superuser(user, db)
 
 
 @router.get("/keys", summary="Key 列表（管理员看公共，个人看私有）")
@@ -171,7 +171,7 @@ def create_key(
     if not body.get("name") or not plain:
         return fail_response(message="名称和 Key 不能为空", code=4000)
     scope = body.get("scope") or "public"
-    if scope == "public" and not _is_admin(current_user):
+    if scope == "public" and not _is_admin(current_user, db):
         return fail_response(message="只有管理员能创建公共 Key", code=4003)
     if scope == "private":
         # 私有 key 任何登录用户都可以为自己创建
@@ -207,9 +207,9 @@ def update_key(
     row = db.query(AiApiKey).filter(AiApiKey.id == kid).first()
     if not row:
         return fail_response(message="Key 不存在", code=4004)
-    if row.scope == "public" and not _is_admin(current_user):
+    if row.scope == "public" and not _is_admin(current_user, db):
         return fail_response(message="只有管理员能修改公共 Key", code=4003)
-    if row.scope == "private" and row.owner_id != current_user.id and not _is_admin(current_user):
+    if row.scope == "private" and row.owner_id != current_user.id and not _is_admin(current_user, db):
         return fail_response(message="无权修改他人的私有 Key", code=4003)
 
     if "name" in body:
@@ -242,7 +242,7 @@ def delete_key(
     row = db.query(AiApiKey).filter(AiApiKey.id == kid).first()
     if not row:
         return fail_response(message="Key 不存在", code=4004)
-    if row.scope == "public" and not _is_admin(current_user):
+    if row.scope == "public" and not _is_admin(current_user, db):
         return fail_response(message="只有管理员能删除公共 Key", code=4003)
     _audit(db, row, "delete", current_user, row.key_mask or "")
     db.delete(row)
@@ -259,7 +259,7 @@ async def test_key(
     row = db.query(AiApiKey).filter(AiApiKey.id == kid).first()
     if not row:
         return fail_response(message="Key 不存在", code=4004)
-    if row.scope == "public" and not _is_admin(current_user):
+    if row.scope == "public" and not _is_admin(current_user, db):
         return fail_response(message="只有管理员能测试公共 Key", code=4003)
 
     plain = decrypt_key(row.key_encrypted)
@@ -323,9 +323,9 @@ async def key_models(
     row = db.query(AiApiKey).filter(AiApiKey.id == kid).first()
     if not row:
         return fail_response(message="Key 不存在", code=4004)
-    if row.scope == "public" and not _is_admin(current_user):
+    if row.scope == "public" and not _is_admin(current_user, db):
         return fail_response(message="只有管理员能读取公共 Key 的模型", code=4003)
-    if row.scope == "private" and row.owner_id != current_user.id and not _is_admin(current_user):
+    if row.scope == "private" and row.owner_id != current_user.id and not _is_admin(current_user, db):
         return fail_response(message="无权读取他人的私有 Key", code=4003)
 
     plain = decrypt_key(row.key_encrypted)

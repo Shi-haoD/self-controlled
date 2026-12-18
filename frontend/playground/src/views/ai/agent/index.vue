@@ -3,7 +3,9 @@ import { ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import ApprovalsPanel from './ApprovalsPanel.vue';
+import ArtifactsPanel from './ArtifactsPanel.vue';
 import EvalPanel from './EvalPanel.vue';
+import ExpertsPanel from './ExpertsPanel.vue';
 import KnowledgePanel from './KnowledgePanel.vue';
 import RunsPanel from './RunsPanel.vue';
 import SchedulesPanel from './SchedulesPanel.vue';
@@ -14,13 +16,23 @@ import './agent.css';
 
 defineOptions({ name: 'AiAgentCenter' });
 
-type AgentTab = 'eval' | 'governance' | 'knowledge' | 'runs' | 'skills' | 'teams';
+type AgentTab =
+  | 'artifacts'
+  | 'eval'
+  | 'experts'
+  | 'governance'
+  | 'knowledge'
+  | 'runs'
+  | 'skills'
+  | 'teams';
 
 const tabs: Array<{ key: AgentTab; label: string }> = [
   { key: 'runs', label: '运行记录' },
   { key: 'eval', label: '评测集' },
   { key: 'skills', label: '技能' },
+  { key: 'experts', label: '专家' },
   { key: 'knowledge', label: '知识库' },
+  { key: 'artifacts', label: '文档' },
   { key: 'teams', label: '团队' },
   { key: 'governance', label: '审批与定时' },
 ];
@@ -66,7 +78,7 @@ function refreshCurrent() {
         <div>
           <div class="aia-eyebrow">AI Assistant · Control Center</div>
           <h1>AI 运行中心</h1>
-          <p>查看运行记录与评测结果，管理技能、知识库、团队，以及审批与定时任务。</p>
+          <p>查看运行记录与评测结果，管理技能、专家、知识库、文档、团队，以及审批与定时任务。</p>
         </div>
         <div class="aia-hero-actions">
           <el-button size="small" @click="refreshCurrent">刷新当前页</el-button>
@@ -96,9 +108,14 @@ function refreshCurrent() {
         />
         <EvalPanel v-else-if="activeTab === 'eval'" :key="'eval-' + refreshKey" />
         <SkillsPanel v-else-if="activeTab === 'skills'" :key="'skills-' + refreshKey" />
+        <ExpertsPanel v-else-if="activeTab === 'experts'" :key="'experts-' + refreshKey" />
         <KnowledgePanel
           v-else-if="activeTab === 'knowledge'"
           :key="'knowledge-' + refreshKey"
+        />
+        <ArtifactsPanel
+          v-else-if="activeTab === 'artifacts'"
+          :key="'artifacts-' + refreshKey"
         />
         <TeamsPanel v-else-if="activeTab === 'teams'" :key="'teams-' + refreshKey" />
         <div v-else-if="activeTab === 'governance'" class="aia-governance">

@@ -773,7 +773,7 @@ def download_generated(
     try:
         admin = is_superuser(current_user, db)
     except Exception:  # noqa: BLE001
-        admin = (getattr(current_user, "username", "") or "") == "admin"
+        admin = False
 
     user_id = getattr(current_user, "id", None)
     task = AI_TASKS.get(tid) or {}

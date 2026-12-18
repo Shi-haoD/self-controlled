@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 
 import { message } from 'ant-design-vue';
+import { ElMessageBox } from 'element-plus';
 
 import { useAccessStore } from '@vben/stores';
 
@@ -216,10 +217,23 @@ function newConversation() {
 }
 
 async function removeConversation(id: number) {
-  await aiApi.deleteConversation(id);
-  if (conversationId.value === id) newConversation();
-  await loadConversations();
-  message.success('已删除会话');
+  const confirmed = await ElMessageBox.confirm(
+    '删除后该会话的消息记录不可恢复，确定删除吗？',
+    '删除会话',
+    { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+  )
+    .then(() => true)
+    .catch(() => false);
+  if (!confirmed) return;
+
+  try {
+    await aiApi.deleteConversation(id);
+    if (conversationId.value === id) newConversation();
+    await loadConversations();
+    message.success('已删除会话');
+  } catch (e: any) {
+    message.error(e?.message || '删除失败');
+  }
 }
 
 async function renameConversation(c: any) {
@@ -383,10 +397,10 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="flex h-full gap-3 p-3">
+  <div class="chat-page flex h-full min-w-0 gap-3 p-3">
     <!-- 会话列表 -->
     <div
-      class="flex w-56 shrink-0 flex-col rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
+      class="chat-sidebar flex w-56 shrink-0 flex-col rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
     >
       <div class="border-b p-2 dark:border-gray-700">
         <button
@@ -407,9 +421,21 @@ onMounted(async () => {
           <div class="truncate">{{ c.title || '未命名会话' }}</div>
           <div class="mt-0.5 flex items-center justify-between text-xs text-gray-400">
             <span>{{ c.updateTime }}</span>
-            <span class="hidden gap-2 group-hover:flex">
-              <span class="text-blue-500" @click.stop="renameConversation(c)">改名</span>
-              <span class="text-red-500" @click.stop="removeConversation(c.id)">删除</span>
+            <span class="ml-auto flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                class="chat-action hover:underline text-blue-500"
+                @click.stop="renameConversation(c)"
+              >
+                改名
+              </button>
+              <button
+                type="button"
+                class="chat-action hover:underline text-red-500"
+                @click.stop="removeConversation(c.id)"
+              >
+                删除
+              </button>
             </span>
           </div>
         </div>
@@ -421,7 +447,7 @@ onMounted(async () => {
 
     <!-- 对话区 -->
     <div
-      class="flex min-w-0 flex-1 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
+      class="chat-main flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
     >
       <!-- 头部：服务商 / 模型 -->
       <div
@@ -532,20 +558,24 @@ onMounted(async () => {
             </div>
 
             <div
-              class="mt-1 flex items-center gap-2 text-xs text-gray-400"
+              class="mt-1 flex flex-wrap items-center gap-2 text-xs text-gray-400"
               :class="m.role === 'user' ? 'justify-end' : ''"
             >
               <span>{{ m.time }}</span>
               <span v-if="m.tokens">· {{ m.tokens }} tokens</span>
               <span v-if="m.latency">· {{ m.latency }} ms</span>
-              <span
-                v-if="!m.pending"
-                class="hidden gap-2 group-hover:flex"
-              >
-                <button class="hover:text-primary" @click="copy(m)">复制</button>
+              <span v-if="!m.pending" class="flex shrink-0 gap-2">
+                <button
+                  type="button"
+                  class="chat-action hover:text-primary"
+                  @click="copy(m)"
+                >
+                  复制
+                </button>
                 <button
                   v-if="m.role === 'assistant'"
-                  class="hover:text-primary"
+                  type="button"
+                  class="chat-action hover:text-primary"
                   @click="regenerate(m, i)"
                 >
                   重答
@@ -594,8 +624,19 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.chat-action {
+  border-radius: 4px;
+  padding: 1px 2px;
+  line-height: 1.4;
+}
+.chat-action:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 2px;
+}
+
 .model-picker {
   width: 260px;
+  max-width: 100%;
 }
 .md-body :deep(h2) {
   font-size: 16px;
@@ -639,5 +680,16 @@ onMounted(async () => {
   border-radius: 4px;
   padding: 1px 4px;
   font-size: 12px;
+}
+
+@media (max-width: 760px) {
+  .chat-page {
+    flex-direction: column;
+  }
+
+  .chat-sidebar {
+    width: 100%;
+    max-height: 28vh;
+  }
 }
 </style>

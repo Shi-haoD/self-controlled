@@ -9,6 +9,8 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { MdCatalog, MdEditor, MdPreview } from 'md-editor-v3';
 import 'md-editor-v3/lib/style.css';
 
+import { usePreferences } from '@vben/preferences';
+
 import { bizApi } from '#/api/biz';
 
 interface Doc {
@@ -30,6 +32,7 @@ const categories = [
   { key: '后端', label: '后端', icon: '⚙️' },
   { key: '大数据', label: '大数据', icon: '📊' },
   { key: 'AI', label: 'AI', icon: '🤖' },
+  { key: 'AI 开源项目学习', label: 'AI 开源项目学习', icon: '🧠' },
   { key: '项目', label: '项目', icon: '🏗️' },
 ];
 
@@ -45,6 +48,7 @@ const previewId = 'learn-md-preview';
 const showCatalog = ref(false);
 const previewTheme = ref<'cyanosis' | 'github' | 'vuepress'>('github');
 const codeTheme = ref<'atom' | 'github' | 'vs2015'>('github');
+const { isDark } = usePreferences();
 const form = ref<any>({});
 
 const filtered = computed(() =>
@@ -251,9 +255,9 @@ onMounted(async () => {
       </div>
     </div>
 
-    <div class="flex min-h-0 w-full flex-1 gap-2">
+    <div class="learn-layout flex min-h-0 w-full flex-1 gap-2">
       <!-- 分类 -->
-      <div class="w-32 shrink-0 overflow-y-auto rounded-lg border bg-white p-2 dark:border-gray-700 dark:bg-gray-900">
+      <div class="learn-category w-32 shrink-0 overflow-y-auto rounded-lg border bg-white p-2 dark:border-gray-700 dark:bg-gray-900">
         <button
           v-for="c in categories"
           :key="c.key"
@@ -270,7 +274,7 @@ onMounted(async () => {
       <!-- 列表 -->
       <div
         v-loading="loading"
-        class="w-60 shrink-0 overflow-y-auto rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
+        class="learn-list w-60 shrink-0 overflow-y-auto rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900"
       >
         <div
           v-for="d in filtered"
@@ -294,7 +298,7 @@ onMounted(async () => {
       </div>
 
       <!-- 内容区 -->
-      <div class="flex min-w-0 flex-1 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
+      <div class="learn-content flex min-w-0 flex-1 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
         <!-- 阅读 -->
         <template v-if="!editing && current">
           <div class="flex items-start justify-between border-b px-5 py-3 dark:border-gray-800">
@@ -326,6 +330,7 @@ onMounted(async () => {
               <MdPreview
                 :id="previewId"
                 :model-value="current.content || ''"
+                :theme="isDark ? 'dark' : 'light'"
                 :preview-theme="previewTheme"
                 :code-theme="codeTheme"
                 :show-code-row-number="true"
@@ -338,6 +343,7 @@ onMounted(async () => {
               <MdCatalog
                 :editor-id="previewId"
                 :scroll-element="`#${previewId}`"
+                :theme="isDark ? 'dark' : 'light'"
                 :preview-theme="previewTheme"
               />
             </div>
@@ -367,7 +373,7 @@ onMounted(async () => {
             <div>
               <label class="mb-0.5 block text-xs text-gray-500">分类</label>
               <el-select v-model="form.category" size="small" placeholder="选择分类" style="width: 100%">
-                <el-option v-for="c in ['前端', '后端', '大数据', 'AI', '项目']" :key="c" :label="c" :value="c" />
+                <el-option v-for="c in ['前端', '后端', '大数据', 'AI', 'AI 开源项目学习', '项目']" :key="c" :label="c" :value="c" />
               </el-select>
             </div>
             <div>
@@ -390,6 +396,7 @@ onMounted(async () => {
             <MdEditor
               :id="editorId"
               v-model="form.content"
+              :theme="isDark ? 'dark' : 'light'"
               :preview-theme="previewTheme"
               :code-theme="codeTheme"
               :show-code-row-number="true"
@@ -442,5 +449,38 @@ onMounted(async () => {
 }
 :deep(.md-editor-preview-wrapper) {
   padding: 8px 14px;
+}
+
+/* 720px 左右时避免三栏挤占正文：分类/列表变可横滚的顶部条带，正文占满宽度。 */
+@media (max-width: 900px) {
+  .learn-layout {
+    flex-direction: column;
+    overflow-y: auto;
+  }
+  .learn-layout > .learn-category,
+  .learn-layout > .learn-list {
+    display: flex;
+    flex: 0 0 auto;
+    width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    white-space: nowrap;
+  }
+  .learn-category > button {
+    flex: 0 0 auto;
+    width: auto;
+    margin-bottom: 0;
+    padding: 0.35rem 0.6rem;
+  }
+  .learn-list > div {
+    flex: 0 0 auto;
+    width: 220px;
+    border-right: 1px solid var(--el-border-color-lighter);
+    border-bottom: 0;
+  }
+  .learn-content {
+    flex: 1 0 520px;
+    min-height: 520px;
+  }
 }
 </style>

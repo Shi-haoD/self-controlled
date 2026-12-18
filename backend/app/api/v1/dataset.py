@@ -13,7 +13,7 @@ from sqlalchemy import case, func, text
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
-from app.core.perms import require_perm
+from app.core.perms import is_superuser, require_perm
 from app.models.biz import BizDaily, BizIssue, BizLedger, BizPlan, BizProject
 from app.models.user import User
 from app.utils.record_scope import work_record_clause
@@ -45,9 +45,9 @@ def _num(v) -> float:
         return 0.0
 
 
-def _scope(q, user: User, col):
+def _scope(q, db: Session, user: User, col):
     """非管理员只看自己"""
-    if getattr(user, "username", "") == "admin":
+    if is_superuser(user, db):
         return q
     return q.filter(col == user.id)
 
@@ -57,7 +57,7 @@ def _scope(q, user: User, col):
 def ds_daily_work(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
     d1, d2 = _range(body)
     q = db.query(BizDaily)
-    q = _scope(q, user, BizDaily.user_id)
+    q = _scope(q, db, user, BizDaily.user_id)
     if d1:
         q = q.filter(BizDaily.work_date >= d1)
     if d2:
@@ -114,7 +114,7 @@ def ds_daily_by_project(db: Session, user: User, body: Dict[str, Any]) -> Dict[s
         func.count(BizDaily.id),
         func.coalesce(func.sum(BizDaily.actual_hours), 0),
     )
-    q = _scope(q, user, BizDaily.user_id)
+    q = _scope(q, db, user, BizDaily.user_id)
     if d1:
         q = q.filter(BizDaily.work_date >= d1)
     if d2:
@@ -154,7 +154,7 @@ def ds_daily_by_month(db: Session, user: User, body: Dict[str, Any]) -> Dict[str
         func.coalesce(func.sum(BizDaily.actual_hours), 0),
         func.coalesce(func.sum(BizDaily.rest_hours), 0),
     )
-    q = _scope(q, user, BizDaily.user_id)
+    q = _scope(q, db, user, BizDaily.user_id)
     if d1:
         q = q.filter(BizDaily.work_date >= d1)
     if d2:
@@ -313,7 +313,7 @@ def ds_daily_by_type(db: Session, user: User, body: Dict[str, Any]) -> Dict[str,
         func.count(BizDaily.id),
         func.coalesce(func.sum(BizDaily.actual_hours), 0),
     ).filter(BizDaily.rest_hours.is_(None))
-    q = _scope(q, user, BizDaily)
+    q = _scope(q, db, user, BizDaily.user_id)
     start, end = _range(body)
     if start:
         q = q.filter(BizDaily.work_date >= start)
@@ -333,7 +333,7 @@ def ds_study(db: Session, user: User, body: Dict[str, Any]) -> Dict[str, Any]:
     q = db.query(BizDaily).filter(
         (BizDaily.work_type == "学习") | (BizDaily.content.like("%学习%"))
     )
-    q = _scope(q, user, BizDaily)
+    q = _scope(q, db, user, BizDaily.user_id)
     start, end = _range(body)
     if start:
         q = q.filter(BizDaily.work_date >= start)

@@ -159,6 +159,10 @@ def _prepare_schedule(session_factory, schedule_id: int) -> Optional[Dict[str, A
         user = db.get(User, user_id)
         if user is None:
             raise ValueError("定时任务所属用户不存在")
+        if getattr(user, "status", 1) != 1:
+            raise PermissionError("定时任务所属用户已停用")
+        if getattr(user, "must_change_password", False):
+            raise PermissionError("定时任务所属用户需先修改密码")
         # 权限可能在创建任务后被撤回：每次准备执行前按当前权限复核，不建立空会话。
         if not ai_agent.has_ai_permission(db, user, "ai.chat.view"):
             raise PermissionError("定时任务所属用户当前无 ai.chat.view 权限")
@@ -335,10 +339,13 @@ async def tick(session_factory, now: Optional[datetime] = None) -> List[int]:
     try:
         rows = (
             db.query(AiSchedule)
+            .join(User, User.id == AiSchedule.user_id)
             .filter(
                 AiSchedule.enabled.is_(True),
                 AiSchedule.next_run_at.isnot(None),
                 AiSchedule.next_run_at <= current,
+                User.status == 1,
+                User.must_change_password.isnot(True),
             )
             .order_by(AiSchedule.next_run_at.asc(), AiSchedule.id.asc())
             .limit(100)

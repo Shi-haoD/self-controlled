@@ -12,7 +12,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
-from app.models.user import Role, User
+from app.core.perms import is_superuser
+from app.models.user import User
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -65,11 +66,8 @@ def require_local_ai_admin(
     db: Session = Depends(get_db),
 ) -> User:
     """仅管理员可使用本地 AI 模型页面与网关代理。"""
-    role_code = ""
-    if current_user.role_id:
-        role = db.query(Role).filter(Role.id == current_user.role_id).first()
-        role_code = ((role.role_code if role else "") or "").strip().lower()
-    if (current_user.username or "").strip().lower() == "admin" or role_code == "admin":
+    # 统一走 is_superuser：账号/角色被停用后立即失去管理员能力。
+    if is_superuser(current_user, db):
         return current_user
     raise HTTPException(status_code=403, detail="仅管理员可使用本地 AI 模型")
 

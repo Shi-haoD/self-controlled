@@ -23,7 +23,7 @@ def _compile_jsonb_for_sqlite(element, compiler, **kw):
 
 
 from app.api.v1 import ai as ai_api
-from app.api.v1 import ai_control, ai_platform, ai_tools
+from app.api.v1 import ai_control, ai_platform, ai_tools, ai_workspace
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.models.ai import (
@@ -51,6 +51,12 @@ ALL_TABLES = [
     SysDictItem.__table__, ManagedHost.__table__,
     SystemMonitorSample.__table__, SystemMonitorSetting.__table__,
     SysMessage.__table__,
+]
+
+from app.models.ai import AiArtifact, AiDocumentUsage, AiExpert, AiExpertVersion, AiRunContext
+ALL_TABLES += [
+    AiExpert.__table__, AiExpertVersion.__table__, AiRunContext.__table__,
+    AiArtifact.__table__, AiDocumentUsage.__table__,
 ]
 
 BASE_TOOLS = [
@@ -128,6 +134,8 @@ def env(tmp_path, monkeypatch):
     app.include_router(ai_api.router, prefix="/api/v1/ai")
     app.include_router(ai_platform.router, prefix="/api/v1/ai")
     app.include_router(ai_control.router, prefix="/api/v1/ai")
+    app.include_router(ai_workspace.router, prefix="/api/v1/ai")
+    app.include_router(ai_tools.router, prefix="/api/v1/report")
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_current_user] = override_get_current_user
     client = TestClient(app)
@@ -1248,6 +1256,7 @@ def test_review_delete_blocks_write_audit_and_create_snapshot_conflicts(env, mon
     assert rolled["status"] == "rolled_back"
     with env.Session() as db:
         assert db.get(BizIssue, issue_id) is None
+
         assert db.get(AiApproval, aid).status == "rolled_back"
         assert db.query(AiWriteAction).filter(AiWriteAction.approval_id == aid).one().undone is True
     ok(env.get("/conversations/%d" % conv_id))
@@ -1638,3 +1647,586 @@ def test_review_stacked_rollback_restores_update_time_and_unlocks_create(env, mo
     assert ok(env.post("/approvals/%d/rollback" % create_aid))["status"] == "rolled_back"
     with env.Session() as db:
         assert db.get(BizIssue, issue_id) is None
+
+
+def _post_chat_sse(env, payload):
+    with env.client.stream("POST", "/api/v1/ai/chat/stream", json=payload) as response:
+        raw = "".join(response.iter_text())
+        assert response.status_code == 200, raw
+    return [
+        json.loads(line[5:].strip())
+        for line in raw.splitlines()
+        if line.startswith("data:") and line[5:].strip()
+    ]
+
+
+def _direct_artifact_run(env, user_id):
+    conv_id = _new_conversation(env, user_id, "artifact context")
+    with env.Session() as db:
+        run = AiRun(
+            conversation_id=conv_id, user_id=user_id, mode="agent",
+            status="success", model="test-model",
+        )
+        db.add(run)
+        db.commit()
+        return conv_id, run.id
+
+
+def test_experts_catalog_seed_idempotent_readonly_and_permission(env):
+    from app.services import ai_experts
+
+    env.use("full")
+    listed = ok(env.get("/experts"))
+    assert listed["total"] == len(listed["items"]) >= 1
+    expert = next(e for e in listed["items"] if e["code"] == ai_experts.BUILTIN_EXPERT_CODE)
+    assert expert["name"] == ai_experts.BUILTIN_EXPERT_NAME
+    assert expert["emoji"] == ai_experts.BUILTIN_EXPERT_EMOJI
+    assert expert["version"] == ai_experts.BUILTIN_EXPERT_VERSION
+    assert expert["builtin"] is True and expert["enabled"] is True
+    assert expert["quickPrompts"] == ai_experts.BUILTIN_EXPERT_QUICK_PROMPTS
+    assert len(expert["quickPrompts"]) == 6
+    assert expert["defaultSkillCode"] == "builtin_office_documents"
+    assert expert["defaultSkillId"]
+    assert expert["sourceHash"] == ai_experts.SOURCE_HASHES["soul_md"]
+    assert expert["sourceHashes"] == ai_experts.SOURCE_HASHES
+    assert "instructions" not in expert
+    assert ai_experts.BUILTIN_EXPERT_INSTRUCTIONS[:30] not in json.dumps(listed, ensure_ascii=False)
+
+    skills = ok(env.get("/skills"))["items"]
+    default_skill = next(s for s in skills if s["id"] == expert["defaultSkillId"])
+    assert default_skill["code"] == "builtin_office_documents"
+    assert "generate_document" in default_skill["allowedTools"]
+    assert set(default_skill["allowedTools"]).isdisjoint(ai_tools.WRITE_TOOL_NAMES)
+
+    with env.Session() as db:
+        assert db.query(AiExpert).count() == 1
+        assert db.query(AiExpertVersion).count() == 1
+        snapshot = db.query(AiExpertVersion).one().snapshot
+        assert "instructions" in snapshot and snapshot["instructions"]
+    ok(env.get("/experts"))
+    with env.Session() as db:
+        assert db.query(AiExpert).count() == 1
+        assert db.query(AiExpertVersion).count() == 1
+
+    env.use("viewer")
+    ok(env.get("/experts"))
+    with env.Session() as db:
+        role = db.get(Role, env.ids.viewer_role)
+        original_permissions = list(role.permissions or [])
+        role.permissions = []
+        db.commit()
+    assert env.get("/experts").status_code == 403
+    with env.Session() as db:
+        db.get(Role, env.ids.viewer_role).permissions = original_permissions
+        db.commit()
+
+    env.use("full")
+    with env.Session() as db:
+        disabled = AiExpert(
+            code="expert-disabled-test", name="停用专家", emoji="X",
+            instructions="secret-disabled-instructions", enabled=False,
+        )
+        db.add(disabled)
+        db.commit()
+        disabled_id = disabled.id
+        before_conversations = db.query(AiConversation).count()
+        before_runs = db.query(AiRun).count()
+    for value in (999999, "not-an-int", disabled_id):
+        denied = bad(env.post("/chat/stream", json={
+            "mode": "agent", "content": "你好", "expertId": value,
+        }), 4004)
+        assert "专家" in denied.get("message", "")
+    with env.Session() as db:
+        assert db.query(AiConversation).count() == before_conversations
+        assert db.query(AiRun).count() == before_runs
+
+
+def test_expert_chat_uses_server_persona_default_skill_and_explicit_priority(env, monkeypatch):
+    from app.services import ai_experts
+
+    env.use("full")
+    expert = next(e for e in ok(env.get("/experts"))["items"] if e["code"] == ai_experts.BUILTIN_EXPERT_CODE)
+    expert_id = expert["id"]
+    default_tools = expert_id and next(
+        s for s in ok(env.get("/skills"))["items"] if s["id"] == expert["defaultSkillId"]
+    )["allowedTools"]
+
+    stream = install_stream(env, monkeypatch, [{"text": "已完成整理。"}])
+    events = _post_chat_sse(env, {
+        "mode": "agent", "content": "请帮我整理周报", "expertId": expert_id,
+        "instructions": "INJECTED-BODY-INSTRUCTIONS-XYZ",
+    })
+    run_start = events[0]
+    assert run_start["type"] == "run_start"
+    assert run_start["expert"] == {
+        "id": expert_id, "name": expert["name"], "emoji": expert["emoji"],
+        "code": expert["code"], "version": expert["version"],
+    }
+    assert run_start["skill"]["code"] == "builtin_office_documents"
+    sent_tools = [t["function"]["name"] for t in stream.calls[0]["tools"]]
+    assert "generate_document" in sent_tools
+    assert "create_issue" not in sent_tools and "update_issue_status" not in sent_tools
+    assert set(sent_tools).issubset(set(default_tools))
+    joined_messages = "\n".join(str(m.get("content") or "") for m in stream.calls[0]["messages"])
+    assert "你是「小办」" in joined_messages
+    assert ai_experts.BUILTIN_EXPERT_INSTRUCTIONS.splitlines()[0] in joined_messages
+    assert "INJECTED-BODY-INSTRUCTIONS-XYZ" not in joined_messages
+
+    conv_id = run_start["conversationId"]
+    run_id = run_start["runId"]
+    detail = ok(env.get("/runs/%d" % run_id))
+    assert detail["context"]["expert"]["code"] == "office-automation"
+    assert detail["context"]["expert"]["hash"] == ai_experts.SOURCE_HASHES["soul_md"]
+    assert detail["context"]["skill"]["code"] == "builtin_office_documents"
+    assert detail["context"]["allowedTools"] == sent_tools
+    conversation = ok(env.get("/conversations/%d" % conv_id))
+    assistant_items = [m for m in conversation["messages"] if m.get("role") == "assistant"]
+    assert assistant_items[-1]["runId"] == run_id
+    assert assistant_items[-1]["context"] == detail["context"]
+    with env.Session() as db:
+        ctx = db.query(AiRunContext).filter(AiRunContext.run_id == run_id).one()
+        assert ctx.expert_code == "office-automation"
+        assert ctx.skill_code == "builtin_office_documents"
+        assert ctx.allowed_tools == sent_tools
+
+    custom = ok(env.post("/skills", json={
+        "title": "仅问题技能", "instructions": "ONLY-SKILL-XYZ",
+        "allowedTools": ["list_issues"],
+    }))
+    stream2 = install_stream(env, monkeypatch, [{"text": "只查了问题。"}])
+    events2 = _post_chat_sse(env, {
+        "mode": "agent", "content": "列出问题", "expertId": expert_id,
+        "skillId": custom["id"],
+    })
+    run_start2 = events2[0]
+    assert run_start2["skill"]["id"] == custom["id"]
+    assert run_start2["skill"]["code"] == custom["code"]
+    sent_tools2 = [t["function"]["name"] for t in stream2.calls[0]["tools"]]
+    assert sent_tools2 == ["list_issues"]
+    messages2 = "\n".join(str(m.get("content") or "") for m in stream2.calls[0]["messages"])
+    assert "ONLY-SKILL-XYZ" in messages2 and "你是「小办」" in messages2
+    detail2 = ok(env.get("/runs/%d" % run_start2["runId"]))
+    assert detail2["context"]["skill"]["id"] == custom["id"]
+    assert detail2["context"]["allowedTools"] == ["list_issues"]
+
+    before = None
+    with env.Session() as db:
+        before = db.query(AiConversation).count()
+    bad(env.post("/chat/stream", json={
+        "mode": "agent", "content": "越权", "expertId": expert_id, "skillId": 999999,
+    }), 4004)
+    with env.Session() as db:
+        assert db.query(AiConversation).count() == before
+
+
+def test_generated_documents_listing_download_rbac_and_xlsx_formula_safety(env, monkeypatch):
+    import hashlib
+    import io
+    import zipfile
+    from urllib.parse import quote
+
+    from openpyxl import load_workbook
+
+    env.use("full")
+    expert_id = next(e for e in ok(env.get("/experts"))["items"])["id"]
+    stream = install_stream(env, monkeypatch, [
+        {"text": "", "calls": [tool_call("d1", "generate_document", {
+            "format": "docx", "title": "周报：终稿", "content": "# 周报\n\n正文内容",
+        })]},
+        {"text": "", "calls": [tool_call("d2", "generate_document", {
+            "format": "xlsx", "title": "周报汇总",
+            "content": "# 周报\n\n| 事项 | 值 |\n|---|---|\n| 合计 | =1+1 |",
+        })]},
+        {"text": "", "calls": [tool_call("d3", "generate_document", {
+            "format": "md", "title": "说明/含斜杠", "content": "# 说明\n\n正文",
+        })]},
+        {"text": "三种文档已生成。"},
+    ])
+    events = _post_chat_sse(env, {
+        "mode": "agent", "content": "生成三种文档", "expertId": expert_id,
+    })
+    results = [e for e in events if e["type"] == "tool_result"]
+    assert len(results) == 3 and all(r["ok"] for r in results)
+    payloads = [json.loads(r["result"]) for r in results]
+    assert [p["format"] for p in payloads] == ["docx", "xlsx", "md"]
+    with env.Session() as db:
+        rows = db.query(AiArtifact).order_by(AiArtifact.id).all()
+        assert len(rows) == 3
+        for p, row in zip(payloads, rows):
+            assert p["artifactId"] == row.id
+            assert p["sha256"] == hashlib.sha256(row.content).hexdigest() == row.sha256
+            assert p["sizeBytes"] == row.size_bytes == len(row.content) > 0
+            assert p["mimeType"] == row.mime_type and p["filename"] == row.filename
+            assert p["downloadUrl"] == "/api/v1/ai/artifacts/%d/download" % row.id
+            assert p["note"] and row.title
+        assert "/" not in rows[2].filename and "\\" not in rows[2].filename
+        assert rows[2].content.decode("utf-8") == "# 说明\n\n正文"
+        assert zipfile.ZipFile(io.BytesIO(rows[0].content)).testzip() is None
+        zf = zipfile.ZipFile(io.BytesIO(rows[1].content))
+        assert all("vbaProject" not in name for name in zf.namelist())
+        wb = load_workbook(io.BytesIO(rows[1].content), data_only=False)
+        formula_cells = [
+            c for ws in wb.worksheets for row in ws.iter_rows() for c in row
+            if c.value == "=1+1"
+        ]
+        assert formula_cells and all(c.data_type == "s" for c in formula_cells)
+        docx_id, xlsx_id, md_id = [r.id for r in rows]
+
+    stream2 = install_stream(env, monkeypatch, [
+        {"text": "", "calls": [tool_call("d4", "generate_document", {
+            "format": "pptx", "title": "汇报演示", "content": "# 汇报\n\n- 内容一\n- 内容二",
+        })]},
+        {"text": "", "calls": [tool_call("d5", "generate_document", {
+            "format": "pdf", "title": "归档 PDF", "content": "# 归档\n\n正文",
+        })]},
+        {"text": "补充两种。"},
+    ])
+    events2 = _post_chat_sse(env, {
+        "mode": "agent", "content": "再生成演示和 PDF", "expertId": expert_id,
+    })
+    assert len([e for e in events2 if e["type"] == "tool_result"]) == 2
+
+    listed = ok(env.get("/artifacts?scope=mine&limit=100&offset=0"))
+    assert listed["total"] == 5 == len(listed["items"])
+    assert all(item["userId"] == env.ids.full for item in listed["items"])
+    assert all("content" not in item for item in listed["items"])
+    assert [item["id"] for item in listed["items"]] == sorted((i["id"] for i in listed["items"]), reverse=True)
+    page = ok(env.get("/artifacts?scope=mine&limit=2&offset=1"))
+    assert page["total"] == 5 and len(page["items"]) == 2
+    for query in ("scope=evil", "limit=0", "limit=101", "offset=-1"):
+        bad(env.get("/artifacts?" + query), 4000)
+    bad(env.get("/artifacts/999999/download"), 4004)
+
+    with env.Session() as db:
+        md = db.get(AiArtifact, md_id)
+        md_bytes = md.content
+        md_filename = md.filename
+        assert md_bytes.decode("utf-8") == "# 说明\n\n正文"
+        for wanted in (docx_id, xlsx_id):
+            assert db.get(AiArtifact, wanted) is not None
+    response = env.client.get("/api/v1/ai/artifacts/%d/download" % md_id)
+    assert response.status_code == 200
+    assert response.content == md_bytes
+    assert response.headers["content-type"].startswith("text/markdown")
+    disposition = response.headers["content-disposition"]
+    assert disposition.startswith("attachment;")
+    assert "filename*=UTF-8''" + quote(md_filename, safe="") in disposition
+    assert response.headers.get("x-content-type-options") == "nosniff"
+    assert "no-store" in response.headers.get("cache-control", "")
+
+    env.use("other")
+    bad(env.get("/artifacts/%d/download" % md_id), 4004)
+    assert ok(env.get("/artifacts?scope=all&limit=100"))["total"] == 0
+    env.use("viewer")
+    bad(env.get("/artifacts/%d/download" % md_id), 4004)
+    env.use("admin")
+    assert env.client.get("/api/v1/ai/artifacts/%d/download" % md_id).status_code == 200
+    assert ok(env.get("/artifacts?scope=all&limit=100"))["total"] == 5
+
+    other_bytes = b"other-secret"
+    with env.Session() as db:
+        db.add(AiArtifact(
+            user_id=env.ids.other, title="他人秘密文档", filename="秘密.md", format="md",
+            mime_type="text/markdown; charset=utf-8", size_bytes=len(other_bytes),
+            sha256=hashlib.sha256(other_bytes).hexdigest(), content=other_bytes,
+            create_time=datetime.now(),
+        ))
+        db.commit()
+    env.use("full")
+    assert ok(env.get("/artifacts?scope=all&limit=100"))["total"] == 5
+    env.use("other")
+    assert ok(env.get("/artifacts?scope=all&limit=100"))["total"] == 1
+    env.use("admin")
+    assert ok(env.get("/artifacts?scope=all&limit=100"))["total"] == 6
+
+
+def test_document_validation_quota_and_size_limits(env, monkeypatch):
+    from app.services import ai_documents
+
+    env.use("full")
+    conv_id, run_id = _direct_artifact_run(env, env.ids.full)
+    token = ai_documents.bind_run_context(run_id, conv_id, env.ids.full)
+    try:
+        with env.Session() as db:
+            user = db.get(User, env.ids.full)
+            for args, fragment in [
+                ({"format": "exe", "title": "x", "content": "x"}, "不支持的文档格式"),
+                ({"format": "md", "title": " ", "content": "x"}, "标题"),
+                ({"format": "md", "title": "x", "content": "   "}, "不能为空"),
+                ({"format": "md", "title": "标" * 121, "content": "x"}, "120"),
+                ({"format": "md", "title": "x", "content": "x" * 30001}, "30000"),
+            ]:
+                with pytest.raises(ValueError, match=fragment):
+                    ai_documents.generate_document(db, user, args)
+            assert db.query(AiArtifact).count() == 0
+
+            for i in range(3):
+                ai_documents.generate_document(db, user, {
+                    "format": "md", "title": "文档%d" % i, "content": "内容%d" % i,
+                })
+            with pytest.raises(ValueError, match="本轮最多"):
+                ai_documents.generate_document(db, user, {
+                    "format": "md", "title": "第四个", "content": "x",
+                })
+            assert db.query(AiArtifact).filter(AiArtifact.user_id == env.ids.full).count() == 3
+    finally:
+        ai_documents.reset_run_context(token)
+
+    conv_id, run_id = _direct_artifact_run(env, env.ids.other)
+    token = ai_documents.bind_run_context(run_id, conv_id, env.ids.other)
+    try:
+        with env.Session() as db:
+            user = db.get(User, env.ids.other)
+            monkeypatch.setattr(ai_documents, "MAX_DOCS_PER_USER_24H", 1)
+            ai_documents.generate_document(db, user, {"format": "md", "title": "一", "content": "x"})
+            with pytest.raises(ValueError, match="近 24 小时最多生成"):
+                ai_documents.generate_document(db, user, {"format": "md", "title": "二", "content": "x"})
+            assert db.query(AiArtifact).filter(AiArtifact.user_id == env.ids.other).count() == 1
+            monkeypatch.setattr(ai_documents, "MAX_DOCS_PER_USER_24H", 40)
+    finally:
+        ai_documents.reset_run_context(token)
+
+    conv_id, run_id = _direct_artifact_run(env, env.ids.writer)
+    token = ai_documents.bind_run_context(run_id, conv_id, env.ids.writer)
+    try:
+        with env.Session() as db:
+            user = db.get(User, env.ids.writer)
+            monkeypatch.setattr(ai_documents, "MAX_ARTIFACT_BYTES", 10)
+            with pytest.raises(ValueError, match="文档过大"):
+                ai_documents.generate_document(db, user, {
+                    "format": "md", "title": "太大", "content": "稍长一点的内容",
+                })
+            assert db.query(AiArtifact).filter(AiArtifact.user_id == env.ids.writer).count() == 0
+            monkeypatch.setattr(ai_documents, "MAX_ARTIFACT_BYTES", 5 * 1024 * 1024)
+    finally:
+        ai_documents.reset_run_context(token)
+
+    conv_id, run_id = _direct_artifact_run(env, env.ids.viewer)
+    token = ai_documents.bind_run_context(run_id, conv_id, env.ids.viewer)
+    try:
+        with env.Session() as db:
+            user = db.get(User, env.ids.viewer)
+            monkeypatch.setattr(ai_documents, "MAX_USER_BYTES_24H", 10)
+            ai_documents.generate_document(db, user, {"format": "md", "title": "一", "content": "x"})
+            with pytest.raises(ValueError, match="总大小"):
+                ai_documents.generate_document(db, user, {
+                    "format": "md", "title": "二", "content": "x" * 20,
+                })
+            assert db.query(AiArtifact).filter(AiArtifact.user_id == env.ids.viewer).count() == 1
+    finally:
+        ai_documents.reset_run_context(token)
+
+
+def test_delete_conversation_removes_expert_context_and_artifacts(env, monkeypatch):
+    """专家会话删除：必须清理引用 run 的上下文与私有文档，PostgreSQL 外键才不会被卡住。"""
+    env.use("full")
+    expert_id = next(e for e in ok(env.get("/experts"))["items"])["id"]
+    stream = install_stream(env, monkeypatch, [
+        {"text": "", "calls": [tool_call("del-doc-1", "generate_document", {
+            "format": "md", "title": "删除回归文档", "content": "# 删除回归\n\n正文",
+        })]},
+        {"text": "文档已生成。"},
+    ])
+    events = _post_chat_sse(env, {
+        "mode": "agent", "content": "生成一份文档", "expertId": expert_id,
+    })
+    assert events[-1]["type"] == "done"
+    run_start = next(e for e in events if e["type"] == "run_start")
+    conv_id, run_id = run_start["conversationId"], run_start["runId"]
+    with env.Session() as db:
+        assert db.query(AiRunContext).filter(AiRunContext.run_id == run_id).count() == 1
+        assert db.query(AiArtifact).filter(AiArtifact.conversation_id == conv_id).count() == 1
+
+    ok(env.delete("/conversations/%d" % conv_id))
+    with env.Session() as db:
+        assert db.get(AiConversation, conv_id) is None
+        assert db.query(AiRun).filter(AiRun.conversation_id == conv_id).count() == 0
+        assert db.query(AiRunContext).filter(AiRunContext.run_id == run_id).count() == 0
+        assert db.query(AiArtifact).filter(AiArtifact.conversation_id == conv_id).count() == 0
+
+
+def test_review_disabled_or_password_reset_account_is_blocked_from_ai_and_scheduler(env, monkeypatch):
+    from app.core.perms import is_superuser
+
+    with env.Session() as db:
+        admin = db.get(User, env.ids.admin)
+        assert is_superuser(admin, db) is True
+        assert ai_agent.has_ai_permission(db, admin, "ai.chat.view") is True
+        admin.status = 0
+        schedule = AiSchedule(
+            user_id=env.ids.admin, name="停用管理员定时任务", prompt="汇总问题",
+            provider_id=env.ids.provider, schedule_type="interval",
+            config={"intervalMinutes": 5}, enabled=True, notify=False,
+            next_run_at=datetime.now() - timedelta(minutes=1),
+        )
+        db.add(schedule)
+        db.commit()
+        sid = schedule.id
+        assert is_superuser(admin, db) is False
+        assert ai_agent.has_ai_permission(db, admin, "ai.chat.view") is False
+        assert ai_agent.has_tool_permission(db, admin) is False
+        assert ai_agent.agent_tool_names(db, admin) == []
+
+    called = []
+
+    async def forbidden(*args, **kwargs):
+        called.append(True)
+        yield {"type": "done"}
+
+    monkeypatch.setattr(ai_agent, "run_agent_events", forbidden)
+    assert ai_agent._run_tool_sync(env.ids.admin, "list_issues", {})["ok"] is False
+    assert asyncio.run(ai_scheduler.tick(env.Session)) == []
+    assert called == []
+    with pytest.raises(PermissionError, match="已停用"):
+        ai_scheduler._prepare_schedule(env.Session, sid)
+
+    with env.Session() as db:
+        admin = db.get(User, env.ids.admin)
+        admin.status = 1
+        admin.must_change_password = True
+        db.commit()
+        assert ai_agent.has_ai_permission(db, admin, "ai.chat.view") is False
+        assert ai_agent.has_tool_permission(db, admin) is False
+        assert ai_agent.agent_tool_names(db, admin) == []
+
+    assert asyncio.run(ai_scheduler.tick(env.Session)) == []
+    assert called == []
+    with pytest.raises(PermissionError, match="需先修改密码"):
+        ai_scheduler._prepare_schedule(env.Session, sid)
+    with env.Session() as db:
+        assert db.query(AiRun).count() == 0
+        assert db.query(AiConversation).count() == 0
+
+
+def test_review_mcp_requires_real_user_and_filters_tools_by_permission(env, monkeypatch):
+    from jose import JWTError
+
+    from app.core import deps
+
+    # Offline venv 的 jose 是 conftest 的占位实现（encode 返回空串）。这里只替换
+    # 解码为可控的 sub，仍走真实 get_current_user 的账号/改密门禁链路。
+    def fake_decode(token, secret, algorithms=None):
+        if not token.startswith("unit-user:"):
+            raise JWTError("bad test token")
+        return {"sub": token.split(":", 1)[1]}
+
+    monkeypatch.setattr(deps.jwt, "decode", fake_decode)
+
+    def auth(uid):
+        return {"Authorization": "Bearer unit-user:%d" % uid}
+
+    monkeypatch.setenv("SC_MCP_KEY", "legacy-static-key-must-not-authenticate")
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    denied = env.client.post(
+        "/api/v1/report/ai-tools/mcp", json=payload,
+        headers={"x-mcp-key": "legacy-static-key-must-not-authenticate"},
+    )
+    assert denied.status_code == 401
+
+    viewer = env.client.post(
+        "/api/v1/report/ai-tools/mcp", json=payload, headers=auth(env.ids.viewer),
+    )
+    assert viewer.status_code == 200
+    assert viewer.json()["result"]["tools"] == []
+    viewer_call = env.client.post(
+        "/api/v1/report/ai-tools/mcp", headers=auth(env.ids.viewer),
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+              "params": {"name": "list_issues", "arguments": {}}},
+    )
+    assert viewer_call.json()["result"]["isError"] is True
+
+    other = env.client.post(
+        "/api/v1/report/ai-tools/mcp", json=payload, headers=auth(env.ids.other),
+    )
+    other_names = {t["name"] for t in other.json()["result"]["tools"]}
+    assert {"list_issues", "search_knowledge", "generate_document"}.issubset(other_names)
+    assert other_names.isdisjoint(set(HOST_TOOLS + WRITE_TOOLS + ["query_readonly"]))
+    listed_issues = env.client.post(
+        "/api/v1/report/ai-tools/mcp", headers=auth(env.ids.other),
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+              "params": {"name": "list_issues", "arguments": {}}},
+    )
+    assert listed_issues.json()["result"]["isError"] is False
+    forbidden_host = env.client.post(
+        "/api/v1/report/ai-tools/mcp", headers=auth(env.ids.other),
+        json={"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+              "params": {"name": "list_hosts", "arguments": {}}},
+    )
+    assert forbidden_host.json()["result"]["isError"] is True
+    assert "无权" in forbidden_host.json()["result"]["content"][0]["text"]
+
+    admin = env.client.post(
+        "/api/v1/report/ai-tools/mcp", json=payload, headers=auth(env.ids.admin),
+    )
+    admin_names = {t["name"] for t in admin.json()["result"]["tools"]}
+    assert set(HOST_TOOLS).issubset(admin_names)
+    assert admin_names.isdisjoint(set(WRITE_TOOLS + ["query_readonly"]))
+
+    with env.Session() as db:
+        other_user = db.get(User, env.ids.other)
+        other_user.status = 0
+        db.commit()
+    assert env.client.post(
+        "/api/v1/report/ai-tools/mcp", json=payload, headers=auth(env.ids.other),
+    ).status_code == 401
+    with env.Session() as db:
+        other_user = db.get(User, env.ids.other)
+        other_user.status = 1
+        other_user.must_change_password = True
+        db.commit()
+    assert env.client.post(
+        "/api/v1/report/ai-tools/mcp", json=payload, headers=auth(env.ids.other),
+    ).status_code == 401
+
+    env.use("other")
+    manual = env.client.post(
+        "/api/v1/report/ai-tools/mcp/call", json={"name": "list_hosts", "args": {}},
+    )
+    bad(manual, 4003)
+
+
+def test_review_document_quota_ledger_survives_conversation_delete(env, monkeypatch):
+    from app.services import ai_documents
+
+    env.use("full")
+    conv_id, run_id = _direct_artifact_run(env, env.ids.full)
+    token = ai_documents.bind_run_context(run_id, conv_id, env.ids.full)
+    try:
+        with env.Session() as db:
+            user = db.get(User, env.ids.full)
+            meta = ai_documents.generate_document(db, user, {
+                "format": "md", "title": "配额账本回归", "content": "账本正文",
+            })
+    finally:
+        ai_documents.reset_run_context(token)
+    with env.Session() as db:
+        usage = db.query(AiDocumentUsage).filter(AiDocumentUsage.user_id == env.ids.full).all()
+        assert len(usage) == 1
+        assert usage[0].run_id == run_id and usage[0].artifact_id == meta["artifactId"]
+        assert usage[0].size_bytes == meta["sizeBytes"] > 0
+
+    ok(env.delete("/conversations/%d" % conv_id))
+    with env.Session() as db:
+        assert db.get(AiConversation, conv_id) is None
+        assert db.query(AiArtifact).filter(AiArtifact.user_id == env.ids.full).count() == 0
+        assert db.query(AiDocumentUsage).filter(AiDocumentUsage.user_id == env.ids.full).count() == 1
+
+    conv2, run2 = _direct_artifact_run(env, env.ids.full)
+    token = ai_documents.bind_run_context(run2, conv2, env.ids.full)
+    try:
+        with env.Session() as db:
+            user = db.get(User, env.ids.full)
+            monkeypatch.setattr(ai_documents, "MAX_DOCS_PER_USER_24H", 1)
+            with pytest.raises(ValueError, match="近 24 小时最多生成"):
+                ai_documents.generate_document(db, user, {
+                    "format": "md", "title": "删后不能重置次数", "content": "x",
+                })
+            monkeypatch.setattr(ai_documents, "MAX_DOCS_PER_USER_24H", 40)
+            monkeypatch.setattr(ai_documents, "MAX_USER_BYTES_24H", 1)
+            with pytest.raises(ValueError, match="总大小"):
+                ai_documents.generate_document(db, user, {
+                    "format": "md", "title": "删后不能重置大小", "content": "x",
+                })
+            assert db.query(AiArtifact).filter(AiArtifact.user_id == env.ids.full).count() == 0
+    finally:
+        ai_documents.reset_run_context(token)

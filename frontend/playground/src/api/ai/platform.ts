@@ -1,4 +1,5 @@
 import { requestClient } from '#/api/request';
+import type { AiRuntimeContext } from '#/api/ai';
 
 /** 统一的列表信封（P1/P2 新接口除 /ai/agent/tools 外均使用）。 */
 export interface AiListResult<T> {
@@ -121,6 +122,7 @@ export interface AiRunDetail extends AiRun {
   steps?: AiRunStep[];
   input?: string;
   answer?: string;
+  context?: AiRuntimeContext | null;
 }
 
 export interface AiRunQuery {

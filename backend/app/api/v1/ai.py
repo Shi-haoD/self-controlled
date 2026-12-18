@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
-from app.models.ai import AiApproval, AiApprovalLease, AiConfig, AiConversation, AiMessage, AiProvider, AiRun, AiRunStep, AiUsage, AiWriteAction
+from app.models.ai import AiApproval, AiApprovalLease, AiArtifact, AiConfig, AiConversation, AiExpert, AiMessage, AiProvider, AiRun, AiRunContext, AiRunStep, AiUsage, AiWriteAction
 from app.models.user import User
 from app.utils.response import fail_response, success_response
 
@@ -611,6 +611,30 @@ async def _agent_chat_stream(
 
     model = body.get("model") or provider.model or cfg.model
 
+    expert = None
+    expert_meta = None
+    expert_hash = ""
+    expert_id_input = body.get("expertId")
+    if expert_id_input not in (None, "", 0, "0"):
+        # 专家只能由服务端内置注册表解析；绝不读取 body 自带的 instructions。
+        from app.api.v1 import ai_platform
+        from app.services import ai_experts
+
+        ai_platform.ensure_builtins(db)
+        ai_experts.ensure_builtin_experts(db)
+        try:
+            expert_pk = int(expert_id_input)
+        except (TypeError, ValueError):
+            return fail_response(message="专家不存在或不可用", code=4004)
+        expert = db.get(AiExpert, expert_pk)
+        if expert is None or not expert.enabled:
+            return fail_response(message="专家不存在或不可用", code=4004)
+        expert_meta = {
+            "id": expert.id, "name": expert.name, "emoji": expert.emoji,
+            "code": expert.code, "version": expert.version,
+        }
+        expert_hash = expert.source_hash or ""
+
     skill = None
     skill_id_input = body.get("skillId")
     if skill_id_input not in (None, "", 0, "0"):
@@ -627,6 +651,22 @@ async def _agent_chat_stream(
             or is_superuser(current_user, db)
         )
         if not visible_skill or not skill.enabled:
+            return fail_response(message="技能不存在或不可用", code=4004)
+    elif expert is not None and expert.default_skill_code:
+        from app.models.ai import AiSkill
+
+        # 未显式选技能时用专家默认技能；解析不到就拒绝，绝不放宽为全量工具。
+        skill = (
+            db.query(AiSkill)
+            .filter(AiSkill.code == expert.default_skill_code)
+            .first()
+        )
+        visible_default = skill is not None and (
+            bool(skill.builtin)
+            or skill.owner_id == current_user.id
+            or is_superuser(current_user, db)
+        )
+        if not visible_default or not skill.enabled:
             return fail_response(message="技能不存在或不可用", code=4004)
 
     # 已有会话以 DB 历史为准；新会话（或 conversationId 无效）才用客户端 history。
@@ -673,6 +713,13 @@ async def _agent_chat_stream(
         if skill is not None
         else None
     )
+    extra_instructions = skill_instructions
+    if expert is not None:
+        # 专家 persona 仅来自服务端种子；技能补充指令保留在独立段。
+        parts = [str(expert.instructions or "").strip()]
+        if skill_instructions and str(skill_instructions).strip():
+            parts.append("【技能指令】\n" + str(skill_instructions).strip())
+        extra_instructions = "\n\n".join(p for p in parts if p) or None
 
     async def event_generator():
         started = time.time()
@@ -688,9 +735,11 @@ async def _agent_chat_stream(
                 provider_id=provider_id,
                 provider_name=provider_name,
                 started=started,
-                extra_instructions=skill_instructions,
+                extra_instructions=extra_instructions,
                 allowed_tool_names=skill_allowed,
                 skill_meta=skill_meta,
+                expert_meta=expert_meta,
+                expert_hash=expert_hash,
             ):
                 yield ai_agent.sse_event(event)
         except Exception as exc:  # noqa: BLE001
@@ -1008,6 +1057,12 @@ def get_conversation(
         )
         for step in all_steps:
             steps_by_run.setdefault(step.run_id, []).append(step)
+    context_by_run: Dict[int, Optional[Dict[str, Any]]] = {}
+    if run_ids:
+        from app.services.ai_experts import run_context_dict
+
+        for ctx in db.query(AiRunContext).filter(AiRunContext.run_id.in_(run_ids)).all():
+            context_by_run[ctx.run_id] = run_context_dict(ctx)
 
     from app.api.v1.ai_control import approval_dict
     from app.services.ai_agent import extract_citations
@@ -1032,9 +1087,11 @@ def get_conversation(
             else None,
         }
         if m.role == "assistant":
+            item["context"] = None
             run = run_by_message.get(m.id)
             if run is not None:
                 item["runId"] = run.id
+                item["context"] = context_by_run.get(run.id)
                 item["steps"] = [
                     {
                         "id": s.id,
@@ -1152,7 +1209,14 @@ def delete_conversation(
                 AiApprovalLease.approval_id.in_(approval_ids)
             ).delete(synchronize_session=False)
             db.query(AiApproval).filter(AiApproval.id.in_(approval_ids)).delete(synchronize_session=False)
+        # 新阶段的外键子表必须先删：上下文引用 ai_run；文档产物随所属会话一并清理，
+        # 否则旧会话的私有文档没有独立删除入口，PostgreSQL 也会拒绝删除被引用的 run。
+        db.query(AiRunContext).filter(AiRunContext.run_id.in_(run_ids)).delete(synchronize_session=False)
         db.query(AiRunStep).filter(AiRunStep.run_id.in_(run_ids)).delete(synchronize_session=False)
+    db.query(AiArtifact).filter(
+        AiArtifact.conversation_id == conv.id,
+        AiArtifact.user_id == conv.user_id,
+    ).delete(synchronize_session=False)
     db.query(AiRun).filter(AiRun.conversation_id == conv.id).delete(synchronize_session=False)
     db.query(AiMessage).filter(AiMessage.conversation_id == conv.id).delete(synchronize_session=False)
     db.delete(conv)

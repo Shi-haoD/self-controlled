@@ -192,3 +192,142 @@ export function citationLabel(c: AiCitation): string {
   }
   return String(c);
 }
+
+/** 专家快捷提示：兼容数组或后端遗留的 JSON 字符串。 */
+export function quickPromptsOf(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map((item) => String(item ?? '').trim()).filter(Boolean);
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) return parsed.map((item) => String(item ?? '').trim()).filter(Boolean);
+    } catch { /* ignore malformed prompts */ }
+  }
+  return [];
+}
+
+export interface AiDocumentArtifactInfo {
+  artifactId: number;
+  title: string;
+  filename: string;
+  format: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  downloadUrl?: string;
+  note?: string;
+}
+
+function normalizeDocumentArtifact(raw: unknown): AiDocumentArtifactInfo | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, any>;
+  const nested = o.artifact ?? o.data;
+  if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+    const inner = normalizeDocumentArtifact(nested);
+    if (inner) return inner;
+  }
+  const idRaw = o.artifactId ?? o.artifact_id ?? o.id;
+  let pathId: number | undefined;
+  if (typeof o.downloadUrl === 'string') {
+    const match = /\/artifacts\/(\d+)(?:\/download)?/.exec(o.downloadUrl);
+    if (match) pathId = Number(match[1]);
+  }
+  const artifactId = Number(idRaw ?? pathId);
+  const filename = typeof o.filename === 'string' ? o.filename : '';
+  const format = typeof o.format === 'string' ? o.format : '';
+  if ((!Number.isFinite(artifactId) || artifactId <= 0) && !filename) return null;
+  if (!('artifactId' in o || 'artifact_id' in o || ('filename' in o && 'format' in o))) return null;
+  return {
+    artifactId: Number.isFinite(artifactId) && artifactId > 0 ? artifactId : 0,
+    title: String(o.title ?? filename ?? '生成的文档'),
+    filename: filename || `document-${Number.isFinite(artifactId) ? artifactId : 'artifact'}`,
+    format: format || (filename.includes('.') ? filename.split('.').pop() || '' : ''),
+    mimeType: typeof o.mimeType === 'string' ? o.mimeType : typeof o.mime_type === 'string' ? o.mime_type : undefined,
+    sizeBytes: typeof o.sizeBytes === 'number' ? o.sizeBytes : typeof o.size_bytes === 'number' ? o.size_bytes : undefined,
+    downloadUrl: typeof o.downloadUrl === 'string' ? o.downloadUrl : undefined,
+    note: typeof o.note === 'string' ? o.note : undefined,
+  };
+}
+
+/** 从 generate_document 的 result 里解析文档卡片（对象或 JSON 字符串均可）。 */
+export function artifactOfResult(value: unknown): AiDocumentArtifactInfo | null {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text.startsWith('{')) return null;
+    try { return normalizeDocumentArtifact(JSON.parse(text)); } catch { return null; }
+  }
+  return normalizeDocumentArtifact(value);
+}
+
+export function fmtBytes(bytes?: null | number): string {
+  const n = Number(bytes);
+  if (bytes === null || bytes === undefined || !Number.isFinite(n) || n < 0) return '—';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+
+export interface AiContextSummary {
+  expertName: string;
+  expertMeta: string;
+  skillName: string;
+  skillMeta: string;
+  allowedTools: string[];
+}
+
+/** 运行 context 展示：字段保持宽容，兼容 expert/skill 摘要对象或 id。 */
+export function summarizeContext(context: unknown): AiContextSummary | null {
+  let ctx = context;
+  if (typeof ctx === 'string') {
+    try { ctx = JSON.parse(ctx); } catch { return null; }
+  }
+  if (!ctx || typeof ctx !== 'object' || Array.isArray(ctx)) return null;
+  const c = ctx as Record<string, any>;
+  const expertRaw = c.expert ?? c.expertInfo ?? c.expert_info;
+  const expert = expertRaw && typeof expertRaw === 'object' ? expertRaw as Record<string, any> : {};
+  const expertName = expert.name || expert.title || expert.code || (typeof expertRaw === 'string' ? expertRaw : '');
+  if (!expertName && !c.skill && !c.skillSnapshot && !c.skill_snapshot && !c.allowedTools && !c.allowed_tools) return null;
+  const expertVersion = expert.version ? 'v' + expert.version : '';
+  const expertCode = expert.code && expert.code !== expertName ? String(expert.code) : '';
+  const skillRaw = c.skill ?? c.skillSnapshot ?? c.skill_snapshot;
+  const skill = skillRaw && typeof skillRaw === 'object' ? skillRaw as Record<string, any> : {};
+  const skillName = skill.title || skill.name || skill.code || (typeof skillRaw === 'string' ? skillRaw : '');
+  const rawTools = c.allowedTools ?? c.allowed_tools ?? skill.allowedTools ?? skill.allowed_tools;
+  return {
+    expertName: expertName ? [expert.emoji || '', expertName].filter(Boolean).join(' ') : '',
+    expertMeta: [expertCode, expertVersion].filter(Boolean).join(' · '),
+    skillName: skillName ? String(skillName) : '',
+    skillMeta: skill.version ? 'v' + skill.version : '',
+    allowedTools: Array.isArray(rawTools) ? rawTools.map((t: unknown) => String(t)) : [],
+  };
+}
+
+/** 请求拦截器对 blob 错误抛回 Blob 本身，这里尽量读回后端的 message/detail。 */
+export async function downloadErrorText(error: unknown, fallback = '文档下载失败'): Promise<string> {
+  let candidate: any = error;
+  if (candidate && typeof candidate === 'object' && candidate.response?.data) candidate = candidate.response.data;
+  if (candidate && typeof candidate === 'object' && typeof candidate.text === 'function') {
+    try {
+      const text = await candidate.text();
+      try {
+        const parsed = JSON.parse(text);
+        const msg = parsed?.message || parsed?.detail || parsed?.error;
+        if (typeof msg === 'string' && msg.trim()) return msg;
+      } catch { /* not JSON */ }
+      if (text && text.length < 300) return text;
+    } catch { /* ignore blob read failure */ }
+  }
+  return errText(error, fallback);
+}
+
+export function triggerBlobDownload(blob: Blob, filename: string) {
+  const safeName = (filename || 'document').replace(/[\\/:*?"<>|]/g, '_');
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = safeName;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

@@ -70,6 +70,73 @@ export interface AiMessageStep {
   durationMs?: number;
 }
 
+/** AI 专家（小办为内置示例）。后端不返回 instructions。 */
+export interface AiExpert {
+  id: number;
+  code: string;
+  name: string;
+  emoji?: string;
+  tagline?: string;
+  description?: string;
+  welcome?: string;
+  quickPrompts?: string[];
+  defaultSkillId?: null | number;
+  defaultSkillCode?: null | string;
+  /** 专家内容版本（后端为字符串，如 1.0.0）。 */
+  version?: string;
+  source?: string;
+  sourceVersion?: string;
+  builtin?: boolean;
+  enabled?: boolean | number;
+  sortOrder?: number;
+  createTime?: string;
+  updateTime?: string;
+}
+
+/** run_start.expert / context.expert 的轻量摘要。 */
+export interface AiExpertSummary {
+  id?: number;
+  code?: string;
+  name?: string;
+  emoji?: string;
+  version?: string;
+}
+
+export interface AiRuntimeSkillSnapshot {
+  id?: number;
+  code?: string;
+  title?: string;
+  name?: string;
+  version?: string;
+  allowedTools?: string[];
+}
+
+/** 会话消息 / run 详情附带的执行上下文。容忍老数据或别名缺失。 */
+export interface AiRuntimeContext {
+  expert?: AiExpertSummary | null;
+  skill?: AiRuntimeSkillSnapshot | null;
+  allowedTools?: string[];
+}
+
+export interface AiArtifact {
+  id: number;
+  userId?: number;
+  conversationId?: null | number;
+  runId?: null | number;
+  title?: string;
+  filename: string;
+  format?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  sha256?: string;
+  createTime?: string;
+}
+
+export interface AiArtifactListResult {
+  items: AiArtifact[];
+  total: number;
+}
+
 export const aiApi = {
   // 服务商 / Key
   listProviders: () => requestClient.get<AiProvider[]>('/ai/providers'),
@@ -131,12 +198,27 @@ export const aiApi = {
         steps?: AiMessageStep[];
         runStatus?: string;
         runError?: null | string;
+        runId?: null | number;
+        context?: AiRuntimeContext | null;
       }>;
     }>(`/ai/conversations/${id}`),
   renameConversation: (id: number, title: string) =>
     requestClient.put(`/ai/conversations/${id}`, { title }),
   deleteConversation: (id: number) =>
     requestClient.delete(`/ai/conversations/${id}`),
+
+  // 专家 / 文档
+  listExperts: () =>
+    requestClient.get<{ items: AiExpert[]; total: number }>('/ai/experts'),
+  listArtifacts: (
+    params: { limit?: number; offset?: number; scope?: 'all' | 'mine' } = {},
+  ) => requestClient.get<AiArtifactListResult>('/ai/artifacts', { params }),
+  /** 下载接口需要 Authorization，必须经 requestClient 以 blob 取回。 */
+  downloadArtifact: (id: number) =>
+    requestClient.get<Blob>(`/ai/artifacts/${id}/download`, {
+      responseReturn: 'body',
+      responseType: 'blob',
+    }),
 
   // 用量
   usageSummary: (days = 30) =>

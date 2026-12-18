@@ -38,12 +38,14 @@ from app.models.ai import (
     AiConversation,
     AiMessage,
     AiRun,
+    AiRunContext,
     AiRunLease,
     AiRunStep,
     AiUsage,
     AiWriteAction,
 )
 from app.models.user import User
+from app.services import ai_documents
 
 
 # 硬限额（需求 P0）
@@ -74,6 +76,7 @@ READONLY_TOOL_NAMES = (
     "get_knowledge_doc",
     "list_hosts",
     "host_monitor_status",
+    "generate_document",
 )
 GATED_TOOL_NAMES = ("query_readonly",)
 HOST_TOOL_NAMES = ("list_hosts", "host_monitor_status")
@@ -149,9 +152,17 @@ def _tool_defined(name: str) -> bool:
     return name in ai_tools.TOOL_MAP
 
 
+def _ai_account_active(user: Any) -> bool:
+    """后台/工具入口也要遵守登录门禁：停用或待强制改密的账号不产生 AI 权限。"""
+    return (
+        getattr(user, "status", 1) == 1
+        and not bool(getattr(user, "must_change_password", False))
+    )
+
+
 def has_tool_permission(db: Any, user: Any) -> bool:
     """当前登录用户是否可用报告中心工具：report.tools.use 或 superuser。"""
-    if user is None:
+    if user is None or not _ai_account_active(user):
         return False
     try:
         if is_superuser(user, db):
@@ -191,7 +202,7 @@ def agent_tool_names(db: Any, user: Any) -> List[str]:
 
 def has_ai_permission(db: Any, user: Any, code: str) -> bool:
     """检查新增 AI 权限；管理员始终通过。"""
-    if user is None:
+    if user is None or not _ai_account_active(user):
         return False
     try:
         if is_superuser(user, db):
@@ -257,7 +268,8 @@ def validate_tool_args(name: str, raw_args: Any) -> Tuple[Optional[Dict[str, Any
     if not isinstance(raw_args, dict):
         return None, "工具参数必须是 JSON 对象"
     try:
-        if len(json.dumps(raw_args, ensure_ascii=False, default=str).encode("utf-8")) > MAX_ARGUMENT_BYTES:
+        max_arg_bytes = int(tool.get("maxArgumentBytes") or MAX_ARGUMENT_BYTES)
+        if len(json.dumps(raw_args, ensure_ascii=False, default=str).encode("utf-8")) > max_arg_bytes:
             return None, "工具参数过大"
     except Exception:
         return None, "工具参数无法序列化"
@@ -295,7 +307,8 @@ def validate_tool_args(name: str, raw_args: Any) -> Tuple[Optional[Dict[str, Any
         else:
             if not isinstance(value, str):
                 return None, "参数 %s 必须是字符串" % arg_name
-            if len(value) > MAX_ARGUMENT_CHARS:
+            max_chars = int(spec.get("maxChars") or tool.get("maxArgumentChars") or MAX_ARGUMENT_CHARS)
+            if len(value) > max_chars:
                 return None, "参数 %s 过长" % arg_name
             if spec.get("required") and not value.strip():
                 return None, "缺少必填参数：%s" % arg_name
@@ -1229,6 +1242,8 @@ async def run_agent_events(
     allowed_tool_names: Optional[List[str]] = None,
     skill_meta: Optional[Dict[str, Any]] = None,
     run_lease_token: Optional[str] = None,
+    expert_meta: Optional[Dict[str, Any]] = None,
+    expert_hash: str = "",
 ) -> AsyncIterator[Dict[str, Any]]:
     """一次 agent run 的事件生成器（yield SSE 事件 dict）。"""
     started_at = time.time() if started is None else started
@@ -1269,12 +1284,8 @@ async def run_agent_events(
         yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": {}}
         return
 
+    document_context_token = None
     try:
-        run_event: Dict[str, Any] = {"type": "run_start", "runId": run_id, "mode": "agent", "conversationId": conversation_id}
-        if skill_meta:
-            run_event["skill"] = skill_meta
-        yield run_event
-
         db = SessionLocal()
         try:
             user_row = db.get(User, user_id)
@@ -1283,8 +1294,48 @@ async def run_agent_events(
             db.close()
         if allowed_tool_names is not None:
             allowed_names = [n for n in allowed_names if n in set(allowed_tool_names)]
+        # 先落不可变运行快照：即便之后模型失败，也可解释本轮用了哪一版专家、技能和工具。
+        try:
+            ctx_db = SessionLocal()
+            try:
+                ctx_skill = skill_meta or {}
+                ctx_expert = expert_meta or {}
+                ctx = AiRunContext(
+                    run_id=run_id,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                    expert_code=ctx_expert.get("code"),
+                    expert_name=ctx_expert.get("name"),
+                    expert_version=str(ctx_expert.get("version")) if ctx_expert.get("version") is not None else None,
+                    expert_hash=expert_hash or "",
+                    skill_id=(int(ctx_skill["id"]) if ctx_skill.get("id") is not None else None),
+                    skill_code=ctx_skill.get("code"),
+                    skill_name=ctx_skill.get("name") or ctx_skill.get("title"),
+                    skill_version=(str(ctx_skill.get("version")) if ctx_skill.get("version") is not None else None),
+                    allowed_tools=list(allowed_names),
+                )
+                ctx_db.add(ctx)
+                ctx_db.commit()
+            finally:
+                ctx_db.close()
+        except Exception as exc:
+            print("Agent run context 保存失败: %s" % exc)
+        document_context_token = ai_documents.bind_run_context(run_id, conversation_id, user_id)
         schemas = build_tool_schemas(allowed_names)
         tool_choice = "auto" if schemas else None
+
+        run_event: Dict[str, Any] = {"type": "run_start", "runId": run_id, "mode": "agent", "conversationId": conversation_id}
+        if skill_meta:
+            run_event["skill"] = skill_meta
+        if expert_meta:
+            run_event["expert"] = {
+                "id": expert_meta.get("id"),
+                "name": expert_meta.get("name"),
+                "emoji": expert_meta.get("emoji"),
+                "code": expert_meta.get("code"),
+                "version": expert_meta.get("version"),
+            }
+        yield run_event
 
         for round_no in range(1, MAX_MODEL_ROUNDS + 1):
             round_parts: List[str] = []
@@ -1480,6 +1531,8 @@ async def run_agent_events(
         error_msg = "Agent 执行失败：" + safe_exception_text(exc, secrets)
         yield {"type": "error", "error": error_msg, "conversationId": conversation_id}
     finally:
+        if document_context_token is not None:
+            ai_documents.reset_run_context(document_context_token)
         reply = "".join(assistant_parts)
         if not usage_total and reply:
             usage_total = {

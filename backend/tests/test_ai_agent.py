@@ -41,10 +41,11 @@ from app.models.ai import (
     AiUsage,
     AiWriteAction,
 )
+from app.models.ai import AiArtifact, AiExpert, AiExpertVersion, AiRunContext
 from app.models.ai import AiRun as AgentRun
 from app.models.base import Base
 from app.models.biz import BizAiTask
-from app.models.user import User
+from app.models.user import Role, User
 from app.services import ai_agent
 
 
@@ -59,6 +60,7 @@ READONLY_NAMES = [
     "list_issues",
     "search_knowledge",
     "get_knowledge_doc",
+    "generate_document",
 ]
 
 
@@ -90,6 +92,7 @@ def env(tmp_path, monkeypatch):
         engine,
         tables=[
             User.__table__,
+            Role.__table__,
             AiConfig.__table__,
             AiProvider.__table__,
             AiConversation.__table__,
@@ -109,6 +112,10 @@ def env(tmp_path, monkeypatch):
             AiSkill.__table__,
             AiSkillVersion.__table__,
             AiTeam.__table__,
+            AiExpert.__table__,
+            AiExpertVersion.__table__,
+            AiRunContext.__table__,
+            AiArtifact.__table__,
             BizAiTask.__table__,
         ],
     )
@@ -1114,7 +1121,12 @@ def test_report_history_is_scoped_for_non_admin(env):
     from app.api.v1 import ai as ai_api
 
     with env.session() as db:
-        admin = User(username="admin", password="x", real_name="Admin")
+        admin_role = Role(role_name="管理员", role_code="admin", permissions=[], status=1)
+        db.add(admin_role)
+        db.flush()
+        admin = User(
+            username="admin", password="x", real_name="Admin", role_id=admin_role.id
+        )
         db.add(admin)
         db.flush()
         own = BizAiTask(

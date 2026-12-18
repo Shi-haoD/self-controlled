@@ -23,9 +23,11 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     SmallInteger,
     String,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -428,3 +430,96 @@ class AiRunLease(Base):
     kind = Column(String(20), default="team")
     create_time = Column(DateTime, default=datetime.now)
     expires_at = Column(DateTime, nullable=False, index=True)
+
+
+class AiExpert(Base):
+    """只读专家注册表（内置种子，管理端不开放任意提示词写入）。"""
+
+    __tablename__ = "ai_expert"
+
+    id = Column(Integer, primary_key=True, index=True)
+    code = Column(String(80), unique=True, nullable=False, index=True)
+    name = Column(String(120), nullable=False)
+    emoji = Column(String(16), default="")
+    tagline = Column(String(300), default="")
+    description = Column(Text, default="")
+    welcome = Column(Text, default="")
+    instructions = Column(Text, default="")
+    quick_prompts = Column(_AI_JSON, default=list)
+    default_skill_code = Column(String(80), nullable=True)
+    version = Column(String(40), default="1.0.0")
+    source = Column(String(160), default="")
+    source_version = Column(String(80), default="")
+    source_hash = Column(String(128), default="")
+    enabled = Column(Boolean, default=True)
+    builtin = Column(Boolean, default=False)
+    sort_order = Column(Integer, default=0)
+    create_time = Column(DateTime, default=datetime.now)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiExpertVersion(Base):
+    """专家版本快照；同一专家版本只落一次，历史不覆写。"""
+
+    __tablename__ = "ai_expert_version"
+    __table_args__ = (UniqueConstraint("expert_id", "version", name="uq_ai_expert_version"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    expert_id = Column(Integer, ForeignKey("ai_expert.id"), nullable=False, index=True)
+    version = Column(String(40), nullable=False)
+    snapshot = Column(_AI_JSON, default=dict)
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiRunContext(Base):
+    """一次 agent run 的不可变专家/技能/工具集解释快照。"""
+
+    __tablename__ = "ai_run_context"
+
+    id = Column(Integer, primary_key=True, index=True)
+    run_id = Column(Integer, ForeignKey("ai_run.id"), unique=True, nullable=False, index=True)
+    conversation_id = Column(Integer, nullable=True, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    expert_code = Column(String(80), nullable=True)
+    expert_name = Column(String(120), nullable=True)
+    expert_version = Column(String(40), nullable=True)
+    expert_hash = Column(String(128), nullable=True)
+    skill_id = Column(Integer, nullable=True)
+    skill_code = Column(String(80), nullable=True)
+    skill_name = Column(String(160), nullable=True)
+    skill_version = Column(String(40), nullable=True)
+    allowed_tools = Column(_AI_JSON, default=list)
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiArtifact(Base):
+    """用户私有文档产物，二进制只保存在数据库，不经公开静态目录。"""
+
+    __tablename__ = "ai_artifact"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    conversation_id = Column(Integer, nullable=True, index=True)
+    run_id = Column(Integer, nullable=True, index=True)
+    title = Column(String(120), nullable=False)
+    filename = Column(String(200), nullable=False)
+    format = Column(String(16), nullable=False)
+    mime_type = Column(String(160), nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    content = Column(LargeBinary, nullable=False)
+    create_time = Column(DateTime, default=datetime.now, index=True)
+
+
+class AiDocumentUsage(Base):
+    """文档生成配额账本：只追加，不随产物/会话删除而回退。"""
+
+    __tablename__ = "ai_document_usage"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    conversation_id = Column(Integer, nullable=True, index=True)
+    run_id = Column(Integer, nullable=True, index=True)
+    artifact_id = Column(Integer, nullable=True, index=True)
+    size_bytes = Column(Integer, nullable=False)
+    create_time = Column(DateTime, default=datetime.now, index=True)

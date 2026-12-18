@@ -19,7 +19,7 @@ from app.core.deps import get_db
 from app.core.perms import is_superuser, require_perm
 from app.models.ai import (
     AiApproval, AiConversation, AiEvalAttempt, AiEvalCase, AiKnowledgeDoc,
-    AiMessage, AiProvider, AiRun, AiRunStep, AiSchedule, AiScheduleRun,
+    AiMessage, AiProvider, AiRun, AiRunContext, AiRunStep, AiSchedule, AiScheduleRun,
     AiSkill, AiSkillVersion, AiTeam,
 )
 from app.models.user import User
@@ -74,6 +74,18 @@ BUILTIN_SKILLS = [
         "description": "基于知识库文档回答问题并给出引用",
         "instructions": "先搜索知识库，再读取最相关文档，基于文档内容作答并注明引用来源；资料不足时明确说明。",
         "allowed_tools": list(_KB_TOOLS),
+    },
+    {
+        "code": "builtin_office_documents", "title": "办公文档工作流",
+        "description": "小办默认技能：整理 Markdown 内容并生成可下载的 Word、Excel、PPT、PDF 或 Markdown 文档",
+        "instructions": (
+            "把用户提供的材料整理成结构清晰、可直接交付的文档。先确认格式、标题与内容；"
+            "缺失的事实不要编造，资料不足时只列待补充信息。需要时先检索知识库补充依据。"
+            "只能在对话运行中通过 generate_document 生成真实文件（docx/xlsx/pptx/pdf/md），"
+            "不要声称已读取本地文件、执行脚本、访问网络或生成图表宏。"
+            "每次生成后用返回的 downloadUrl 提示用户下载，并说明文件格式与大小。"
+        ),
+        "allowed_tools": list(_BASE_TOOLS) + list(_KB_TOOLS) + ["list_issues", "generate_document"],
     },
 ]
 
@@ -760,6 +772,9 @@ def get_run_detail(
     } for st in steps]
     base["input"] = ai_agent.hide_secrets(input_text, secrets)
     base["answer"] = ai_agent.hide_secrets(answer, secrets)
+    ctx = db.query(AiRunContext).filter(AiRunContext.run_id == run.id).first()
+    from app.services import ai_experts
+    base["context"] = ai_experts.run_context_dict(ctx) if ctx is not None else None
     return success_response(data=base)
 
 

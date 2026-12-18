@@ -17,17 +17,18 @@ import time
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Body, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from sqlalchemy import Date, DateTime, Text, and_, cast, inspect as sa_inspect, or_, text
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
-from app.core.perms import require_perm
+from app.core.perms import is_superuser, require_perm
 from app.models.ai import AiKnowledgeDoc
 from app.models.biz import BizAiTask, BizIssue, SysDictItem
 from app.models.host import ManagedHost
 from app.models.system import SystemMonitorSample, SystemMonitorSetting
 from app.models.user import User
+from app.services import ai_documents
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -206,6 +207,19 @@ TOOLS: List[Dict[str, Any]] = [
         ],
         "example": {"issue_id": 1, "status": "处理中"},
     },
+    {
+        "name": "generate_document",
+        "title": "生成文档",
+        "desc": "把 Markdown 内容生成可下载的私有文档产物（docx/xlsx/pptx/pdf/md）。不修改业务数据，无需审批。",
+        "kind": "read",
+        "maxArgumentBytes": 163840,
+        "args": [
+            {"name": "format", "type": "string", "required": True, "desc": "文档格式：docx、xlsx、pptx、pdf 或 md"},
+            {"name": "title", "type": "string", "required": True, "maxChars": 120, "desc": "文档标题（最多 120 字符）"},
+            {"name": "content", "type": "string", "required": True, "maxChars": 30000, "desc": "Markdown 正文（最多 30000 字符）"},
+        ],
+        "example": {"format": "docx", "title": "会议纪要", "content": "# 会议纪要\n\n- 结论一"},
+    },
 ]
 
 TOOL_MAP = {t["name"]: t for t in TOOLS}
@@ -325,7 +339,7 @@ def _history(db: Session, user: User, args: Dict[str, Any]) -> Dict[str, Any]:
     q = db.query(BizAiTask)
     # 与 AI 报告历史接口保持同一可见范围：仅 admin 用户可看全部，
     # 其他用户始终按 user_id 过滤，不能靠模型提示词约束数据隔离。
-    if (getattr(user, "username", "") or "") != "admin":
+    if not is_superuser(user, db):
         q = q.filter(BizAiTask.user_id == user.id)
     if mode:
         q = q.filter(BizAiTask.mode == mode)
@@ -798,6 +812,7 @@ DISPATCH = {
     "host_monitor_status": lambda db, user, a: _host_monitor_status(db, user),
     "create_issue": lambda db, user, a: _create_issue(db, user, a),
     "update_issue_status": lambda db, user, a: _update_issue_status(db, user, a),
+    "generate_document": lambda db, user, a: ai_documents.generate_document(db, user, a),
 }
 
 
@@ -807,13 +822,16 @@ DISPATCH = {
     summary="MCP 工具清单（含参数定义与示例）",
     dependencies=[Depends(require_perm("report.tools.view"))],
 )
-async def mcp_tools(current_user: User = Depends(get_current_user)):
+async def mcp_tools(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     return success_response(
         {
             "version": "2.0.0",
             "transport": "jsonl",
             "allowQuery": os.environ.get("SC_ALLOW_QUERY", "0") == "1",
-            "tools": TOOLS,
+            "tools": _mcp_allowed_tools(db, current_user),
         }
     )
 
@@ -836,6 +854,8 @@ async def mcp_call(
         return fail_response(message="未知工具：%s" % name, code=4004)
     if name in WRITE_TOOL_NAMES:
         return fail_response(message="写工具必须经 AI 对话内人工审批执行", code=4003)
+    if name not in {t["name"] for t in _mcp_allowed_tools(db, current_user)}:
+        return fail_response(message="当前账号无权使用该工具：%s" % name, code=4003)
     started = time.time()
     try:
         data = DISPATCH[name](db, current_user, args)
@@ -982,8 +1002,18 @@ async def skill_check(current_user: User = Depends(get_current_user)):
     )
 
 
-# ---------------------------------------------------------------- MCP 协议端点（给 octop 专家等外部 MCP 客户端用）
-MCP_KEY = os.environ.get("SC_MCP_KEY", "").strip()
+# ---------------------------------------------------------------- MCP 协议端点（用户身份的 JSON-RPC 2.0）
+
+
+def _mcp_allowed_tools(db: Session, user: User) -> List[Dict[str, Any]]:
+    """MCP 清单和调用共用同一套实时权限；写工具不走 MCP。"""
+    from app.services.ai_agent import agent_tool_names
+
+    allowed = set(agent_tool_names(db, user))
+    return [
+        tool for tool in TOOLS
+        if tool["name"] in allowed and tool["name"] not in WRITE_TOOL_NAMES
+    ]
 
 
 def _mcp_schema(tool: Dict[str, Any]) -> Dict[str, Any]:
@@ -1004,14 +1034,12 @@ def _mcp_schema(tool: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _mcp_auth(db: Session, request: Request) -> Optional[User]:
-    key = (request.headers.get("x-mcp-key") or "").strip()
-    if not key:
-        auth = (request.headers.get("authorization") or "").strip()
-        if auth.lower().startswith("bearer "):
-            key = auth[7:].strip()
-    if not MCP_KEY or key != MCP_KEY:
+    # 不再接受共享 x-mcp-key，也不再把任何静态 key 映射成首个管理员。
+    # 复用登录认证的账号停用、角色停用与强制改密检查；缺失/失效 JWT 一律 401。
+    try:
+        return get_current_user(request, db)
+    except HTTPException:
         return None
-    return db.query(User).order_by(User.id).first()
 
 
 @router.post("/ai-tools/mcp", summary="MCP 服务端（streamable HTTP / JSON-RPC 2.0）")
@@ -1021,6 +1049,8 @@ async def mcp_rpc(request: Request, db: Session = Depends(get_db)):
     user = _mcp_auth(db, request)
     if not user:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
+    mcp_tools_allowed = _mcp_allowed_tools(db, user)
+    allowed_names = {t["name"] for t in mcp_tools_allowed}
     try:
         body = await request.json()
     except Exception:  # noqa: BLE001
@@ -1048,7 +1078,7 @@ async def mcp_rpc(request: Request, db: Session = Depends(get_db)):
         elif method == "ping":
             out.append({"jsonrpc": "2.0", "id": mid, "result": {}})
         elif method == "tools/list":
-            out.append({"jsonrpc": "2.0", "id": mid, "result": {"tools": [_mcp_schema(t) for t in TOOLS]}})
+            out.append({"jsonrpc": "2.0", "id": mid, "result": {"tools": [_mcp_schema(t) for t in mcp_tools_allowed]}})
         elif method == "tools/call":
             name = str(params.get("name") or "").strip()
             args = params.get("arguments") or {}
@@ -1060,6 +1090,9 @@ async def mcp_rpc(request: Request, db: Session = Depends(get_db)):
                 continue
             if name in WRITE_TOOL_NAMES:
                 out.append({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "写工具必须经 AI 对话内人工审批执行"}], "isError": True}})
+                continue
+            if name not in allowed_names:
+                out.append({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "当前账号无权使用该工具：%s" % name}], "isError": True}})
                 continue
             try:
                 data = DISPATCH[name](db, user, args)

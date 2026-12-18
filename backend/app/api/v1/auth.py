@@ -30,6 +30,11 @@ def login(
         logger.warning(f"登录失败：用户名/密码错误 -> {req.username}")
         return fail_response(message="用户名或密码错误", code=1001)
 
+    # 停用账号即使密码正确也不得登录；已签发的旧 token 由 get_current_user 每请求拒绝。
+    if user.status != 1:
+        logger.warning(f"登录拒绝：账号已禁用 -> {req.username}")
+        return fail_response(message="账号已禁用，请联系管理员", code=1004)
+
     # 生成JWT令牌
     access_token = create_access_token(
         subject=user.id,

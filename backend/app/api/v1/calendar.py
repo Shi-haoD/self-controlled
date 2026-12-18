@@ -228,7 +228,7 @@ async def month_view(
                 "ownerNames": r.owner_names,
                 "createdBy": getattr(r, "created_by", None),
                 "canEdit": bool(
-                    (current_user.username or "") == "admin"
+                    is_superuser(current_user, db)
                     or not getattr(r, "created_by", None)
                     or int(getattr(r, "created_by", 0) or 0) == int(current_user.id)
                 ),

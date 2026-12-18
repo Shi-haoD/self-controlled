@@ -163,25 +163,31 @@ def tree_with_counts() -> List[Dict]:
 # ---------------------------------------------------------------------------
 # 用户权限解析
 # ---------------------------------------------------------------------------
+def _load_role(db: Optional[Session], user: Optional[User]) -> Optional[Role]:
+    if db is None or user is None or not user.role_id:
+        return None
+    return db.query(Role).filter(Role.id == user.role_id).first()
+
+
 def is_superuser(user: Optional[User], db: Optional[Session] = None) -> bool:
-    if user is None:
+    # 超管也是账号：停用后不能因为 admin 角色还在就继续绕过权限。
+    if user is None or getattr(user, "status", 1) != 1:
         return False
-    if (user.username or "") == "admin":
-        return True
-    if db is not None and user.role_id:
-        role = db.query(Role).filter(Role.id == user.role_id).first()
-        if role and role.role_code == "admin":
-            return True
-    return False
+    role = _load_role(db, user)
+    # 必须实际加载到启用中的 admin 角色；无角色、角色缺失或停用均 fail-closed，
+    # 不能再按 username == "admin" 放行（role_id 可被 ON DELETE SET NULL 清空）。
+    return role is not None and role.status == 1 and role.role_code == "admin"
 
 
 def get_user_permissions(db: Session, user: User) -> List[str]:
+    # 账号被停用后（即使仍有旧 JWT）不产生任何权限；正常请求另由 get_current_user 拒绝。
+    if getattr(user, "status", 1) != 1:
+        return []
     if is_superuser(user, db):
         return sorted(ALL_CODES)
-    if not user.role_id:
-        return []
-    role = db.query(Role).filter(Role.id == user.role_id).first()
-    if not role or not isinstance(role.permissions, list):
+    role = _load_role(db, user)
+    # 角色被停用后不再授予其 permissions 中的任何权限码。
+    if not role or role.status != 1 or not isinstance(role.permissions, list):
         return []
     return [c for c in role.permissions if c in ALL_CODES]
 

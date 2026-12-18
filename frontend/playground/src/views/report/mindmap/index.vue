@@ -10,6 +10,8 @@ import 'mind-elixir/style.css';
 import { cn } from 'mind-elixir/i18n';
 import { ElMessage, ElMessageBox } from 'element-plus';
 
+import { usePreferences } from '@vben/preferences';
+
 import { requestClient } from '#/api/request';
 
 const list = ref<any[]>([]);
@@ -19,8 +21,15 @@ const dirty = ref(false);
 const saving = ref(false);
 const host = ref<HTMLElement>();
 let mind: any = null;
+let mindResizeObserver: ResizeObserver | null = null;
+let mindFitFrame = 0;
 
 const current = computed(() => list.value.find((x) => x.id === currentId.value) || null);
+const { isDark } = usePreferences();
+
+watch(isDark, (dark) => {
+  mind?.changeTheme(dark ? MindElixir.DARK_THEME : MindElixir.THEME);
+});
 
 const aiVisible = ref(false);
 const aiLoading = ref(false);
@@ -87,6 +96,7 @@ function bindWheelZoom() {
 
 async function mountMind(data: any) {
   await nextTick();
+  stopObservingMind();
   if (mind) {
     try {
       mind.destroy();
@@ -110,15 +120,18 @@ async function mountMind(data: any) {
     scaleSensitivity: 40,
     scaleMin: 0.2,
     scaleMax: 3,
+    // 使用引擎自带暗色主题，让画布/节点/面板随偏好切换
+    theme: isDark.value ? MindElixir.DARK_THEME : MindElixir.THEME,
     // 注意：不要传 overflowHidden，否则引擎不会安装鼠标/右键/展开收起这一整套逻辑
   });
   (window as any).__mm = mind;
   await mind.init(data);
-  mind.toCenter();
+  fit();
   mind.bus.addListener('operation', () => {
     dirty.value = true;
   });
   bindWheelZoom();
+  observeMindSize();
 }
 
 async function open(id: number) {
@@ -189,6 +202,7 @@ async function remove(id: number) {
   ElMessage.success('已删除');
   if (currentId.value === id) {
     currentId.value = null;
+    stopObservingMind();
     if (mind) {
       mind.destroy();
       mind = null;
@@ -224,7 +238,31 @@ function zoomOut() {
 }
 
 function fit() {
+  // 初始化后的首屏和容器缩放都按可用空间适配，避免窄屏把整张导图裁掉。
+  if (!host.value?.clientWidth || !host.value.clientHeight) return;
   mind?.scaleFit();
+}
+
+function stopObservingMind() {
+  mindResizeObserver?.disconnect();
+  mindResizeObserver = null;
+  if (mindFitFrame) {
+    cancelAnimationFrame(mindFitFrame);
+    mindFitFrame = 0;
+  }
+}
+
+function observeMindSize() {
+  stopObservingMind();
+  if (typeof ResizeObserver === 'undefined' || !host.value) return;
+  mindResizeObserver = new ResizeObserver(() => {
+    if (mindFitFrame) cancelAnimationFrame(mindFitFrame);
+    mindFitFrame = requestAnimationFrame(() => {
+      mindFitFrame = 0;
+      fit();
+    });
+  });
+  mindResizeObserver.observe(host.value);
 }
 
 function addChild() {
@@ -286,6 +324,7 @@ watch(currentId, () => {
 onMounted(load);
 
 onBeforeUnmount(() => {
+  stopObservingMind();
   try {
     mind?.destroy();
   } catch {

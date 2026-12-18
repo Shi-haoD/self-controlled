@@ -6,6 +6,7 @@ import { message } from 'ant-design-vue';
 import { aiApi, type AiConfig, type AiProvider } from '#/api/ai';
 
 const loading = ref(false);
+const saving = ref(false);
 const providers = ref<AiProvider[]>([]);
 const providerId = ref<number | undefined>();
 const cfg = ref<AiConfig>({
@@ -63,14 +64,24 @@ async function load() {
     cfg.value = { ...cfg.value, ...config };
     const def = list.find((p) => p.isDefault) || list[0];
     providerId.value = def?.id;
+  } catch (e: any) {
+    message.error(e?.message || '加载配置失败');
   } finally {
     loading.value = false;
   }
 }
 
 async function save() {
-  await aiApi.saveConfig({ ...cfg.value });
-  message.success('配置已保存');
+  if (saving.value) return;
+  saving.value = true;
+  try {
+    await aiApi.saveConfig({ ...cfg.value });
+    message.success('配置已保存');
+  } catch (e: any) {
+    message.error(e?.message || '保存失败');
+  } finally {
+    saving.value = false;
+  }
 }
 
 async function runTest() {
@@ -97,10 +108,13 @@ onMounted(load);
 </script>
 
 <template>
-  <div class="flex h-full gap-3 overflow-y-auto p-3">
+  <div
+    v-loading="loading"
+    class="ai-settings-page flex h-full min-w-0 gap-3 overflow-y-auto p-3"
+  >
     <!-- 参数区 -->
     <div
-      class="flex-1 rounded-lg border bg-white p-4 dark:border-gray-700 dark:bg-gray-900"
+      class="ai-settings-main min-w-0 flex-1 rounded-lg border bg-white p-4 dark:border-gray-700 dark:bg-gray-900"
     >
       <h3 class="mb-3 text-base font-medium">对话参数</h3>
 
@@ -158,13 +172,17 @@ onMounted(load);
 
       <div class="mt-4 flex gap-2">
         <button
-          class="rounded-md bg-primary px-4 py-1.5 text-sm text-white"
+          type="button"
+          class="rounded-md bg-primary px-4 py-1.5 text-sm text-white disabled:opacity-50"
+          :disabled="saving"
           @click="save"
         >
-          保存配置
+          {{ saving ? '保存中…' : '保存配置' }}
         </button>
         <button
-          class="rounded-md border px-4 py-1.5 text-sm dark:border-gray-600"
+          type="button"
+          class="rounded-md border px-4 py-1.5 text-sm disabled:opacity-50 dark:border-gray-600"
+          :disabled="loading"
           @click="load"
         >
           重新加载
@@ -180,7 +198,7 @@ onMounted(load);
 
     <!-- 测试区 -->
     <div
-      class="w-[420px] shrink-0 rounded-lg border bg-white p-4 dark:border-gray-700 dark:bg-gray-900"
+      class="ai-settings-test w-[420px] max-w-full shrink-0 rounded-lg border bg-white p-4 dark:border-gray-700 dark:bg-gray-900"
     >
       <h3 class="mb-3 text-base font-medium">连通性测试</h3>
       <p class="mb-2 text-xs text-gray-500">
@@ -194,6 +212,7 @@ onMounted(load);
       ></textarea>
 
       <button
+        type="button"
         class="rounded-md bg-primary px-4 py-1.5 text-sm text-white disabled:opacity-50"
         :disabled="testing"
         @click="runTest"
@@ -232,3 +251,20 @@ onMounted(load);
     </div>
   </div>
 </template>
+
+<style scoped>
+@media (max-width: 900px) {
+  .ai-settings-page {
+    flex-direction: column;
+  }
+
+  .ai-settings-main {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
+  .ai-settings-test {
+    width: 100%;
+  }
+}
+</style>

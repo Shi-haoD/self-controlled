@@ -31,7 +31,7 @@ from app.api.v1.report import (
 )
 from app.core.database import SessionLocal
 from app.core.deps import get_current_user, get_db
-from app.core.perms import require_any, require_perm
+from app.core.perms import is_superuser, require_any, require_perm
 from app.models.biz import BizAiTask, BizDaily, BizLedger, BizPlan
 from app.models.user import User
 from app.utils.record_scope import work_record_clause
@@ -339,7 +339,7 @@ def _wecom_build(db: Session, user: User, drop_plan: bool = False) -> Dict[str, 
     today = date.today()
     monday = today - timedelta(days=today.weekday())
     sunday = monday + timedelta(days=6)
-    is_admin = (user.username or "") == "admin"
+    is_admin = is_superuser(user, db)
 
     def fetch(a: date, b: date):
         q = db.query(BizDaily).filter(
@@ -485,7 +485,8 @@ async def _run_report_task(tid: str, body: Dict[str, Any], user_id: int, usernam
 
         _step(tid, "准备生成", "ok", f"类型：{kind}　区间：{start} ~ {end}")
 
-        is_admin = (username or "") == "admin"
+        task_user = db.query(User).filter(User.id == user_id).first()
+        is_admin = is_superuser(task_user, db)
         digest = _data_digest(db, start, end, is_admin, user_id)
         _step(
             tid,
@@ -2487,7 +2488,12 @@ async def task_start(
 
 
 @router.get("/report/task/{tid}", summary="查询任务进度")
-async def task_get(tid: str, current_user: User = Depends(get_current_user)):
+async def task_get(
+    tid: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    is_admin = is_superuser(current_user, db)
     t = AI_TASKS.get(tid)
     if not t:
         # 内存已清理（重启 / 超过 TTL）→ 回退历史表
@@ -2497,8 +2503,7 @@ async def task_get(tid: str, current_user: User = Depends(get_current_user)):
         try:
             row = db2.query(BizAiTask).filter(BizAiTask.task_id == tid).first()
             if row is not None:
-                is_admin2 = (current_user.username or "") == "admin"
-                if row.user_id and not is_admin2 and row.user_id != current_user.id:
+                if row.user_id and not is_admin and row.user_id != current_user.id:
                     return fail_response(message="无权查看该任务", code=4003)
                 try:
                     steps = json.loads(row.steps or "[]")
@@ -2537,8 +2542,7 @@ async def task_get(tid: str, current_user: User = Depends(get_current_user)):
         finally:
             db2.close()
         return success_response(data={"status": "missing", "steps": []}, message="任务不存在或已过期")
-    # 任务按用户隔离：管理员（username=admin，与 dataset.py 口径一致）可查看全部
-    is_admin = (current_user.username or "") == "admin"
+    # 任务按用户隔离：启用角色的管理员可查看全部
     owner_id = t.get("user_id")
     if owner_id and not is_admin and owner_id != current_user.id:
         return fail_response(message="无权查看该任务", code=4003)
@@ -2581,7 +2585,7 @@ async def report_file(
     """报告页下载：按任务归属校验，返回真实文件（docx/pdf），文件名友好。"""
     if not re.match(r"^[A-Za-z0-9_-]{6,64}$", tid or ""):
         return fail_response(message="非法的任务 ID", code=4004)
-    is_admin = (current_user.username or "") == "admin"
+    is_admin = is_superuser(current_user, db)
     path = ""
     file_name = ""
     t = AI_TASKS.get(tid)
@@ -2650,7 +2654,7 @@ async def tasks_history(
     page = max(1, page)
     page_size = max(1, min(100, page_size))
     query = db.query(BizAiTask)
-    is_admin = (current_user.username or "") == "admin"
+    is_admin = is_superuser(current_user, db)
     if not is_admin:
         query = query.filter(BizAiTask.user_id == current_user.id)
     if mode:
