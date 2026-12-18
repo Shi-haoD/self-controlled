@@ -165,6 +165,18 @@ export const useTabbarStore = defineStore('core-tabbar', {
         tab = mergedTab;
         this.tabs.splice(tabIndex, 1, mergedTab);
       }
+      // fullPathKey=false 的页面把 query 当页内状态。旧版本可能已经为该页
+      // 每个 query 记了一个标签；升级后首次进入时清掉这些历史重复项，
+      // 只保留当前规范标签（query 不参与 key）。
+      if (routeTab.meta?.fullPathKey === false) {
+        const currentKey = tab.key;
+        this.tabs = this.tabs.filter(
+          (item) =>
+            item.name !== routeTab.name ||
+            item.path !== routeTab.path ||
+            item.key === currentKey,
+        );
+      }
       this.updateCacheTabs();
       return tab;
     },

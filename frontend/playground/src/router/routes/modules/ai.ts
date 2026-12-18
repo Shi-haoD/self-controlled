@@ -24,6 +24,7 @@ const routes: RouteRecordRaw[] = [
         path: '/ai/agent',
         component: () => import('#/views/ai/agent/index.vue'),
         meta: {
+          fullPathKey: false,
           icon: 'lucide:activity',
           title: 'AI 运行中心',
         },

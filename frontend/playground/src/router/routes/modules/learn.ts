@@ -19,7 +19,8 @@ const routes: RouteRecordRaw[] = [
       {
         path: '/learn/docs',
         name: 'LearnDocs',
-        meta: { icon: 'lucide:book-open', title: '学习资料' },
+        // 文章切换只改 query（?doc=…），页面身份仍应是同一个学习资料标签。
+        meta: { fullPathKey: false, icon: 'lucide:book-open', title: '学习资料' },
         component: () => import('#/views/learn/docs/index.vue'),
       },
     ],

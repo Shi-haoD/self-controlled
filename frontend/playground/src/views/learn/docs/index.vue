@@ -293,6 +293,29 @@ watch(
   },
 )
 
+// fullPathKey=false 后，query 变化会复用本页实例而不是整页重建。
+// 仍要响应地址栏/标签链接的变化，避免页面状态与 URL 脱节。
+watch(
+  () => [route.query.category, route.query.doc],
+  () => {
+    if (!selectionInitialized || loading.value) return;
+    // 这里的 query 常由本页 syncQuery() 写入：与当前状态一致时不要再次反推选择，
+    // 否则在「全部」里打开文档会被切回文档所属分类，点分类也会被文档分类覆盖。
+    const expectedCategory = active.value === 'all' ? '' : active.value;
+    const expectedDoc = current.value ? String(current.value.id) : '';
+    const routeCategory = typeof route.query.category === 'string' ? route.query.category : '';
+    const routeDoc = typeof route.query.doc === 'string' ? route.query.doc : '';
+    if (routeCategory === expectedCategory && routeDoc === expectedDoc) return;
+    if (!route.query.category && !route.query.doc) {
+      active.value = 'all';
+      editing.value = false;
+      current.value = defaultDocForActive();
+      return;
+    }
+    applyQuerySelection();
+  },
+);
+
 function addDoc() {
   form.value = {
     category: active.value === 'all' ? '前端' : active.value,

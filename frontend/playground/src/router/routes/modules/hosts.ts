@@ -6,6 +6,7 @@ const routes: RouteRecordRaw[] = [
     path: '/hosts',
     component: () => import('#/views/hosts/index.vue'),
     meta: {
+      fullPathKey: false,
       icon: 'lucide:monitor-smartphone',
       order: 9,
       title: '主机管理',

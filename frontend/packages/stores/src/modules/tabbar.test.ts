@@ -61,6 +61,53 @@ describe('useAccessStore', () => {
     expect(store.tabs[0]?.query).toEqual({ id: '1' });
   });
 
+  it('collapses legacy query-keyed tabs when fullPathKey is false', () => {
+    const store = useTabbarStore();
+    store.tabs.push(
+      {
+        fullPath: '/docs?doc=1',
+        key: '/docs?doc=1',
+        meta: {},
+        name: 'Docs',
+        path: '/docs',
+        query: { doc: '1' },
+      } as any,
+      {
+        fullPath: '/docs?doc=2',
+        key: '/docs?doc=2',
+        meta: {},
+        name: 'Docs',
+        path: '/docs',
+        query: { doc: '2' },
+      } as any,
+    );
+    store.addTab({
+      fullPath: '/docs?doc=3',
+      meta: { fullPathKey: false },
+      name: 'Docs',
+      path: '/docs',
+      query: { doc: '3' },
+    } as any);
+
+    expect(store.tabs).toHaveLength(1);
+    expect(store.tabs[0]?.key).toBe('/docs');
+    expect(store.tabs[0]?.query).toEqual({ doc: '3' });
+  });
+
+  it('keeps distinct paths for a route that uses path keys', () => {
+    const store = useTabbarStore();
+    for (const path of ['/docs/a', '/docs/b']) {
+      store.addTab({
+        fullPath: `${path}?doc=1`,
+        meta: { fullPathKey: false },
+        name: 'Docs',
+        path,
+        query: { doc: '1' },
+      } as any);
+    }
+    expect(store.tabs).toHaveLength(2);
+  });
+
   it('closes all tabs', async () => {
     const store = useTabbarStore();
     store.addTab({
