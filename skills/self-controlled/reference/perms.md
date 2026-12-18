@@ -21,7 +21,7 @@
 | `report.ai` | AI 报告 | view、generate | `report.ai.view` `report.ai.generate` |
 | `report.prompt` | 提示词管理 | view、update | `report.prompt.view` `report.prompt.update` |
 | `ai.automation` | 自动化 | view、update、run | `ai.automation.view` `ai.automation.update` `ai.automation.run` |
-| `ai.chat` | AI 对话 | view | `ai.chat.view` |
+| `ai.chat` | AI 对话 | view、write、approve | `ai.chat.view` `ai.chat.write` `ai.chat.approve` |
 | `ai.settings` | 配置与测试 | view、update | `ai.settings.view` `ai.settings.update` |
 | `ai.manage` | AI 管理 | view、create、update、delete | `ai.manage.view` `ai.manage.create` `ai.manage.update` `ai.manage.delete` |
 | `ai.console` | AI 控制台 | view | `ai.console.view` |

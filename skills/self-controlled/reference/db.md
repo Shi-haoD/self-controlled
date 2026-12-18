@@ -2,7 +2,7 @@
 
 > 自动生成。主键统一 `id`（自增）；时间字段多为 `create_time/update_time`。
 
-共 46 张表。
+共 67 张表。
 
 ## `ai_provider` — AiProvider
 
@@ -38,6 +38,101 @@
 
 - 定义：`backend/app/models/ai.py`
 - 字段：`id`、`key_id`、`key_name`、`action`、`operator`、`detail`、`create_time`
+
+## `ai_run` — AiRun
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`conversation_id`、`user_id`、`assistant_message_id`、`mode`、`status`、`model`、`create_time`、`finish_time`、`error`
+
+## `ai_run_step` — AiRunStep
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`run_id`、`name`、`title`、`args`、`result`、`ok`、`error`、`duration_ms`、`seq`、`create_time`
+
+## `ai_skill` — AiSkill
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`code`、`title`、`description`、`instructions`、`allowed_tools`、`version`、`enabled`、`builtin`、`owner_id`、`create_time`、`update_time`
+
+## `ai_skill_version` — AiSkillVersion
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`skill_id`、`version`、`title`、`description`、`instructions`、`allowed_tools`、`created_by`、`create_time`
+
+## `ai_knowledge_doc` — AiKnowledgeDoc
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`title`、`source`、`tags`、`visibility`、`owner_id`、`role_id`、`enabled`、`content`、`create_time`、`update_time`
+
+## `ai_eval_case` — AiEvalCase
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`owner_id`、`name`、`prompt`、`expected_contains`、`required_tools`、`model`、`skill_id`、`enabled`、`create_time`、`update_time`
+
+## `ai_eval_attempt` — AiEvalAttempt
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`case_id`、`owner_id`、`run_id`、`conversation_id`、`status`、`passed`、`score`、`output`、`detail`、`latency_ms`、`create_time`
+
+## `ai_approval` — AiApproval
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`run_id`、`step_id`、`user_id`、`conversation_id`、`tool_name`、`args`、`summary`、`risk_level`、`status`、`decided_by`、`decided_at`、`expires_at`、`reason` …（共 17 列）
+
+## `ai_write_action` — AiWriteAction
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`approval_id`、`run_id`、`user_id`、`tool_name`、`target_type`、`target_id`、`before_json`、`after_json`、`undone`、`undone_at`、`create_time`
+
+## `ai_team` — AiTeam
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`name`、`description`、`instructions`、`members`、`builtin`、`enabled`、`owner_id`、`create_time`、`update_time`
+
+## `ai_schedule` — AiSchedule
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`user_id`、`name`、`prompt`、`skill_id`、`model`、`provider_id`、`schedule_type`、`config`、`enabled`、`notify`、`last_run_at`、`next_run_at`、`last_status` …（共 17 列）
+
+## `ai_schedule_run` — AiScheduleRun
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`schedule_id`、`user_id`、`conversation_id`、`run_id`、`status`、`summary`、`error`、`create_time`
+
+## `ai_approval_lease` — AiApprovalLease
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`approval_id`、`token`、`create_time`
+
+## `ai_run_lease` — AiRunLease
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`user_id`、`token`、`kind`、`create_time`、`expires_at`
+
+## `ai_expert` — AiExpert
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`code`、`name`、`emoji`、`tagline`、`description`、`welcome`、`instructions`、`quick_prompts`、`default_skill_code`、`version`、`source`、`source_version`、`source_hash` …（共 19 列）
+
+## `ai_expert_version` — AiExpertVersion
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`expert_id`、`version`、`snapshot`、`create_time`
+
+## `ai_run_context` — AiRunContext
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`run_id`、`conversation_id`、`user_id`、`expert_code`、`expert_name`、`expert_version`、`expert_hash`、`skill_id`、`skill_code`、`skill_name`、`skill_version`、`allowed_tools`、`create_time`
+
+## `ai_artifact` — AiArtifact
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`user_id`、`conversation_id`、`run_id`、`title`、`filename`、`format`、`mime_type`、`size_bytes`、`sha256`、`content`、`create_time`
+
+## `ai_document_usage` — AiDocumentUsage
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`user_id`、`conversation_id`、`run_id`、`artifact_id`、`size_bytes`、`create_time`
 
 ## `biz_daily` — BizDaily
 
@@ -153,6 +248,16 @@
 
 - 定义：`backend/app/models/department.py`
 - 字段：`id`、`dept_name`、`dept_code`、`parent_id`、`dept_level`、`dept_desc`、`manager_id`、`sort_order`、`status`、`create_time`、`update_time`
+
+## `sys_host` — ManagedHost
+
+- 定义：`backend/app/models/host.py`
+- 字段：`id`、`name`、`host`、`port`、`username`、`os_type`、`auth_type`、`password_enc`、`key_enc`、`remark`、`enabled`、`last_status`、`last_check_at`、`last_message` …（共 16 列）
+
+## `sys_host_command_log` — HostCommandLog
+
+- 定义：`backend/app/models/host.py`
+- 字段：`id`、`host_id`、`username`、`command`、`output`、`exit_code`、`duration_ms`、`created_at`
 
 ## `sys_message` — SysMessage
 

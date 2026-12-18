@@ -81,6 +81,58 @@
 | GET | `/api/v1/ai/usage/summary` |
 | GET | `/api/v1/ai/usage/logs` |
 
+## `/api/v1/ai`（`ai_platform.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai/agent/tools` |
+| GET | `/api/v1/ai/skills` |
+| POST | `/api/v1/ai/skills` |
+| PUT | `/api/v1/ai/skills/{skill_id}` |
+| DELETE | `/api/v1/ai/skills/{skill_id}` |
+| GET | `/api/v1/ai/skills/{skill_id}/versions` |
+| GET | `/api/v1/ai/knowledge` |
+| POST | `/api/v1/ai/knowledge` |
+| GET | `/api/v1/ai/knowledge/{doc_id}` |
+| PUT | `/api/v1/ai/knowledge/{doc_id}` |
+| DELETE | `/api/v1/ai/knowledge/{doc_id}` |
+| GET | `/api/v1/ai/runs` |
+| GET | `/api/v1/ai/runs/{run_id}` |
+| GET | `/api/v1/ai/eval/cases` |
+| POST | `/api/v1/ai/eval/cases` |
+| POST | `/api/v1/ai/eval/cases/from-run/{run_id}` |
+| POST | `/api/v1/ai/eval/cases/{case_id}/run` |
+| PUT | `/api/v1/ai/eval/cases/{case_id}` |
+| DELETE | `/api/v1/ai/eval/cases/{case_id}` |
+| GET | `/api/v1/ai/eval/cases/{case_id}/attempts` |
+| GET | `/api/v1/ai/teams` |
+| POST | `/api/v1/ai/teams` |
+| PUT | `/api/v1/ai/teams/{team_id}` |
+| DELETE | `/api/v1/ai/teams/{team_id}` |
+| POST | `/api/v1/ai/teams/{team_id}/run` |
+| GET | `/api/v1/ai/schedules` |
+| POST | `/api/v1/ai/schedules` |
+| PUT | `/api/v1/ai/schedules/{schedule_id}` |
+| DELETE | `/api/v1/ai/schedules/{schedule_id}` |
+| POST | `/api/v1/ai/schedules/{schedule_id}/run-now` |
+| GET | `/api/v1/ai/schedules/{schedule_id}/runs` |
+
+## `/api/v1/ai`（`ai_control.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai/approvals` |
+| POST | `/api/v1/ai/approvals/{approval_id}/decision` |
+| POST | `/api/v1/ai/approvals/{approval_id}/rollback` |
+
+## `/api/v1/ai`（`ai_workspace.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai/experts` |
+| GET | `/api/v1/ai/artifacts` |
+| GET | `/api/v1/ai/artifacts/{artifact_id}/download` |
+
 ## `/api/v1`（`biz.py`）
 
 | 方法 | 路径 |
@@ -338,3 +390,16 @@
 | GET | `/api/v1/monitor/settings` |
 | PUT | `/api/v1/monitor/settings` |
 | POST | `/api/v1/monitor/clean` |
+
+## `/api/v1/hosts`（`hosts.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/hosts` |
+| POST | `/api/v1/hosts` |
+| PUT | `/api/v1/hosts/{host_id}` |
+| DELETE | `/api/v1/hosts/{host_id}` |
+| POST | `/api/v1/hosts/{host_id}/test` |
+| GET | `/api/v1/hosts/{host_id}/metrics` |
+| POST | `/api/v1/hosts/{host_id}/exec` |
+| GET | `/api/v1/hosts/{host_id}/logs` |
