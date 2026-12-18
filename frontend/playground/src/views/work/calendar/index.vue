@@ -102,6 +102,7 @@ const ledgerForm = reactive<any>({
   priority: '中',
   status: '待处理',
   source: '',
+  owner_names: [] as string[],
   detail: '',
 });
 
@@ -466,29 +467,20 @@ async function removeRecord(item: any) {
 }
 
 // ---- 工作台账：改/删只给创建人（管理员不拦） ----
-const myUserId = computed(() => {
-  try {
-    const raw = localStorage.getItem('userInfo') || '';
-    const o = raw ? JSON.parse(raw) : {};
-    return Number(o.userId || o.id || 0) || 0;
-  } catch {
-    return 0;
-  }
-});
-const isAdminUser = computed(() => {
-  try {
-    const raw = localStorage.getItem('userInfo') || '';
-    const o = raw ? JSON.parse(raw) : {};
-    return (o.username || '') === 'admin' || (o.roles || []).includes('admin');
-  } catch {
-    return false;
-  }
-});
+// 权限以服务端 canEdit 为准（管理员、创建人、无创建人的历史台账由后端判定）。
+// 不能从 localStorage 猜用户身份：Vben 的登录用户信息只保存在 Pinia userStore 中。
+function ledgerOwnerList(value: unknown): string[] {
+  return [
+    ...new Set(
+      String(value || '')
+        .split(/[、,，;；]+/)
+        .map((name) => name.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
 function canEditLedger(it: any) {
-  if (isAdminUser.value) return true;
-  const owner = Number(it?.createdBy || 0);
-  if (!owner) return true; // 历史数据没有创建人，交给后端判定
-  return owner === myUserId.value;
+  return it?.canEdit === true;
 }
 
 // ---- 工作台账：打开 / 保存 / 删除 ----
@@ -503,6 +495,7 @@ function openLedger(date?: string | null, item?: any) {
     priority: item?.priority || '中',
     status: item?.status || '待处理',
     source: item?.source || '',
+    owner_names: ledgerOwnerList(item?.ownerNames),
     detail: item?.detail || '',
   });
   ledgerDialog.value = true;
@@ -521,6 +514,7 @@ async function saveLedger() {
     priority: ledgerForm.priority || null,
     status: ledgerForm.status || null,
     source: ledgerForm.source || null,
+    owner_names: ledgerForm.owner_names?.length ? ledgerForm.owner_names.join('、') : null,
     detail: ledgerForm.detail || null,
   };
   try {
@@ -864,7 +858,7 @@ onMounted(async () => {
                 <el-button class="ml-auto" link size="small" @click="openLedger(selected.date, it)">改</el-button>
                 <el-button link size="small" type="danger" @click="removeLedger(it)">删</el-button>
               </template>
-              <span v-else class="ml-auto text-[10px] text-gray-400" :title="`由 ${it.ownerNames || '他人'} 创建的台账，只有创建人可改`">只读</span>
+              <span v-else class="ml-auto text-[10px] text-gray-400" title="只有创建人或管理员可以修改这条台账">只读</span>
             </div>
             <div v-if="it.project" class="mt-0.5 text-gray-500">{{ it.project }}</div>
             <div v-if="it.detail" class="mt-0.5 text-gray-400">{{ it.detail }}</div>
@@ -1097,6 +1091,11 @@ onMounted(async () => {
             </el-select>
           </el-form-item>
         </div>
+        <el-form-item label="负责人">
+          <el-select v-model="ledgerForm.owner_names" multiple filterable clearable collapse-tags collapse-tags-tooltip placeholder="可多选" style="width: 100%">
+            <el-option v-for="p in options.ledgerOwners || []" :key="p" :label="p" :value="p" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="详细说明">
           <el-input v-model="ledgerForm.detail" type="textarea" :rows="3" placeholder="复现步骤、要改的点…" />
         </el-form-item>
