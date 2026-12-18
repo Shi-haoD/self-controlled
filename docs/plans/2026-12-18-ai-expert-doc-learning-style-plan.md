@@ -152,4 +152,4 @@ id=`office-automation`，version=`1.0.0`，显示名「小办 · 办公自动化
   - 学习中心：`/learn/docs` 出现「AI 开源项目学习」2 篇，Octop / DeerFlow 正文、来源与许可可读；重复 seed 幂等，保留已有学习笔记。
   - 样式最终复核：最终入口 `DGkSAkf2` 下 1440×900 与 720×900 七个重点页（`/ai/agent?tab=experts`、`/ai/chat`、`/ai/settings`、`/report/mindmap`、`/learn/docs`、`/local-ai/learn`、`/local-ai/docs`）无文档级横向溢出、主背景 `rgb(20,22,26)`、可见纯白 (>245) 背景元素 **0**；`--el-bg-color rgb(28,30,35)`，MindElixir `DARK_THEME` 自动生效；切回 light 后 `--el-bg-color rgb(255,255,255)`、MindElixir `Latte`、主背景 `rgb(241,243,246)`，dark→light→dark 的实时切换通过；1440 light 下 8 个 AI 运行中心 tab 均可选且无溢出，最终浏览器 console **0 条消息 / 0 error**。P2 清单与「未全量复测 59 路由」的限制保留在审计 §11。
 - [x] 提交/推送
-  - 本轮代码、测试、计划、学习文档与审计记录提交到 `main`（`origin clean-main:main`）；交付提交见 `git log`。推送经服务器 SSH 动态转发（未写入仓库或日志）。
+  - 本轮交付提交 **`82d6d541e1e4c5ea72cf98d605b7c5f89c515c04`**（50 files，+6008/-241）：代码、测试、计划、学习文档与审计记录一并提交；随后仅追加本行并推送到 `origin clean-main:main`。推送经临时服务器 SSH 动态转发，未写入仓库或日志。
