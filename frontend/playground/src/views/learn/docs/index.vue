@@ -4,6 +4,7 @@
  * 编辑器：md-editor-v3（https://github.com/imzbf/md-editor-v3）
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { MdCatalog, MdEditor, MdPreview } from 'md-editor-v3';
@@ -23,6 +24,7 @@ interface Doc {
   summary?: string;
   content?: string;
   is_pinned?: boolean;
+  sort_order?: number;
   update_time?: string;
 }
 
@@ -32,9 +34,27 @@ const categories = [
   { key: '后端', label: '后端', icon: '⚙️' },
   { key: '大数据', label: '大数据', icon: '📊' },
   { key: 'AI', label: 'AI', icon: '🤖' },
-  { key: 'AI 开源项目学习', label: 'AI 开源项目学习', icon: '🧠' },
+  { key: 'Octop', label: 'Octop', icon: '🐙' },
+  { key: 'DeerFlow', label: 'DeerFlow', icon: '🦌' },
   { key: '项目', label: '项目', icon: '🏗️' },
 ];
+
+// 两个源码课程：各 9 篇（旧导读 sort_order=10 作第 1 章 + 8 章正文 20..90）。
+// 旧分类「AI 开源项目学习」不再作为导航入口；历史文档仍可被读取/编辑。
+const COURSE_CATEGORIES = ['Octop', 'DeerFlow'] as const;
+
+function isCourseCategory(category?: string | null): boolean {
+  return !!category && (COURSE_CATEGORIES as readonly string[]).includes(category);
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function sortOrderOf(d: Doc): number {
+  const n = Number(d.sort_order);
+  return d.sort_order == null || Number.isNaN(n) ? 100 : n;
+}
 
 const docs = ref<Doc[]>([]);
 const active = ref('all');
@@ -50,9 +70,80 @@ const previewTheme = ref<'cyanosis' | 'github' | 'vuepress'>('github');
 const codeTheme = ref<'atom' | 'github' | 'vs2015'>('github');
 const { isDark } = usePreferences();
 const form = ref<any>({});
+const route = useRoute();
+const router = useRouter();
+const scrollId = 'learn-md-scroll';
+const contentScrollRef = ref<HTMLElement | null>(null);
 
-const filtered = computed(() =>
-  docs.value.filter((d) => {
+// 编辑表单：新分类 + 当前值（历史旧分类/自定义分类仍可见、可输入），不因为下拉写死而丢值。
+const editCategories = computed(() => {
+  const keys = categories.filter((c) => c.key !== 'all').map((c) => c.key);
+  const value = form.value?.category;
+  return value && !keys.includes(value) ? [...keys, value] : keys;
+});
+
+const editLevels = computed(() => {
+  const base = ['入门', '进阶', '高级'];
+  const value = form.value?.level;
+  return value && !base.includes(value) ? [...base, value] : base;
+});
+
+/** 两门课程各自按 sort_order 升序的全部文档（不受搜索关键词影响，用于章节编号/导航）。 */
+const courseDocs = computed<Record<string, Doc[]>>(() => {
+  const map: Record<string, Doc[]> = {};
+  for (const key of COURSE_CATEGORIES) {
+    map[key] = docs.value
+      .filter((d) => d.category === key)
+      .sort((a, b) => sortOrderOf(a) - sortOrderOf(b) || a.id - b.id);
+  }
+  return map;
+});
+
+interface ChapterInfo {
+  index: number;
+  total: number;
+  label: string;
+}
+
+const chapterInfoById = computed(() => {
+  const map = new Map<number, ChapterInfo>();
+  for (const key of COURSE_CATEGORIES) {
+    const list = courseDocs.value[key] || [];
+    list.forEach((d, index) => {
+      map.set(d.id, {
+        index,
+        total: list.length,
+        label: `第 ${pad2(index + 1)} 章 / 共 ${pad2(list.length)} 章`,
+      });
+    });
+  }
+  return map;
+});
+
+function chapterLabel(d: Doc): string {
+  return chapterInfoById.value.get(d.id)?.label ?? '';
+}
+
+const chapterPosition = computed(() => {
+  const doc = current.value;
+  if (!doc || !isCourseCategory(doc.category)) return null;
+  const list = courseDocs.value[doc.category] || [];
+  const index = list.findIndex((d) => d.id === doc.id);
+  if (index < 0) return null;
+  return {
+    course: doc.category,
+    index,
+    total: list.length,
+    label: `第 ${pad2(index + 1)} 章 / 共 ${pad2(list.length)} 章`,
+    percent: Math.round(((index + 1) / list.length) * 100),
+    siblings: list,
+    prev: list[index - 1] ?? null,
+    next: list[index + 1] ?? null,
+  };
+});
+
+const filtered = computed(() => {
+  const list = docs.value.filter((d) => {
     if (active.value !== 'all' && d.category !== active.value) return false;
     if (!keyword.value) return true;
     const k = keyword.value.toLowerCase();
@@ -61,8 +152,13 @@ const filtered = computed(() =>
       (d.tags || '').toLowerCase().includes(k) ||
       (d.summary || '').toLowerCase().includes(k)
     );
-  }),
-);
+  });
+  // 课程分类从旧导读到 8 章正文严格按 sort_order 升序（API 默认倒序返回）。
+  if (isCourseCategory(active.value)) {
+    return [...list].sort((a, b) => sortOrderOf(a) - sortOrderOf(b) || a.id - b.id);
+  }
+  return list;
+});
 
 const counts = computed(() => {
   const map: Record<string, number> = { all: docs.value.length };
@@ -75,6 +171,40 @@ const readingTime = computed(() => {
   return Math.max(1, Math.round(chars / 350));
 });
 
+let selectionInitialized = false;
+
+function defaultDocForActive(): Doc | null {
+  if (isCourseCategory(active.value)) {
+    return courseDocs.value[active.value]?.[0] ?? null;
+  }
+  return docs.value[0] ?? null;
+}
+
+function findDocByQuery(raw: string): Doc | undefined {
+  const value = raw.trim();
+  if (!value) return undefined;
+  return docs.value.find(
+    (d) =>
+      String(d.id) === value ||
+      (!!d.doc_url && (d.doc_url === value || d.doc_url === `sc-course://${value}`)),
+  );
+}
+
+/** 首屏读取 ?category=Octop / ?doc=<id|doc_url|course/chapter>，尽量直达目标文档。 */
+function applyQuerySelection() {
+  const qCategory = typeof route.query.category === 'string' ? route.query.category : '';
+  const qDoc = typeof route.query.doc === 'string' ? route.query.doc : '';
+  if (qCategory && categories.some((c) => c.key === qCategory)) active.value = qCategory;
+  const target = qDoc ? findDocByQuery(qDoc) : undefined;
+  if (target) {
+    current.value = target;
+    if (categories.some((c) => c.key === target.category)) active.value = target.category;
+    else if (active.value !== 'all') active.value = 'all';
+    return;
+  }
+  if (qCategory) current.value = filtered.value[0] ?? null;
+}
+
 async function load() {
   loading.value = true;
   try {
@@ -82,10 +212,15 @@ async function load() {
     docs.value = (res.items || []).sort(
       (a: Doc, b: Doc) => Number(b.is_pinned || 0) - Number(a.is_pinned || 0),
     );
-    if (!current.value && docs.value.length) current.value = docs.value[0]!;
-    else if (current.value) {
+    if (!selectionInitialized) {
+      selectionInitialized = true;
+      applyQuerySelection();
+    }
+    if (current.value) {
       const fresh = docs.value.find((d) => d.id === current.value!.id);
-      if (fresh) current.value = fresh;
+      current.value = fresh ?? defaultDocForActive();
+    } else {
+      current.value = defaultDocForActive();
     }
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.message || '加载失败');
@@ -94,10 +229,69 @@ async function load() {
   }
 }
 
-function open(d: Doc) {
+async function scrollContentToTop() {
+  await nextTick();
+  if (contentScrollRef.value) contentScrollRef.value.scrollTop = 0;
+}
+
+async function open(d: Doc) {
+  if (!d) return;
   current.value = d;
   editing.value = false;
+  await scrollContentToTop();
+  syncQuery();
 }
+
+function selectCategory(key: string) {
+  active.value = key;
+  const list = isCourseCategory(key) ? courseDocs.value[key] || [] : [];
+  const keepCurrent =
+    !!current.value && current.value.category === key && list.some((d) => d.id === current.value!.id);
+  if (isCourseCategory(key) && !keepCurrent) {
+    // 进入课程（或从别的课程/分类切过来）自动停在第一章（sort_order 最小，即旧导读）。
+    const first = list[0];
+    if (first) {
+      void open(first);
+      return;
+    }
+    current.value = null;
+    editing.value = false;
+  } else if (!current.value) {
+    const first = filtered.value[0];
+    if (first) {
+      void open(first);
+      return;
+    }
+  }
+  syncQuery();
+}
+
+function openPrev() {
+  const target = chapterPosition.value?.prev;
+  if (target) void open(target);
+}
+
+function openNext() {
+  const target = chapterPosition.value?.next;
+  if (target) void open(target);
+}
+
+function syncQuery() {
+  const query: Record<string, string> = {};
+  if (active.value !== 'all') query.category = active.value;
+  if (current.value) query.doc = String(current.value.id);
+  const sameCategory = (route.query.category ?? '') === (query.category ?? '');
+  const sameDoc = (route.query.doc ?? '') === (query.doc ?? '');
+  if (sameCategory && sameDoc) return;
+  void router.replace({ path: route.path, query }).catch(() => {});
+}
+
+watch(
+  () => current.value?.id,
+  async () => {
+    await scrollContentToTop();
+  },
+)
 
 function addDoc() {
   form.value = {
@@ -263,7 +457,8 @@ onMounted(async () => {
           :key="c.key"
           class="mb-1 flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-gray-100 dark:hover:bg-gray-800"
           :class="active === c.key ? 'bg-blue-50 font-medium text-primary dark:bg-gray-800' : ''"
-          @click="active = c.key"
+          :aria-pressed="active === c.key"
+          @click="selectCategory(c.key)"
         >
           <span>{{ c.icon }}</span>
           <span class="flex-1">{{ c.label }}</span>
@@ -289,11 +484,17 @@ onMounted(async () => {
           </div>
           <div class="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-gray-400">
             <span class="rounded bg-gray-100 px-1 dark:bg-gray-700">{{ d.category }}</span>
-            <span>{{ d.level }}</span>
+            <span
+              v-if="chapterLabel(d)"
+              class="rounded bg-blue-50 px-1 text-primary dark:bg-gray-700 dark:text-blue-300"
+            >
+              {{ chapterLabel(d) }}
+            </span>
+            <span v-if="d.level">{{ d.level }}</span>
           </div>
         </div>
         <div v-if="!filtered.length" class="py-16 text-center text-xs text-gray-400">
-          暂无文档
+          {{ isCourseCategory(active) ? '该课程暂无章节' : '暂无文档' }}
         </div>
       </div>
 
@@ -301,26 +502,99 @@ onMounted(async () => {
       <div class="learn-content flex min-w-0 flex-1 flex-col overflow-hidden rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">
         <!-- 阅读 -->
         <template v-if="!editing && current">
-          <div class="flex items-start justify-between border-b px-5 py-3 dark:border-gray-800">
-            <div class="min-w-0">
-              <h1 class="truncate text-lg font-semibold">{{ current.title }}</h1>
-              <div class="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-gray-400">
-                <el-tag size="small">{{ current.category }}</el-tag>
-                <el-tag size="small" type="info">{{ current.level }}</el-tag>
-                <span v-if="current.tags">· {{ current.tags }}</span>
-                <span>· 约 {{ readingTime }} 分钟读完</span>
+          <div class="learn-reading-head border-b px-5 py-3 dark:border-gray-800">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0">
+                <div
+                  v-if="chapterPosition"
+                  class="mb-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-gray-500 dark:text-gray-400"
+                >
+                  <span
+                    class="rounded bg-blue-50 px-1.5 py-0.5 font-medium text-primary dark:bg-gray-800 dark:text-blue-300"
+                  >
+                    {{ chapterPosition.course }} 课程
+                  </span>
+                  <span>{{ chapterPosition.label }}</span>
+                  <span
+                    class="inline-flex h-1.5 w-20 overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800"
+                    aria-hidden="true"
+                  >
+                    <span
+                      class="h-full rounded-full bg-primary"
+                      :style="{ width: `${chapterPosition.percent}%` }"
+                    />
+                  </span>
+                  <span class="text-[11px]">{{ chapterPosition.percent }}%</span>
+                </div>
+                <h1 class="truncate text-lg font-semibold" :title="current.title">
+                  {{ current.title }}
+                </h1>
+                <div class="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-gray-400">
+                  <el-tag size="small">{{ current.category }}</el-tag>
+                  <el-tag v-if="current.level" size="small" type="info">{{ current.level }}</el-tag>
+                  <span v-if="current.tags">· {{ current.tags }}</span>
+                  <span>· 约 {{ readingTime }} 分钟读完</span>
+                </div>
+              </div>
+              <div class="ml-1 flex shrink-0 flex-wrap items-center justify-end gap-2">
+                <el-button size="small" @click="showCatalog = !showCatalog">
+                  {{ showCatalog ? '隐藏目录' : '目录' }}
+                </el-button>
+                <el-button size="small" @click="editDoc">编辑</el-button>
+                <el-button size="small" type="danger" plain @click="removeDoc">删除</el-button>
               </div>
             </div>
-            <div class="ml-3 flex shrink-0 gap-2">
-              <el-button size="small" @click="showCatalog = !showCatalog">
-                {{ showCatalog ? '隐藏目录' : '目录' }}
-              </el-button>
-              <el-button size="small" @click="editDoc">编辑</el-button>
-              <el-button size="small" type="danger" plain @click="removeDoc">删除</el-button>
+
+            <div
+              v-if="chapterPosition"
+              class="mt-2 flex flex-wrap items-center justify-between gap-2 border-t pt-2 dark:border-gray-800"
+            >
+              <div class="flex min-w-0 flex-wrap items-center gap-1">
+                <span class="mr-1 text-xs text-gray-400">快速章节</span>
+                <button
+                  v-for="(ch, i) in chapterPosition.siblings"
+                  :key="ch.id"
+                  type="button"
+                  class="rounded border px-1.5 py-0.5 text-[11px] leading-4 transition-colors"
+                  :class="
+                    ch.id === current.id
+                      ? 'border-primary bg-blue-50 font-medium text-primary dark:bg-gray-800 dark:text-blue-300'
+                      : 'border-gray-200 text-gray-500 hover:border-primary hover:text-primary dark:border-gray-700 dark:text-gray-400'
+                  "
+                  :title="`第 ${pad2(i + 1)} 章：${ch.title}`"
+                  :aria-label="`第 ${pad2(i + 1)} 章：${ch.title}`"
+                  :aria-current="ch.id === current.id ? 'page' : undefined"
+                  @click="open(ch)"
+                >
+                  {{ pad2(i + 1) }}
+                </button>
+              </div>
+              <div class="flex shrink-0 items-center gap-2">
+                <el-button
+                  size="small"
+                  :disabled="!chapterPosition.prev"
+                  :title="chapterPosition.prev?.title"
+                  @click="openPrev"
+                >
+                  ← 上一篇
+                </el-button>
+                <el-button
+                  size="small"
+                  :disabled="!chapterPosition.next"
+                  :title="chapterPosition.next?.title"
+                  @click="openNext"
+                >
+                  下一篇 →
+                </el-button>
+              </div>
             </div>
           </div>
           <div class="flex min-h-0 flex-1 overflow-hidden">
-            <div class="min-w-0 flex-1 overflow-auto px-6 py-4">
+            <div
+              :id="scrollId"
+              ref="contentScrollRef"
+              class="relative min-w-0 flex-1 overflow-auto px-6 py-4"
+            >
               <div
                 v-if="current.summary"
                 class="mb-4 rounded-md border-l-2 border-primary bg-blue-50/60 px-3 py-2 text-sm text-gray-600 dark:bg-gray-800 dark:text-gray-300"
@@ -335,14 +609,37 @@ onMounted(async () => {
                 :code-theme="codeTheme"
                 :show-code-row-number="true"
               />
+              <div
+                v-if="chapterPosition"
+                class="mt-6 flex flex-wrap items-center justify-between gap-2 border-t pt-4 text-xs text-gray-500 dark:border-gray-800 dark:text-gray-400"
+              >
+                <span>{{ chapterPosition.course }} · {{ chapterPosition.label }}</span>
+                <div class="flex items-center gap-2">
+                  <el-button
+                    size="small"
+                    :disabled="!chapterPosition.prev"
+                    @click="openPrev"
+                  >
+                    ← 上一篇
+                  </el-button>
+                  <el-button
+                    size="small"
+                    :disabled="!chapterPosition.next"
+                    @click="openNext"
+                  >
+                    下一篇 →
+                  </el-button>
+                </div>
+              </div>
             </div>
             <div
               v-if="showCatalog"
               class="w-48 shrink-0 overflow-auto border-l px-2 py-3 dark:border-gray-800"
             >
               <MdCatalog
+                :key="current.id"
                 :editor-id="previewId"
-                :scroll-element="`#${previewId}`"
+                :scroll-element="`#${scrollId}`"
                 :theme="isDark ? 'dark' : 'light'"
                 :preview-theme="previewTheme"
               />
@@ -372,14 +669,30 @@ onMounted(async () => {
             </div>
             <div>
               <label class="mb-0.5 block text-xs text-gray-500">分类</label>
-              <el-select v-model="form.category" size="small" placeholder="选择分类" style="width: 100%">
-                <el-option v-for="c in ['前端', '后端', '大数据', 'AI', 'AI 开源项目学习', '项目']" :key="c" :label="c" :value="c" />
+              <el-select
+                v-model="form.category"
+                size="small"
+                placeholder="选择分类"
+                style="width: 100%"
+                filterable
+                allow-create
+                default-first-option
+              >
+                <el-option v-for="c in editCategories" :key="c" :label="c" :value="c" />
               </el-select>
             </div>
             <div>
               <label class="mb-0.5 block text-xs text-gray-500">难度</label>
-              <el-select v-model="form.level" size="small" placeholder="选择难度" style="width: 100%">
-                <el-option v-for="l in ['入门', '进阶', '高级']" :key="l" :label="l" :value="l" />
+              <el-select
+                v-model="form.level"
+                size="small"
+                placeholder="选择难度"
+                style="width: 100%"
+                filterable
+                allow-create
+                default-first-option
+              >
+                <el-option v-for="l in editLevels" :key="l" :label="l" :value="l" />
               </el-select>
             </div>
             <div>
@@ -414,8 +727,19 @@ onMounted(async () => {
           </div>
         </template>
 
-        <div v-else class="flex h-full items-center justify-center text-sm text-gray-400">
-          左侧选择一篇文档，或点右上角「写文档」
+        <div
+          v-else
+          class="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-sm text-gray-400"
+        >
+          <template v-if="isCourseCategory(active)">
+            <span class="font-medium text-gray-500 dark:text-gray-300">
+              {{ active }} 课程暂无章节
+            </span>
+            <span class="text-xs text-gray-400">
+              课程内容尚未发布，可点击右上角「写文档」补充 {{ active }} 章节。
+            </span>
+          </template>
+          <span v-else>左侧选择一篇文档，或点右上角「写文档」</span>
         </div>
       </div>
     </div>
@@ -481,6 +805,10 @@ onMounted(async () => {
   .learn-content {
     flex: 1 0 520px;
     min-height: 520px;
+  }
+  .learn-reading-head {
+    padding-left: 0.75rem;
+    padding-right: 0.75rem;
   }
 }
 </style>

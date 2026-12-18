@@ -1,3 +1,5 @@
+import type { AiSkillSummary } from '#/api/ai/platform';
+
 import { requestClient } from '#/api/request';
 
 export interface AiProvider {
@@ -82,6 +84,12 @@ export interface AiExpert {
   quickPrompts?: string[];
   defaultSkillId?: null | number;
   defaultSkillCode?: null | string;
+  /** 专家配套技能（含默认技能）；旧后端可能不返回。 */
+  skills?: AiSkillSummary[];
+  /** 专家强调色（manifest 可选字段，可为 hex 等 CSS 颜色）。 */
+  color?: null | string;
+  /** 专家图标名（manifest 可选字段）。 */
+  iconName?: null | string;
   /** 专家内容版本（后端为字符串，如 1.0.0）。 */
   version?: string;
   source?: string;

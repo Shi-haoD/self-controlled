@@ -1,4 +1,9 @@
-import type { AiCitation, AiListResult, AiRunStep } from '#/api/ai/platform';
+import type {
+  AiCitation,
+  AiListResult,
+  AiRunStep,
+  AiSkillAdapterMeta,
+} from '#/api/ai/platform';
 
 export type TagType = 'danger' | 'info' | 'primary' | 'success' | 'warning';
 
@@ -330,4 +335,107 @@ export function triggerBlobDownload(blob: Blob, filename: string) {
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export type AiSkillAdapterKind = 'guidance' | 'ready' | 'unknown' | 'unavailable';
+
+const SKILL_ADAPTER_LABELS: Record<
+  Exclude<AiSkillAdapterKind, 'unknown'>,
+  string
+> = {
+  ready: '原生适配',
+  guidance: '方法指导',
+  unavailable: '需外部运行时',
+};
+
+const SKILL_ADAPTER_TAG_TYPES: Record<AiSkillAdapterKind, TagType> = {
+  ready: 'success',
+  guidance: 'warning',
+  unavailable: 'info',
+  unknown: 'info',
+};
+
+/**
+ * 归一化技能适配档。后端契约为 ready / guidance / unavailable；
+ * 兼容旧计划中的 native 别名。未知或缺失时返回 unknown，不臆断为可运行。
+ */
+export function skillAdapterKind(
+  skill?: AiSkillAdapterMeta | null,
+): AiSkillAdapterKind {
+  const raw = String(skill?.adapter ?? '').trim().toLowerCase();
+  if (raw === 'ready' || raw === 'native') return 'ready';
+  if (raw === 'guidance') return 'guidance';
+  if (raw === 'unavailable') return 'unavailable';
+  return 'unknown';
+}
+
+/** 优先使用后端 availabilityLabel，缺失时按 adapter 回退。 */
+export function skillAdapterLabel(skill?: AiSkillAdapterMeta | null): string {
+  const label =
+    typeof skill?.availabilityLabel === 'string'
+      ? skill.availabilityLabel.trim()
+      : '';
+  if (label) return label;
+  const kind = skillAdapterKind(skill);
+  return kind === 'unknown' ? '' : SKILL_ADAPTER_LABELS[kind];
+}
+
+export function skillAdapterTagType(
+  skill?: AiSkillAdapterMeta | null,
+): TagType {
+  return SKILL_ADAPTER_TAG_TYPES[skillAdapterKind(skill)];
+}
+
+/** 限制说明统一为字符串数组；后端可能给字符串或字符串数组。 */
+export function skillLimitations(skill?: AiSkillAdapterMeta | null): string[] {
+  const raw = skill?.limitations;
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter(Boolean);
+  }
+  if (typeof raw === 'string') {
+    return raw
+      .split(/\r?\n/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+/** 简短来源标签：Octop 导出 / Self 原生 / 原样兜底，不夸大。 */
+export function skillOriginLabel(origin?: null | string): string {
+  const raw = typeof origin === 'string' ? origin.trim() : '';
+  if (!raw) return '';
+  const key = raw.toLowerCase();
+  if (key === 'octop') return 'Octop 导出';
+  if (['builtin', 'native', 'self', 'system'].includes(key)) return 'Self 原生';
+  if (['custom', 'manual', 'user'].includes(key)) return '自定义';
+  return raw.length > 28 ? raw.slice(0, 28) + '…' : raw;
+}
+
+/** 把很长的专家 source 文案压缩成简短来源，例如「Octop 导出」。 */
+export function sourceBriefLabel(source?: null | string): string {
+  const raw = typeof source === 'string' ? source.trim() : '';
+  if (!raw) return '';
+  if (/octop/i.test(raw)) return 'Octop 导出';
+  if (/原生|native|self|内置/i.test(raw)) return 'Self 原生';
+  return raw.length > 24 ? raw.slice(0, 24) + '…' : raw;
+}
+
+/** 仅按 enabled 判断是否启用（旧后端可能不返回 enabled，视为启用）。 */
+export function isSkillEnabled(
+  skill?: { enabled?: boolean | number | null } | null,
+): boolean {
+  return !!skill && skill.enabled !== false && skill.enabled !== 0;
+}
+
+/**
+ * 可运行/可选用：已启用且不是 unavailable。
+ * 被禁用或需外部运行时的技能绝不能当成可运行技能。
+ */
+export function isSkillUsable(
+  skill?: (AiSkillAdapterMeta & { enabled?: boolean | number | null }) | null,
+): boolean {
+  return isSkillEnabled(skill) && skillAdapterKind(skill) !== 'unavailable';
 }

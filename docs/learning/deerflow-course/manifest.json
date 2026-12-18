@@ -1,0 +1,150 @@
+{
+  "category": "DeerFlow",
+  "slug": "deerflow",
+  "sourcePath": "deer-flow-source",
+  "sourceCommit": null,
+  "sourceVersion": "2.3.0-dev",
+  "license": "MIT",
+  "licenseNote": "MIT 许可；仅依据随附的无 .git 的 2.3.0-dev 源码快照讲解，不代表已发布版本或部署现状。",
+  "sourceDate": "2026-12-18",
+  "chapters": [
+    {
+      "slug": "01-architecture",
+      "file": "01-architecture.md",
+      "title": "全局架构与目录地图：先把一次对话走完",
+      "summary": "从一次用户消息出发，先给 Gateway、Harness、Frontend 与 Sandbox 分工，再用目录地图和术语表建立定位方法；随后沿请求入口、运行接纳、代理执行与流回传画出主链路，指出各层证据与初学阅读顺序，为后续各章拆解提供共同坐标。各组件各司其职，读者可以先找到入口，再追问实现细节。",
+      "level": "入门",
+      "tags": [
+        "DeerFlow",
+        "架构",
+        "Gateway",
+        "Harness",
+        "Frontend",
+        "Sandbox",
+        "术语表"
+      ],
+      "sortOrder": 20,
+      "wordCount": 4535,
+      "totalChars": 9111
+    },
+    {
+      "slug": "02-run-lifecycle",
+      "file": "02-run-lifecycle.md",
+      "title": "Run 生命周期：从接纳到终态的证据链",
+      "summary": "沿着一次运行从被接受到终结的过程，解释 RunManager 如何接纳、调度与持久化，worker 如何凭租约推进并写入终态；梳理线程、用户、运行三类标识，取消与中断如何区别于正常完成，以及流订阅和持久事件证据怎样在断线后重新对齐。最后把持久结果当作判断依据，而不是只看连接状态。",
+      "level": "进阶",
+      "tags": [
+        "DeerFlow",
+        "RunManager",
+        "运行生命周期",
+        "SSE",
+        "持久化"
+      ],
+      "sortOrder": 30,
+      "wordCount": 4570,
+      "totalChars": 8359
+    },
+    {
+      "slug": "03-lead-agent",
+      "file": "03-lead-agent.md",
+      "title": "Lead Agent：把模型、状态与中间件装成一次可运行的主循环",
+      "summary": "拆开 Lead Agent 的组装过程：从工厂入口找到中间件链，解释 ThreadState 的字段与归并规则，再沿提示词、工具、记忆与模型调用说明一次主循环怎样启动、更新状态并生成回答，同时提示配置如何改变实际行为、哪些内容属于服务端可信输入。这些线索互相印证，可避免只读一个函数就下结论。",
+      "level": "进阶",
+      "tags": [
+        "DeerFlow",
+        "Lead Agent",
+        "ThreadState",
+        "中间件",
+        "提示词"
+      ],
+      "sortOrder": 40,
+      "wordCount": 5615,
+      "totalChars": 10059
+    },
+    {
+      "slug": "04-subagents-skills",
+      "file": "04-subagents-skills.md",
+      "title": "子智能体与技能：委派执行与按需加载是两件不同的事",
+      "summary": "先区分委派执行与技能加载两条路径：前者说明子智能体定义、解析顺序、工具约束、上下文继承与并发名额；后者追踪技能发现、目录投影、按需激活和资源挂载。最后对照两者各自的隔离边界，避免把提示词约束误当成权限控制。委派不是默认答案，隔离和限额也不能省略。",
+      "level": "进阶",
+      "tags": [
+        "DeerFlow",
+        "子智能体",
+        "技能",
+        "隔离",
+        "并发"
+      ],
+      "sortOrder": 50,
+      "wordCount": 5674,
+      "totalChars": 10574
+    },
+    {
+      "slug": "05-context-streaming",
+      "file": "05-context-streaming.md",
+      "title": "上下文压缩与流式消费：让模型看得少，让用户看得及时",
+      "summary": "长对话为什么需要压缩，压缩失败或落后一步会怎样？本章先看摘要触发、保护边界与提交时机，再进入运行事件、流模式与断线缺口处理，解释前端怎样去重、重连和补齐状态，以及为何连接结束不能直接视为运行成功。本章将逐步说明这些取舍及其代价。",
+      "level": "高级",
+      "tags": [
+        "DeerFlow",
+        "上下文压缩",
+        "运行事件",
+        "SSE",
+        "流式协议"
+      ],
+      "sortOrder": 60,
+      "wordCount": 4855,
+      "totalChars": 13232
+    },
+    {
+      "slug": "06-model-calling",
+      "file": "06-model-calling.md",
+      "title": "模型调用：从模型工厂到流式回执",
+      "summary": "从模型工厂出发，追踪配置怎样变成一次可调用的聊天模型；再走进请求适配、工具绑定、流式增量、用量与空响应处理，最后落到超时、限流和回退的分层责任。重点不是记忆供应商标名，而是分清哪些语义由适配器保证，哪些必须由调用方验证，并在出错时保留可诊断证据。",
+      "level": "高级",
+      "tags": [
+        "DeerFlow",
+        "模型工厂",
+        "Provider",
+        "流式调用",
+        "重试"
+      ],
+      "sortOrder": 70,
+      "wordCount": 4811,
+      "totalChars": 16507
+    },
+    {
+      "slug": "07-sandbox-storage",
+      "file": "07-sandbox-storage.md",
+      "title": "沙箱、文件与持久化：路径之外的边界",
+      "summary": "文件看似只是路径，实际穿过虚拟挂载、上传发布、产物登记和持久化多个边界。本章先走一遍四条路径，再说明本地与远程沙箱的差别、租约和清理如何约束写入，最后对照检查点、运行存储与线程记录各自保存什么，以及哪些状态不能当作文件。文件边界的可靠性来自各层的配合。",
+      "level": "高级",
+      "tags": [
+        "DeerFlow",
+        "沙箱",
+        "存储",
+        "Artifact",
+        "租约"
+      ],
+      "sortOrder": 80,
+      "wordCount": 5315,
+      "totalChars": 11937
+    },
+    {
+      "slug": "08-security-practice",
+      "file": "08-security-practice.md",
+      "title": "安全、多租户与可观测性：把信任放在代码边界",
+      "summary": "把安全拆成对象与动作：从默认认证、资源授权、服务端身份和运行租约出发，说明环境清洗、配置写权与请求追踪各自能保证什么、不能保证什么。后半给出离线实验设计、常见误区、Self 的取舍和与 Octop 导读的有限对照，强调证据边界。不要越出源码所能证明的范围。",
+      "level": "高级",
+      "tags": [
+        "DeerFlow",
+        "安全",
+        "多租户",
+        "可观测性",
+        "配置"
+      ],
+      "sortOrder": 90,
+      "wordCount": 7109,
+      "totalChars": 14116
+    }
+  ]
+}

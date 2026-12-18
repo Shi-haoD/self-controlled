@@ -15,7 +15,37 @@ export interface AiAgentTool {
   requiresSuperuser: boolean;
 }
 
-export interface AiSkill {
+/** 技能适配档：ready 原生适配 / guidance 方法指导 / unavailable 需外部运行时（默认停用）。 */
+export type AiSkillAdapter = 'guidance' | 'ready' | 'unavailable';
+
+/** 技能来源与适配元数据。旧后端可能不返回，全部按可选处理。 */
+export interface AiSkillAdapterMeta {
+  /** 已知值为 ready / guidance / unavailable，保留 string 以兼容后续扩展。 */
+  adapter?: AiSkillAdapter | null | string;
+  /** 后端给出的可用性说明（如「原生适配」「方法指导」），缺失时由前端按 adapter 回退。 */
+  availabilityLabel?: null | string;
+  /** octop 等导入来源；原生技能可能缺省。 */
+  origin?: null | string;
+  sourceSlug?: null | string;
+  sourceVersion?: null | string;
+  sourceLicense?: null | string;
+  sourceHash?: null | string;
+  /** 能力限制说明；容忍字符串或字符串数组。 */
+  limitations?: null | string | string[];
+}
+
+/** GET /ai/experts 的 skills 元素：专家配套技能摘要。 */
+export interface AiSkillSummary extends AiSkillAdapterMeta {
+  id: number;
+  code?: string;
+  title: string;
+  description?: string;
+  enabled?: boolean | number;
+  version?: number | string;
+  isDefault?: boolean;
+}
+
+export interface AiSkill extends AiSkillAdapterMeta {
   id: number;
   code?: string;
   title: string;

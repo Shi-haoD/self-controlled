@@ -18,12 +18,14 @@ import {
   type AiApproval,
   type AiCitation,
   type AiSkill,
+  type AiSkillSummary,
 } from '#/api/ai/platform';
 import {
   type AiDocumentArtifactInfo,
   artifactOfResult,
   downloadErrorText,
   fmtBytes,
+  isSkillUsable,
   quickPromptsOf,
   triggerBlobDownload,
 } from '#/views/ai/agent/utils';
@@ -56,6 +58,8 @@ interface ModelGroup {
   provider: string;
   models: Array<{ label: string; value: string }>;
 }
+
+type SkillOption = AiSkill | AiSkillSummary;
 
 const accessStore = useAccessStore();
 const apiBase =
@@ -122,6 +126,24 @@ const selectedExpertSummary = computed<AiExpertSummary | null>(() => {
 const selectedExpertPrompts = computed<string[]>(() =>
   selectedExpert.value ? quickPromptsOf(selectedExpert.value.quickPrompts) : [],
 );
+/**
+ * 技能下拉的候选：已选专家时只展示该专家配套且可用的技能；
+ * 没有配套清单（旧接口或空数据）时回退到全部可用技能。
+ */
+const skillOptions = computed<SkillOption[]>(() => {
+  const expert = selectedExpert.value;
+  const usable = skills.value.filter((skill) => isSkillUsable(skill));
+  const rows = expert ? expertSkillRows(expert) : [];
+  if (!expert || rows.length === 0) return usable;
+  const seen = new Set<number>();
+  const options: SkillOption[] = [];
+  for (const skill of rows) {
+    if (!isSkillUsable(skill) || seen.has(skill.id)) continue;
+    seen.add(skill.id);
+    options.push(skill);
+  }
+  return options;
+});
 const downloadingArtifactId = ref<number | null>(null);
 const approvalBusyIds = ref<string[]>([]);
 const approvalNow = ref(Date.now());
@@ -231,6 +253,14 @@ watch(expertId, (value, oldValue) => {
   toolsEnabled.value = true;
   expertModeNotice.value = EXPERT_AUTO_NOTE;
   ElMessage.warning(EXPERT_AUTO_NOTE);
+});
+
+// 专家切换后同步技能：保留新专家仍配套的当前技能，否则采用默认技能；
+// 取消专家时若当前技能仍可用则保留，从而恢复全部可用技能。
+watch(expertId, (value) => {
+  syncSkillForExpert(
+    experts.value.find((expert) => expert.id === value) ?? null,
+  );
 });
 
 function dismissExpertModeNotice() {
@@ -863,15 +893,16 @@ async function loadSkills() {
       : Array.isArray((response as { items?: AiSkill[] }).items)
         ? (response as { items: AiSkill[] }).items
         : [];
-    const usable = rows.filter(
-      (skill) => skill.enabled !== false && skill.enabled !== 0,
-    );
+    const usable = rows.filter((skill) => isSkillUsable(skill));
     skills.value = usable;
     if (
       skillId.value !== null &&
-      !usable.some((skill) => skill.id === skillId.value)
+      !skillOptions.value.some((skill) => skill.id === skillId.value)
     ) {
       skillId.value = null;
+      // 已选专家的默认技能若刚被管理员停用，刷新后同步到新的可用配套技能，
+      // 而不是只留下“选择技能”占位。用户主动清空（skillId 原为 null）不覆盖。
+      if (selectedExpert.value) syncSkillForExpert(selectedExpert.value);
     }
   } catch (error) {
     skillsError.value = errorMessage(error, '加载技能失败');
@@ -880,8 +911,73 @@ async function loadSkills() {
   }
 }
 
-function skillLabel(skill: AiSkill) {
+function skillLabel(skill: SkillOption) {
   return skill.title + (skill.version ? ' · v' + skill.version : '');
+}
+
+function expertSkillRows(expert: AiExpert): AiSkillSummary[] {
+  return Array.isArray(expert.skills) ? expert.skills : [];
+}
+
+/**
+ * 显式 defaultSkillId 优先，其次是配套列表中的 isDefault 技能。
+ * 默认技能被停用或不可用时，回退到该专家配套的第一个可用技能；
+ * 仅没有配套清单的旧接口保留原始 id，交给后端校验。
+ */
+function expertDefaultSkillId(expert: AiExpert): null | number {
+  const rows = expertSkillRows(expert);
+  const raw = expert.defaultSkillId;
+  const direct =
+    raw === null || raw === undefined || !Number.isFinite(Number(raw))
+      ? null
+      : Number(raw);
+  const flagged = rows.find((skill) => skill.isDefault === true);
+  const id = direct ?? flagged?.id ?? null;
+  if (rows.length === 0) {
+    if (id === null) return null;
+    const known = skills.value.find((skill) => skill.id === id);
+    if (known && !isSkillUsable(known)) return null;
+    return id;
+  }
+  if (id !== null && skillOptions.value.some((skill) => skill.id === id)) {
+    return id;
+  }
+  return skillOptions.value[0]?.id ?? null;
+}
+
+/**
+ * 切换/取消专家时同步技能选择：
+ * 当前技能仍属于新专家的配套可用技能则保留（手动选择不会被覆盖）；
+ * 否则采用默认技能；默认不可用时回退到配套的第一个可用技能。
+ * 没有任何可用配套时留空，后端仍按专家白名单拒绝，不会放宽为全量工具。
+ */
+function syncSkillForExpert(expert: AiExpert | null) {
+  if (!expert) {
+    if (
+      skillId.value !== null &&
+      !skillOptions.value.some((skill) => skill.id === skillId.value)
+    ) {
+      skillId.value = null;
+    }
+    return;
+  }
+  if (
+    skillId.value !== null &&
+    skillOptions.value.some((skill) => skill.id === skillId.value)
+  ) {
+    return;
+  }
+  const defaultId = expertDefaultSkillId(expert);
+  if (defaultId === null) {
+    skillId.value = null;
+    return;
+  }
+  if (skillOptions.value.some((skill) => skill.id === defaultId)) {
+    skillId.value = defaultId;
+    return;
+  }
+  // 老接口没有配套清单时，defaultSkillId 仍可直接交给后端校验；新接口只发送当前可用配套。
+  skillId.value = expertSkillRows(expert).length === 0 ? defaultId : null;
 }
 
 function versionText(value: unknown): string | undefined {
@@ -2050,15 +2146,20 @@ onBeforeUnmount(() => {
                 v-model="skillId"
                 size="small"
                 class="sc-ai-model-select sc-ai-skill-select"
-                placeholder="选择技能"
+                :placeholder="selectedExpert ? '选择专家配套技能' : '选择技能'"
                 aria-label="选择技能（Agent 模式）"
                 popper-class="sc-ai-assist-popper"
                 :disabled="sending || loadingConv"
-                :title="skillsError || '技能（Agent 模式）'"
+                :title="
+                  skillsError ||
+                  (selectedExpert
+                    ? '技能（仅显示该专家配套的可用技能）'
+                    : '技能（Agent 模式）')
+                "
               >
                 <el-option label="不使用技能" :value="null" />
                 <el-option
-                  v-for="s in skills"
+                  v-for="s in skillOptions"
                   :key="s.id"
                   :label="skillLabel(s)"
                   :value="s.id"
@@ -2069,6 +2170,14 @@ onBeforeUnmount(() => {
                     <template v-else-if="skillsError">{{
                       skillsError
                     }}</template>
+                    <template
+                      v-else-if="
+                        selectedExpert &&
+                        Array.isArray(selectedExpert.skills) &&
+                        selectedExpert.skills.length > 0
+                      "
+                      >该专家暂无可用配套技能</template
+                    >
                     <template v-else>暂无可用技能</template>
                   </div>
                 </template>

@@ -13,7 +13,20 @@ import {
   type AiSkillVersion,
 } from '#/api/ai/platform';
 
-import { asItems, asTotal, boolOf, errText, fmtTime, toTagArray } from './utils';
+import {
+  asItems,
+  asTotal,
+  boolOf,
+  errText,
+  fmtTime,
+  isSkillUsable,
+  skillAdapterKind,
+  skillAdapterLabel,
+  skillAdapterTagType,
+  skillLimitations,
+  skillOriginLabel,
+  toTagArray,
+} from './utils';
 
 defineOptions({ name: 'AiAgentSkillsPanel' });
 
@@ -70,6 +83,25 @@ function isEditable(skill: AiSkill): boolean {
 
 function isEnabled(skill: AiSkill): boolean {
   return boolOf(skill.enabled);
+}
+
+function skillSourceLine(skill: AiSkill): string {
+  const parts: string[] = [];
+  const origin = skillOriginLabel(skill.origin);
+  if (origin) parts.push(origin);
+  if (skill.sourceSlug) parts.push(skill.sourceSlug);
+  if (skill.sourceVersion) {
+    const version = String(skill.sourceVersion).trim();
+    if (version) parts.push(/^v/i.test(version) ? version : 'v' + version);
+  }
+  if (skill.sourceLicense) parts.push(skill.sourceLicense);
+  return parts.join(' · ');
+}
+
+function shortHash(hash?: null | string): string {
+  const value = typeof hash === 'string' ? hash.trim() : '';
+  if (!value) return '';
+  return value.length > 16 ? value.slice(0, 12) + '…' : value;
 }
 
 // ---- 工具清单 ----
@@ -271,7 +303,7 @@ onMounted(() => {
       <div>
         <h2 class="aia-panel-title">技能</h2>
         <p class="aia-panel-sub">
-          技能把一段固定指令与可用的只读工具组合起来。更新技能会写入新的版本快照，内置技能不可删除。
+          技能把固定指令与只读工具组合起来。列表标注适配方式、导入来源与限制；停用的技能仍可查看和管理，但不可选择运行。更新技能会写入新的版本快照，内置技能不可删除。
         </p>
       </div>
       <div class="aia-panel-actions">
@@ -292,13 +324,22 @@ onMounted(() => {
 
     <div class="aia-table-wrap">
       <el-table v-loading="loading" :data="rows" size="small" row-key="id" style="width: 100%">
-        <el-table-column label="技能" min-width="240">
+        <el-table-column label="技能" min-width="220">
           <template #default="{ row }">
             <div class="aia-cell-title">
               {{ row.title || '未命名技能' }}
               <el-tag v-if="isBuiltin(row)" size="small" type="info" effect="plain">内置</el-tag>
               <el-tag v-if="isShared(row)" size="small" type="success" effect="plain">共享</el-tag>
               <el-tag v-if="!isEditable(row)" size="small" type="warning" effect="plain">只读</el-tag>
+              <el-tag v-if="!isEnabled(row)" size="small" type="info" effect="dark">未启用</el-tag>
+              <el-tag
+                v-if="skillAdapterKind(row) === 'unavailable'"
+                size="small"
+                type="warning"
+                effect="dark"
+              >
+                不可用
+              </el-tag>
             </div>
             <div class="aia-cell-sub">
               #{{ row.id }}<span v-if="row.code"> · {{ row.code }}</span>
@@ -306,7 +347,28 @@ onMounted(() => {
             <div class="aia-cell-sub aia-clamp">{{ row.description || '（无描述）' }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="工具" min-width="200">
+        <el-table-column label="适配与来源" min-width="220">
+          <template #default="{ row }">
+            <div class="aia-tag-list">
+              <el-tag size="small" effect="plain" :type="skillAdapterTagType(row)">
+                {{ skillAdapterLabel(row) || '适配未标注' }}
+              </el-tag>
+            </div>
+            <div v-if="skillSourceLine(row)" class="aia-cell-sub">{{ skillSourceLine(row) }}</div>
+            <div v-else class="aia-cell-sub">来源未标注</div>
+            <div
+              v-if="shortHash(row.sourceHash)"
+              class="aia-cell-sub aia-skill-hash"
+              :title="'来源哈希：' + row.sourceHash"
+            >
+              <span class="aia-mono">hash {{ shortHash(row.sourceHash) }}</span>
+            </div>
+            <div v-if="skillLimitations(row).length" class="aia-cell-sub aia-skill-limit">
+              限制：{{ skillLimitations(row).join('；') }}
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="工具" min-width="170">
           <template #default="{ row }">
             <div v-if="toolsOf(row).length" class="aia-tag-list">
               <el-tag v-for="t in toolsOf(row).slice(0, 4)" :key="t" size="small" type="info" effect="plain">
@@ -324,13 +386,17 @@ onMounted(() => {
         </el-table-column>
         <el-table-column label="状态" width="90">
           <template #default="{ row }">
-            <el-switch
-              :model-value="isEnabled(row)"
-              size="small"
-              :loading="togglingId === row.id"
-              :disabled="!isEditable(row) || (togglingId !== null && togglingId !== row.id)"
-              @change="toggleEnabled(row, $event)"
-            />
+            <div class="aia-skill-state">
+              <el-switch
+                :model-value="isEnabled(row)"
+                size="small"
+                :loading="togglingId === row.id"
+                :disabled="!isEditable(row) || (togglingId !== null && togglingId !== row.id)"
+                @change="toggleEnabled(row, $event)"
+              />
+              <span v-if="!isEnabled(row)" class="aia-skill-state-note">未启用</span>
+              <span v-else-if="!isSkillUsable(row)" class="aia-skill-state-note">不可用</span>
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="更新时间" width="150">
@@ -506,5 +572,28 @@ onMounted(() => {
   color: var(--el-text-color-secondary, #909399);
   font-size: 11px;
   line-height: 1.4;
+}
+
+.aia-skill-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.aia-skill-state-note {
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.aia-skill-hash {
+  overflow-wrap: anywhere;
+}
+
+.aia-skill-limit {
+  line-height: 1.55;
+  overflow-wrap: anywhere;
 }
 </style>

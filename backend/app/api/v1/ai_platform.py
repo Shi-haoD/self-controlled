@@ -23,7 +23,7 @@ from app.models.ai import (
     AiSkill, AiSkillVersion, AiTeam,
 )
 from app.models.user import User
-from app.services import ai_agent
+from app.services import ai_agent, ai_octop_catalog
 from app.services import ai_scheduler
 from app.utils.response import fail_response, success_response
 
@@ -88,6 +88,17 @@ BUILTIN_SKILLS = [
         "allowed_tools": list(_BASE_TOOLS) + list(_KB_TOOLS) + ["list_issues", "generate_document"],
     },
 ]
+
+# Octop 导入技能沿用同一张目录；原始脚本/外部运行时不会在运行时被调用。
+# 每个技能的 enabled 是初始值；已经入库的 builtin 技能保留管理员的选择。
+BUILTIN_SKILLS.extend({
+    "code": item["code"],
+    "title": item["title"],
+    "description": item["description"],
+    "instructions": item["instructions"],
+    "allowed_tools": list(_BASE_TOOLS) + list(_KB_TOOLS) + ["generate_document"],
+    "enabled": item["enabled"],
+} for item in ai_octop_catalog.OCTOP_SKILLS)
 
 BUILTIN_TEAM = {
     "name": "经营×运维联合巡检",
@@ -202,7 +213,7 @@ def _restore_reserved_builtin(db: Session, skill: AiSkill, data: Dict[str, Any])
         skill.description = data["description"]
         skill.instructions = data["instructions"]
         skill.allowed_tools = list(data["allowed_tools"])
-        skill.enabled = True
+        skill.enabled = bool(data.get("enabled", True))
         skill.version = int(skill.version or 1) + 1
         db.add(AiSkillVersion(
             skill_id=skill.id, version=skill.version, title=skill.title,
@@ -230,7 +241,7 @@ def ensure_builtins(db: Session) -> None:
         skill = AiSkill(
             code=data["code"], title=data["title"], description=data["description"],
             instructions=data["instructions"], allowed_tools=list(data["allowed_tools"]),
-            version=1, enabled=True, builtin=True, owner_id=None,
+            version=1, enabled=bool(data.get("enabled", True)), builtin=True, owner_id=None,
         )
         db.add(skill)
         try:
@@ -277,7 +288,7 @@ def _skill_visible(user: User, db: Session, skill: AiSkill) -> bool:
 def _skill_dict(skill: AiSkill, user: User, db: Session) -> Dict[str, Any]:
     admin = _is_admin(user, db)
     editable = admin or (skill.owner_id == user.id and not bool(skill.builtin))
-    return {
+    payload = {
         "id": skill.id, "code": skill.code, "title": skill.title,
         "description": skill.description or "", "instructions": skill.instructions or "",
         "allowedTools": list(skill.allowed_tools or []), "version": skill.version or 1,
@@ -286,6 +297,8 @@ def _skill_dict(skill: AiSkill, user: User, db: Session) -> Dict[str, Any]:
         "ownerId": skill.owner_id, "editable": editable,
         "createTime": _dt_text(skill.create_time), "updateTime": _dt_text(skill.update_time),
     }
+    payload.update(ai_octop_catalog.skill_metadata(skill.code))
+    return payload
 
 
 def _validate_allowed_tools(db: Session, user: User, raw: Any) -> List[str]:
@@ -403,7 +416,13 @@ def update_skill(
     if "allowedTools" in payload:
         skill.allowed_tools = _validate_allowed_tools(db, current_user, payload.get("allowedTools"))
     if "enabled" in payload:
-        skill.enabled = _flag(payload.get("enabled"), bool(skill.enabled))
+        requested_enabled = _flag(payload.get("enabled"), bool(skill.enabled))
+        if requested_enabled:
+            from app.services.ai_octop_catalog import skill_metadata
+
+            if skill_metadata(skill.code or "").get("adapter") == "unavailable":
+                return fail_response(message="该技能依赖尚未接入的外部运行时，当前不可启用", code=4000)
+        skill.enabled = requested_enabled
     if "shared" in payload and admin:
         shared = _flag(payload.get("shared"), bool(skill.builtin))
         # 仅真正切换共享状态时迁移归属；管理员编辑他人私有技能时不得顺手改 owner。

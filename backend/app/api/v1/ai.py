@@ -596,6 +596,43 @@ def _ensure_conversation(
     return conv
 
 
+def _expert_skill_usable(skill: Any) -> bool:
+    if skill is None or not skill.enabled:
+        return False
+    from app.services.ai_octop_catalog import skill_metadata
+
+    return skill_metadata(skill.code or "").get("adapter") != "unavailable"
+
+
+def _resolve_expert_skill(db: Session, expert: AiExpert, current_user: User):
+    """解析专家的可用技能：默认优先，停用/外部运行时则按目录顺序回退。"""
+    from app.models.ai import AiSkill
+    from app.services.ai_octop_catalog import OCTOP_EXPERTS_BY_CODE
+
+    codes: List[str] = []
+    if expert.default_skill_code:
+        codes.append(expert.default_skill_code)
+    catalog_entry = OCTOP_EXPERTS_BY_CODE.get(expert.code) or {}
+    codes.extend(str(code) for code in (catalog_entry.get("skill_codes") or []) if code)
+    # 去重但保留目录顺序；只返回对当前用户可见、已启用且可原生执行的技能。
+    codes = list(dict.fromkeys(codes))
+    if not codes:
+        return None
+    rows = db.query(AiSkill).filter(AiSkill.code.in_(codes)).all()
+    by_code = {row.code: row for row in rows}
+    for code in codes:
+        candidate = by_code.get(code)
+        if not _expert_skill_usable(candidate):
+            continue
+        if (
+            bool(candidate.builtin)
+            or candidate.owner_id == current_user.id
+            or is_superuser(current_user, db)
+        ):
+            return candidate
+    return None
+
+
 async def _agent_chat_stream(
     body: Dict[str, Any],
     db: Session,
@@ -650,23 +687,13 @@ async def _agent_chat_stream(
             or skill.owner_id == current_user.id
             or is_superuser(current_user, db)
         )
-        if not visible_skill or not skill.enabled:
+        if not visible_skill or not _expert_skill_usable(skill):
             return fail_response(message="技能不存在或不可用", code=4004)
     elif expert is not None and expert.default_skill_code:
-        from app.models.ai import AiSkill
-
-        # 未显式选技能时用专家默认技能；解析不到就拒绝，绝不放宽为全量工具。
-        skill = (
-            db.query(AiSkill)
-            .filter(AiSkill.code == expert.default_skill_code)
-            .first()
-        )
-        visible_default = skill is not None and (
-            bool(skill.builtin)
-            or skill.owner_id == current_user.id
-            or is_superuser(current_user, db)
-        )
-        if not visible_default or not skill.enabled:
+        # 未显式选技能时默认优先；默认被停用或不可用时回退到该专家第一个可用配套，
+        # 全部不可用则拒绝，绝不放宽为全量工具。
+        skill = _resolve_expert_skill(db, expert, current_user)
+        if skill is None:
             return fail_response(message="技能不存在或不可用", code=4004)
 
     # 已有会话以 DB 历史为准；新会话（或 conversationId 无效）才用客户端 history。

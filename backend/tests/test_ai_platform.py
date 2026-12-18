@@ -1699,14 +1699,18 @@ def test_experts_catalog_seed_idempotent_readonly_and_permission(env):
     assert set(default_skill["allowedTools"]).isdisjoint(ai_tools.WRITE_TOOL_NAMES)
 
     with env.Session() as db:
-        assert db.query(AiExpert).count() == 1
-        assert db.query(AiExpertVersion).count() == 1
-        snapshot = db.query(AiExpertVersion).one().snapshot
+        assert db.query(AiExpert).count() == 3
+        assert db.query(AiExpertVersion).count() == 3
+        seeded_office = db.query(AiExpert).filter(AiExpert.code == ai_experts.BUILTIN_EXPERT_CODE).one()
+        snapshot = db.query(AiExpertVersion).filter(
+            AiExpertVersion.expert_id == seeded_office.id,
+            AiExpertVersion.version == seeded_office.version,
+        ).one().snapshot
         assert "instructions" in snapshot and snapshot["instructions"]
     ok(env.get("/experts"))
     with env.Session() as db:
-        assert db.query(AiExpert).count() == 1
-        assert db.query(AiExpertVersion).count() == 1
+        assert db.query(AiExpert).count() == 3
+        assert db.query(AiExpertVersion).count() == 3
 
     env.use("viewer")
     ok(env.get("/experts"))

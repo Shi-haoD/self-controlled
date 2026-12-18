@@ -1,0 +1,149 @@
+{
+  "category": "Octop",
+  "slug": "octop",
+  "sourcePath": "octop-src",
+  "sourceCommit": "5a4e471951e97090b54bf957f9144fb16ee07381",
+  "sourceVersion": "1.0.5",
+  "license": "MIT",
+  "licenseNote": "MIT 许可；仅依据本次冻结的 Octop 1.0.5 源码快照及所附运行时库作教学解读，行为以实际部署与源码为准，不构成法律意见。",
+  "sourceDate": "2026-12-18",
+  "chapters": [
+    {
+      "slug": "01-architecture",
+      "file": "01-architecture.md",
+      "title": "01 全局架构与代码地图：从界面到模型的一条请求",
+      "summary": "这一章从一次用户消息出发，先给界面、接口、网关、会话、智能体与运行时分层，再用目录地图和术语表定位关键文件。随后沿请求的六站旅程解释数据如何跨越进程与状态边界，并以源码摘录和排障例子说明初学顺序、模块所有权及不应混淆的边界。",
+      "level": "入门",
+      "tags": [
+        "Octop",
+        "架构",
+        "代码地图",
+        "请求链路",
+        "术语表"
+      ],
+      "sortOrder": 20,
+      "wordCount": 4169,
+      "totalChars": 12913
+    },
+    {
+      "slug": "02-request-flow",
+      "file": "02-request-flow.md",
+      "title": "02 请求链路：从 WebSocket 到 GlobalProcessor、Session 与 AgentManager",
+      "summary": "沿一条用户回合的时间轴，追踪一次网页套接字帧、通道管理器入队、全局处理器判定、会话串行与智能体管理器的线程锁。解释一次提问怎样变成运行时流式事件，再逐个投影成网页消息块，最后核对并发、排队、关闭和断线重连时的整个状态边界。",
+      "level": "进阶",
+      "tags": [
+        "Octop",
+        "WebSocket",
+        "GlobalProcessor",
+        "Session",
+        "并发"
+      ],
+      "sortOrder": 30,
+      "wordCount": 4111,
+      "totalChars": 15740
+    },
+    {
+      "slug": "03-experts-skills",
+      "file": "03-experts-skills.md",
+      "title": "03 专家与技能：从模板包到模型眼前的说明书",
+      "summary": "从专家模板包与技能目录两套材料入门：解释专家如何被发现、复制为实例并注入种子文件，技能如何从多组根目录解析前置元数据、按优先级覆盖、按回合选择，再把清单和正文渐进注入模型。末尾对照 Self 说明哪些抽象可迁移、哪些只是 Octop 的组织方式。",
+      "level": "进阶",
+      "tags": [
+        "Octop",
+        "专家",
+        "技能",
+        "SKILL.md",
+        "Self"
+      ],
+      "sortOrder": 40,
+      "wordCount": 5160,
+      "totalChars": 12825
+    },
+    {
+      "slug": "04-agent-harness",
+      "file": "04-agent-harness.md",
+      "title": "04 AgentHarness 运行循环：谁真正遍历图，谁只转播事件",
+      "summary": "拆开运行时智能体、编译后的状态图与协议投影三个对象，沿流式入口走完一次调用。解释消息与工具调用如何逐步累积、轮次如何计数，流式事件在何时准确发布，以及取消、断点恢复和错误处理的差别，最后划清运行时与模型供应商的职责边界。",
+      "level": "进阶",
+      "tags": [
+        "Octop",
+        "AgentHarness",
+        "LangGraph",
+        "流式事件",
+        "取消"
+      ],
+      "sortOrder": 50,
+      "wordCount": 4202,
+      "totalChars": 14473
+    },
+    {
+      "slug": "05-runtime-middleware",
+      "file": "05-runtime-middleware.md",
+      "title": "05 运行时中间件：审批、压缩、记忆与子智能体的触发顺序",
+      "summary": "以中间件装配顺序为线索，解释人机审批怎样通过图中断与恢复完成，上下文压缩何时替换旧消息，记忆怎样在模型调用前召回、调用后捕获并在会话外提取。再区分子智能体与同伴智能体，并说明钩子、工具守卫和过滤器的生效位置与状态所有权。",
+      "level": "高级",
+      "tags": [
+        "Octop",
+        "中间件",
+        "HITL",
+        "上下文压缩",
+        "记忆",
+        "子智能体"
+      ],
+      "sortOrder": 60,
+      "wordCount": 4530,
+      "totalChars": 13447
+    },
+    {
+      "slug": "06-model-calls",
+      "file": "06-model-calls.md",
+      "title": "06 模型调用：消息、工具与用量怎样穿过协议适配层",
+      "summary": "从运行时的模型工厂与协议分派读到请求落地：模型引用如何解析和缓存，统一消息怎样交给兼容协议，工具模式与流式工具调用片段怎样组装，用量、结束原因和错误如何归类。最后核对重试、超时和兜底回复由谁负责，以及哪些行为不能归给模型供应商。",
+      "level": "高级",
+      "tags": [
+        "Octop",
+        "模型调用",
+        "Provider",
+        "工具调用",
+        "重试"
+      ],
+      "sortOrder": 70,
+      "wordCount": 4609,
+      "totalChars": 13647
+    },
+    {
+      "slug": "07-files-storage",
+      "file": "07-files-storage.md",
+      "title": "07 文件与存储：工作区、会话、上传和沙箱各归谁管",
+      "summary": "把存储分成工作区内容、系统文件、会话检查点与控制面数据库四本账。核对两套操作系统默认后端、相对路径约束、入站上传的命名与容量检查、本地与集中式关系数据库的持久化边界，以及容器沙箱同名路径背后两套文件树，列清清理与隔离能承诺什么。",
+      "level": "进阶",
+      "tags": [
+        "Octop",
+        "工作区",
+        "上传",
+        "SQLite",
+        "Docker沙箱"
+      ],
+      "sortOrder": 80,
+      "wordCount": 4556,
+      "totalChars": 13755
+    },
+    {
+      "slug": "08-security-practice",
+      "file": "08-security-practice.md",
+      "title": "08 安全与可观测性：把边界留给代码，把证据留给追踪",
+      "summary": "把安全与可观测性拆成身份、动作约束、数据保护和过程证据：核对访问令牌用途、工具守卫、文件边界与个人数据开关，逐项区分诊断日志、外部追踪、云端脱敏和审计记录。用一个不接模型的检测小实验演示读改测，最后列出常见误区及 Self 不该照搬的部分。",
+      "level": "高级",
+      "tags": [
+        "Octop",
+        "安全",
+        "可观测性",
+        "PII",
+        "审计"
+      ],
+      "sortOrder": 90,
+      "wordCount": 5896,
+      "totalChars": 16092
+    }
+  ]
+}
