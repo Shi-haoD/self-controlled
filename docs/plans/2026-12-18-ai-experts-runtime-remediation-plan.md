@@ -1,8 +1,8 @@
 # AI 专家展示与 Octop 运行时接入整改计划
 
 - 日期：2026-12-18
-- 状态：已确认并分阶段实施中（2026-12-21）。阶段 A、报告提示词预览与心跳修复、阶段 B（octop-harness 只读内核）、阶段 C1（私有工作区文件工具、交互工具和上传/文件选择 UI）已上线；C2–C4 与 D 未完成。
-- 实施提交：A/B 为 1a53394（feat(ai): connect octop-harness runtime and improve expert and report prompts），阶段 C1 文件工具子集为 f8f1a67（feat(ai): add private workspace file tools to octop runtime），阶段 C1 交互工具为 3911e7a（feat(ai): add runtime todos, questions and file delivery），阶段 C1 上传与文件选择 UI 为 1246c8a（feat(ai): add workspace upload and file picker UI）；均已推送到 origin/main。
+- 状态：已确认并分阶段实施中（2026-12-21）。阶段 A、报告提示词预览与心跳修复、阶段 B（octop-harness 只读内核）、阶段 C1（私有工作区文件工具、交互工具和上传/文件选择 UI）与阶段 C2（隔离沙箱 execute、分析产物回传与下载卡）已上线；C3–C4 与 D 未完成。
+- 实施提交：A/B 为 1a53394（feat(ai): connect octop-harness runtime and improve expert and report prompts），阶段 C1 文件工具子集为 f8f1a67（feat(ai): add private workspace file tools to octop runtime），阶段 C1 交互工具为 3911e7a（feat(ai): add runtime todos, questions and file delivery），阶段 C1 上传与文件选择 UI 为 1246c8a（feat(ai): add workspace upload and file picker UI），阶段 C2 为 245c465（feat(ai): add isolated sandbox execution and artifact downloads）；均已推送到 origin/main。
 - 基线：C:/gitHub/self-controlled，HEAD 64dc33e，工作树干净。
 - 触发问题：专家页不好看、专家能力弱、很多 AI 内置工具没有、Octop 内核是否真的导入。
 
@@ -212,10 +212,11 @@ Octop 自身是 FastAPI 控制面（用户、线程、cron、专家、dashboard�
 - [x] 阶段 B：管理员的专家 agent 请求经 HarnessAgent 1.0.15 执行，run/SSE 带 engine、engineVersion、traceId；实测调用 project_overview。
 - [x] B 阶段只读工具在真实模型下通过，并完成 SQLite 权限/跨用户/取消/超时/限额回归；真实 PostgreSQL 多 worker 压测留作后续加固。团队/定时/评测与普通 chat 仍走 legacy。
 - [x] C1：私有工作区文件工具（ls/read_file/write_file/edit_file/glob/grep/current_time）、交互工具（write_todos/ask_user_question/send_file_to_user）与工作区上传/文件选择 UI 已上线验收；“未接入/需配置/暂不支持”有可解释 UI。
-- [ ] C2–C4：每包按上表落地并有独立验收；C2–C4 尚未实施。
+- [x] C2：execute 经 octop-harness 的 Self 工具网关提出，必须经 Self 人工审批后由独立 ai-sandbox 隔离沙箱执行；已用真实模型读上传 CSV、计算并生成可下载 CSV Artifact，回滚后 Artifact 不可下载。
+- [ ] C3–C4：联网研究、记忆/子代理/定时等按上表逐包落地并有独立验收；C3–C4 尚未实施。
 - [x] 服务器实测有内存/磁盘余量；runtime 只 expose 8091，经 nginx 的内部网关路径返回 404；runtime 只持有单 run 令牌，未拿到管理员 JWT 或真实 provider key。
-- [x] 阶段 A/B 与 C1（含上传/文件选择 UI）的测试、构建、部署、线上验收、提交推送与文档证据齐全。
-- [ ] C2–C4 与 D（包括 AI 报告调用方迁移）未完成，不混成“整套已导入”。
+- [x] 阶段 A/B、C1（含上传/文件选择 UI）与 C2 的测试、构建、部署、线上验收、提交推送与文档证据齐全。
+- [ ] C3–C4 与 D（包括 AI 报告调用方迁移）未完成，不混成“整套已导入”。
 
 ## 10. 实施进展与证据（2026-12-21）
 
@@ -264,9 +265,21 @@ Octop 自身是 FastAPI 控制面（用户、线程、cron、专家、dashboard�
 - 浏览器 console 0 errors / 0 warnings；1440×900 下 dialog 920×760 居中（x260,y45），元素越界 0，文档横向溢出 0；Esc 第一次只关文件弹窗、主对话保留，第二次关主对话后 FAB 恢复。浅色截图记录：`.browser-output/page-2026-12-21T11-35-31-154Z.png`。
 - 清理：DELETE `/ai/conversations/43` 与 `/ai/conversations/42` 均 code 0，GET 返回 4004；GET `/ai/artifacts` 与 `/ai/questions` total 0；SSH 删除两个验收上传（UI 文件 sha256 7380a0f9…e4a08；API 上传的 `uploads/验收数据-1221-191148.csv` sha256 9dbea807…d0f701），工作区无测试文件。会话 35 的已回滚写审批按审计设计保留。
 
+### 阶段 C2 隔离沙箱 execute 与分析产物实测（2026-12-21 晚，提交 245c465）
+
+- 沙箱服务：新增 `ai-sandbox/` 独立镜像 `self-ai-sandbox:1.0`（python:3.12-slim + bubblewrap + pandas/scipy/statsmodels/matplotlib/openpyxl/python-docx/python-pptx），只在 internal 网络 `ai_sandbox_net` 上 expose 8092，不发布宿主端口。容器 uid/gid 10001、cap_drop ALL、no-new-privileges、只读根文件系统、tmpfs、mem_limit 1024m、pids_limit 128；每次 execute 由 bwrap 建 user/mount/pid/uts/net/cgroup namespace，清空环境，只把该次 job 的私有副本绑定为可写 `/workspace`，默认无网。Docker 侧需要 seccomp=unconfined、apparmor=unconfined、systempaths=unconfined 才能嵌套 namespace（并未加 SYS_ADMIN、root 或 docker socket）。服务把宿主 `/opt/self-controlled/ai-workspace` 只读挂到 `/data/user-workspaces`，只把后端传入的 user_id 目录复制进该次 job。
+- 服务端接线：新增 `ai_sandbox.py` 与 `execute` 工具；仅 `SC_AI_SANDBOX_URL` 和 `SC_AI_SANDBOX_TOKEN` 都配置时才对 Agent 暴露。execute 是高风险写工具，必须先经 Self 的 AiApproval 人工批准；批准后执行 1–18000 字符 Python、1–30 秒（默认 20 秒）。stdout/stderr/退出码/durationMs/timedOut 回填步骤；stdout 和 stderr 各截断 4500 字；后端最多等 45 秒。
+- 产物：沙箱只回传本次 job 新建或改动的普通文件；服务端校验相对路径、base64、sha256、大小后生成 AiArtifact 与 AiDocumentUsage。单个产物最多 5MiB，每个 run 最多新建 3 个（沙箱最多收 12 个变更文件，其余 skipped），账号 24 小时 40 个 / 20MiB。execute 写入 AiWriteAction；回滚执行 `discard_sandbox_artifacts` 删除该用户本次 AiArtifact（AiDocumentUsage append-only 保留）。无沙箱配置时不出现 execute；execute 不走旧用户 JWT MCP 直通，只能经 run 级令牌网关并重查账号、权限、限额与 lease。
+
+- 测试：后端全量 pytest → 129 passed, 1126 warnings in 151.67s；`git diff --check` 通过。`ai-sandbox` 的 6 个 executor 测试在镜像内通过：真实 bwrap 下 pandas 读 CSV/写 CSV、联网尝试被拒（NETWORK_DENIED）、超时 kill、路径逃逸/符号链接/输出过滤。仍需在 PostgreSQL 多 worker 下做并发与长时间运行压测；当前沙箱进程内 `_JOB_LOCK` 只允许一个 execute 占用沙箱。
+- 构建与部署：新服务源码上传到 /opt/self-controlled/ai-sandbox 并构建 self-ai-sandbox:1.0；部署前备份 docker-compose.server.yml 与 .env（backups/ai-c2-sandbox-*），再添加 service、ai_sandbox_net 与 backend 的 `SC_AI_SANDBOX_URL`/`SC_AI_SANDBOX_TOKEN`。首次运行因宿主 ai-workspace 顶层目录 750 uid1000 而 PermissionError；将宿主目录组 10001 并给 g+rX/setgid 后修复，healthz 200、engine bubblewrap；重建 backend 后 self_backend、self_ai_runtime、self_ai_sandbox、self_frontend 均 Up，docs 200。以后重建工作区目录需保留该组权限。
+- 线上真模型验收（管理员，deepseek-chat，小办专家，run 41 / 会话 45，engine octop-harness 1.0.15）：上传 c2-source-1221-202328-f3ac.csv（region,sales：A=41，B=59），让模型用 execute 读表、pandas 求和、写 outbox/c2-result-1221-202328-f3ac.csv 并打印标记。模型调 ls→read_file→execute；execute step 经 AiApproval 10（高风险）批准后 exitCode 0，stdout 含 C2S-1221-202328-f3ac 与和 100，生成 57 字节 CSV artifact 5；Bearer 下载 200 且内容哈希一致。POST /ai/approvals/10/rollback → rolled_back 后，artifact 下载返回 4004 文档不存在、artifacts total 0（用量账本保留）；对话 45 的审批与步骤保留作审计。
+- 前端补丁与 UI 验证：验收时发现 execute 结果的 artifacts 是数组，而旧 artifactOfResult 只认单个对象，聊天里不显示下载卡。AiAssistant.vue 新增 parseResultObject/documentsOfStep，将 generate_document 单文档与 execute 多产物统一渲染为多张 .sc-ai-doc-card 下载卡（旧单文档仍兼容）。typecheck 全仓 130 条既有诊断、本文件 0；重新构建 744 files / 40,042,427 bytes，入口 index-index-DbA5RWxU.js（206,975 B，SHA256 ba7cfa1e…29b0e），lazy chunk js/basic-BhlsEKow.js（76,156 B，SHA256 c4911375…da4ed），公网哈希与本地一致。重载后打开会话 45 历史可见成功步骤与 CSV 下载卡（57 B）；点“下载文件”命中 /api/ai/artifacts/5/download 并显示“文档不存在”（已回滚），console 0 errors/0 warnings。部署主脚本哈希匹配后在后续检查段非零退出，独立 post-check 复核 grep、容器状态、backend/runtime/sandbox health 全部成功。
+- 清理：GET /ai/workspace/files → 0 项/0 B；/ai/artifacts?scope=all&limit=100 → total 0；/ai/questions → total 0；失败验收会话 44 已删除（GET 4004）；会话 45 因含已回滚 execute 审计按设计保留，GET 显示 approvals [(execute, rolled_back)]，run 41 status success、toolNames [ls,read_file,execute]。上传的源 CSV 已在宿主删除；dist 构建副本的旧嵌套 src/src 也清理并复核 280/280 文件哈希一致。
+
 ### 尚未完成 / 已知限制
 
-- **C1 已完成**：ls/read_file/write_file/edit_file/glob/grep/current_time/write_todos/ask_user_question/send_file_to_user 与工作区上传/文件选择 UI 已上线验收；上传默认落工作区根目录（无目录选择、上传进度条），暂无重命名/删除 UI；C2 沙箱 execute、C3 联网检索、C4 记忆/子代理未实施。三类专家中统计/投研仍为“仅指引”，卡片与详情如实标注。
+- **C1/C2 已完成**：C1 的 ls/read_file/write_file/edit_file/glob/grep/current_time/write_todos/ask_user_question/send_file_to_user 与工作区上传/文件选择 UI 已上线验收；C2 的 execute 隔离沙箱、审批回滚、产物回传与多产物下载卡已上线验收。上传默认落工作区根目录（无目录选择、上传进度条），暂无重命名/删除 UI；C3 联网检索、C4 记忆/子代理未实施。三类专家中统计/投研仍为“仅指引”，卡片与详情如实标注。
 - **D 未实施**：团队、定时、评测与 AI 报告生成仍调用 legacy/旧 Octop 控制面；旧手写模型循环未删除；旧 octop_ppt.py Legacy Octop 集成还在。不能把这一次交付称作“整套 Octop 已搬完”。
-- octop-harness 路径的模型采样参数（Self 的 maxTokens 等）当前未转发，runtime 的 ModelConfig 输出上限 4096；取消进行中的已派发只读工具调用不会即时中断，迟到结果由令牌/状态约束和步骤保存保护；运行期回收与多 worker 并发仍需压测。新表/列仍靠显式 SQL + create_all，无 Alembic。
-- 后续顺序：C2→C3→C4 与 D，每包独立开关/安全负例/验收；未具备条件的能力明确标注“未接入/需配置”，不做假工具。
+- octop-harness 路径的模型采样参数（Self 的 maxTokens 等）当前未转发，runtime 的 ModelConfig 输出上限 4096；取消进行中的已派发只读工具调用不会即时中断，迟到结果由令牌/状态约束和步骤保存保护；运行期回收与多 worker 并发仍需压测。新表/列仍靠显式 SQL + create_all，无 Alembic。沙箱服务当前单 job 串行，容器需上述 Docker security-opt unconfined 才能嵌套 namespace（仍保留 uid10001 与 cap_drop ALL）；未做真实多用户并发/长期 soak。
+- 后续顺序：C3→C4 与 D，每包独立开关/安全负例/验收；未具备条件的能力明确标注“未接入/需配置”，不做假工具。
