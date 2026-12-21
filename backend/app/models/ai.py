@@ -435,6 +435,26 @@ class AiRunLease(Base):
     expires_at = Column(DateTime, nullable=False, index=True)
 
 
+class AiQuestion(Base):
+    """Agent 向用户提问：运行中暂停等待一次回答，或跳过/过期/取消。"""
+
+    __tablename__ = "ai_question"
+
+    id = Column(Integer, primary_key=True, index=True)
+    run_id = Column(Integer, ForeignKey("ai_run.id"), nullable=False, index=True)
+    step_id = Column(Integer, ForeignKey("ai_run_step.id"), nullable=True, index=True)
+    conversation_id = Column(Integer, nullable=True, index=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    questions = Column(_AI_JSON, default=list)
+    status = Column(String(20), default="pending", index=True)
+    answer = Column(Text, nullable=True)
+    answered_by = Column(Integer, nullable=True)
+    answered_at = Column(DateTime, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
+    create_time = Column(DateTime, default=datetime.now)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
 class AiExpert(Base):
     """只读专家注册表（内置种子，管理端不开放任意提示词写入）。"""
 

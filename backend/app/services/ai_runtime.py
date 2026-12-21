@@ -23,7 +23,7 @@ import httpx
 
 from app.core.config import settings
 from app.core.database import SessionLocal
-from app.models.ai import AiApproval, AiRunContext, AiRunStep
+from app.models.ai import AiApproval, AiQuestion, AiRunContext, AiRunStep
 from app.models.user import User
 from app.api.v1 import ai_tools
 from app.services import ai_agent, ai_documents
@@ -341,6 +341,44 @@ def _step_events(run_id: int, seen_started: set, seen_done: set) -> List[Dict[st
     return events
 
 
+def _question_events(run_id: int, seen: Dict[int, str]) -> List[Dict[str, Any]]:
+    """轮询该 run 的用户提问：pending → question_required，之后的状态变化 → question_resolved。"""
+    events: List[Dict[str, Any]] = []
+    db = SessionLocal()
+    try:
+        questions = (
+            db.query(AiQuestion).filter(AiQuestion.run_id == run_id)
+            .order_by(AiQuestion.id.asc()).all()
+        )
+        for q in questions:
+            previous = seen.get(q.id)
+            if q.status == "pending":
+                if previous is not None:
+                    continue
+                seen[q.id] = "pending"
+                events.append({
+                    "type": "question_required", "questionId": q.id, "runId": q.run_id,
+                    "stepId": q.step_id, "conversationId": q.conversation_id,
+                    "name": "ask_user_question",
+                    "title": str((ai_tools.TOOL_MAP.get("ask_user_question") or {}).get("title") or "向用户提问"),
+                    "questions": q.questions if isinstance(q.questions, list) else [],
+                    "expiresAt": ai_agent._dt_text(q.expires_at), "status": "pending",
+                })
+            elif previous is not None and previous != q.status:
+                seen[q.id] = q.status
+                events.append({
+                    "type": "question_resolved", "questionId": q.id,
+                    "status": q.status, "answer": q.answer,
+                })
+            elif previous is None:
+                seen[q.id] = q.status
+    except Exception:
+        pass
+    finally:
+        db.close()
+    return events
+
+
 async def _read_runtime_stream(
     queue: "asyncio.Queue[tuple[str, Any]]",
     *,
@@ -385,14 +423,17 @@ async def _read_runtime_stream(
         await queue.put(("reader_error", "AI Runtime 连接失败：" + ai_agent.safe_exception_text(exc, secrets)))
 
 
-async def _poll_steps(queue: "asyncio.Queue[tuple[str, Any]]", run_id: int, seen_started: set, seen_done: set, seen_approvals: Optional[Dict[int, str]] = None) -> None:
+async def _poll_steps(queue: "asyncio.Queue[tuple[str, Any]]", run_id: int, seen_started: set, seen_done: set, seen_approvals: Optional[Dict[int, str]] = None, seen_questions: Optional[Dict[int, str]] = None) -> None:
     approval_state: Dict[int, str] = {} if seen_approvals is None else seen_approvals
+    question_state: Dict[int, str] = {} if seen_questions is None else seen_questions
     try:
         while True:
             await asyncio.sleep(max(0.01, float(STEP_POLL_INTERVAL_SECONDS)))
             for event in _step_events(run_id, seen_started, seen_done):
                 await queue.put(("step_event", event))
             for event in _approval_events(run_id, approval_state):
+                await queue.put(("step_event", event))
+            for event in _question_events(run_id, question_state):
                 await queue.put(("step_event", event))
     except asyncio.CancelledError:
         raise
@@ -496,6 +537,7 @@ async def run_runtime_agent_events(
     seen_started: set = set()
     seen_done: set = set()
     seen_approvals: Dict[int, str] = {}
+    seen_questions: Dict[int, str] = {}
     queue: "asyncio.Queue[tuple[str, Any]]" = asyncio.Queue()
 
     def make_run_start() -> Dict[str, Any]:
@@ -592,7 +634,7 @@ async def run_runtime_agent_events(
                 payload=payload, secrets=secrets,
             )
         )
-        poll_task = asyncio.create_task(_poll_steps(queue, run_id, seen_started, seen_done, seen_approvals))
+        poll_task = asyncio.create_task(_poll_steps(queue, run_id, seen_started, seen_done, seen_approvals, seen_questions))
         deadline_task = asyncio.create_task(_deadline(queue))
 
         while True:

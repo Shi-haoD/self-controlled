@@ -40,6 +40,7 @@ from app.models.ai import (
     AiKnowledgeDoc,
     AiMessage,
     AiProvider,
+    AiQuestion,
     AiRun,
     AiRunContext,
     AiRunLease,

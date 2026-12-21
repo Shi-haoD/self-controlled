@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
-from app.models.ai import AiApproval, AiApprovalLease, AiArtifact, AiConfig, AiConversation, AiExpert, AiMessage, AiProvider, AiRun, AiRunContext, AiRunStep, AiUsage, AiWriteAction
+from app.models.ai import AiApproval, AiApprovalLease, AiArtifact, AiConfig, AiConversation, AiExpert, AiMessage, AiProvider, AiQuestion, AiRun, AiRunContext, AiRunStep, AiUsage, AiWriteAction
 from app.models.user import User
 from app.utils.response import fail_response, success_response
 
@@ -1099,7 +1099,7 @@ def get_conversation(
             context_by_run[ctx.run_id] = run_context_dict(ctx)
 
     from app.api.v1.ai_control import approval_dict
-    from app.services.ai_agent import extract_citations
+    from app.services.ai_agent import extract_citations, question_dict
 
     approvals = (
         db.query(AiApproval)
@@ -1108,6 +1108,13 @@ def get_conversation(
         .all()
     )
     approval_by_step = {a.step_id: a.id for a in approvals if a.step_id is not None}
+    questions = (
+        db.query(AiQuestion)
+        .filter(AiQuestion.conversation_id == conv.id)
+        .order_by(AiQuestion.id)
+        .all()
+    )
+    question_by_step = {q.step_id: q.id for q in questions if q.step_id is not None}
     messages_out: List[Dict[str, Any]] = []
     for m in msgs:
         item: Dict[str, Any] = {
@@ -1141,6 +1148,7 @@ def get_conversation(
                         "durationMs": int(s.duration_ms or 0),
                         "citations": extract_citations(s.result),
                         "approvalId": approval_by_step.get(s.id),
+                        "questionId": question_by_step.get(s.id),
                     }
                     for s in steps_by_run.get(run.id, [])
                 ]
@@ -1162,6 +1170,7 @@ def get_conversation(
             "model": conv.model,
             "messages": messages_out,
             "approvals": [approval_dict(a) for a in approvals],
+            "questions": [question_dict(q) for q in questions],
         }
     )
 
@@ -1252,11 +1261,13 @@ def delete_conversation(
         # 新阶段的外键子表必须先删：上下文引用 ai_run；文档产物随所属会话一并清理，
         # 否则旧会话的私有文档没有独立删除入口，PostgreSQL 也会拒绝删除被引用的 run。
         db.query(AiRunContext).filter(AiRunContext.run_id.in_(run_ids)).delete(synchronize_session=False)
+        db.query(AiQuestion).filter(AiQuestion.run_id.in_(run_ids)).delete(synchronize_session=False)
         db.query(AiRunStep).filter(AiRunStep.run_id.in_(run_ids)).delete(synchronize_session=False)
     db.query(AiArtifact).filter(
         AiArtifact.conversation_id == conv.id,
         AiArtifact.user_id == conv.user_id,
     ).delete(synchronize_session=False)
+    db.query(AiQuestion).filter(AiQuestion.conversation_id == conv.id).delete(synchronize_session=False)
     db.query(AiRun).filter(AiRun.conversation_id == conv.id).delete(synchronize_session=False)
     db.query(AiMessage).filter(AiMessage.conversation_id == conv.id).delete(synchronize_session=False)
     db.delete(conv)

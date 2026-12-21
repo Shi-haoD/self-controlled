@@ -278,10 +278,75 @@ TOOLS: List[Dict[str, Any]] = [
         ],
         "example": {"path": "notes.md", "old_text": "草稿", "new_text": "定稿"},
     },
+    {
+        "name": "write_todos", "title": "更新任务清单", "kind": "read",
+        "desc": "在一次 Agent 任务中维护简短待办清单（最多 20 项，状态 pending/in_progress/completed）；用于跟踪多步骤工作，不写业务数据。",
+        "args": [{
+            "name": "todos", "type": "array", "required": True, "maxItems": 20,
+            "desc": "完整的最新清单，每项含 content 与 status",
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    "content": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                },
+                "required": ["content"],
+            },
+        }],
+        "example": {"todos": [{"content": "整理资料", "status": "in_progress"}]},
+    },
+    {
+        "name": "ask_user_question", "title": "向用户提问", "kind": "read",
+        "desc": "当缺少会影响结果的用户选择或事实时，向用户提出 1-5 个澄清问题并等待回答；有推荐选项时给出 options。不要在普通可自行查证的问题上滥用。",
+        "maxArgumentBytes": 12000,
+        "args": [{
+            "name": "questions", "type": "array", "required": True, "maxItems": 5, "minItems": 1,
+            "desc": "要提问的清单",
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    "question": {"type": "string", "minLength": 1, "maxLength": 500},
+                    "header": {"type": "string", "maxLength": 80},
+                    "options": {"type": "array", "maxItems": 6, "items": {"type": "string", "maxLength": 120}},
+                    "multiSelect": {"type": "boolean"},
+                },
+                "required": ["question"],
+            },
+        }],
+        "example": {"questions": [{"question": "报告面向哪类读者？", "header": "读者", "options": ["管理层", "研发团队"], "multiSelect": False}]},
+    },
+    {
+        "name": "send_file_to_user", "title": "发送工作区文件给用户", "kind": "read",
+        "desc": "把当前用户私有工作区中的已有文件作为私有下载产物提供给用户（最大 5 MiB，复用文档产物配额）；文件名与类型来自原文件。",
+        "args": [{"name": "path", "type": "string", "required": True, "desc": "工作区内已有文件的相对路径"}],
+        "example": {"path": "outbox/report.docx"},
+    },
 ]
 
 TOOL_MAP = {t["name"]: t for t in TOOLS}
 WRITE_TOOL_NAMES = ("create_issue", "update_issue_status", "write_file", "edit_file")
+
+
+def _write_todos(db: Any, user: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+    """无状态的待办清单：完整结果保存在 AiRunStep.args / 返回值，不写业务表。"""
+    raw = args.get("todos")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("todos 必须是非空数组")
+    if len(raw) > 20:
+        raise ValueError("todos 最多 20 项")
+    allowed = ("pending", "in_progress", "completed")
+    out: List[Dict[str, str]] = []
+    for index, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            raise ValueError("第 %d 项待办必须是对象" % index)
+        content = str(item.get("content") or "").strip()
+        if not content or len(content) > 200:
+            raise ValueError("第 %d 项待办内容不能为空且不超过 200 字" % index)
+        status = str(item.get("status") or "pending")
+        if status not in allowed:
+            raise ValueError("第 %d 项待办状态非法" % index)
+        out.append({"content": content, "status": status})
+    return {"todos": out, "count": len(out), "note": "清单仅用于本次任务跟踪，不是业务数据。"}
 
 
 # ---------------------------------------------------------------- 审计
@@ -878,6 +943,11 @@ DISPATCH = {
     "current_time": lambda db, user, a: ai_workspace_files.current_time(db, user, a),
     "write_file": lambda db, user, a: ai_workspace_files.write_file(db, user, a),
     "edit_file": lambda db, user, a: ai_workspace_files.edit_file(db, user, a),
+    "write_todos": lambda db, user, a: _write_todos(db, user, a),
+    "send_file_to_user": lambda db, user, a: ai_documents.send_file_to_user(db, user, a),
+    "ask_user_question": lambda db, user, a: (_ for _ in ()).throw(
+        PermissionError("ask_user_question 只能在 AI 对话运行中通过交互界面回答")
+    ),
 }
 
 
@@ -1075,20 +1145,47 @@ def _mcp_allowed_tools(db: Session, user: User) -> List[Dict[str, Any]]:
     from app.services.ai_agent import agent_tool_names
 
     allowed = set(agent_tool_names(db, user))
+    from app.services.ai_agent import INTERACTIVE_TOOL_NAMES
+
     return [
         tool for tool in TOOLS
         if tool["name"] in allowed and tool["name"] not in WRITE_TOOL_NAMES
+        and tool["name"] not in INTERACTIVE_TOOL_NAMES
     ]
+
+
+def _mcp_arg_schema(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """把工具参数定义（含嵌套 JSON Schema 子集）转成 MCP / 模型可用 schema。"""
+    arg_type = spec.get("type") or "string"
+    if arg_type not in ("string", "number", "integer", "boolean", "array", "object"):
+        arg_type = "string"
+    out: Dict[str, Any] = {"type": arg_type}
+    if spec.get("desc"):
+        out["description"] = spec["desc"]
+    if arg_type in ("array", "object") and isinstance(spec.get("items"), dict):
+        out["items"] = _mcp_arg_schema(spec["items"])
+    if arg_type == "object" and isinstance(spec.get("properties"), dict):
+        out["properties"] = {k: _mcp_arg_schema(v) for k, v in spec["properties"].items()}
+        if spec.get("required"):
+            out["required"] = list(spec["required"])
+        if spec.get("additionalProperties") is False:
+            out["additionalProperties"] = False
+    if spec.get("enum"):
+        out["enum"] = list(spec["enum"])
+    if spec.get("maxItems") is not None:
+        out["maxItems"] = int(spec["maxItems"])
+    if spec.get("minItems") is not None:
+        out["minItems"] = int(spec["minItems"])
+    if spec.get("maxLength") is not None:
+        out["maxLength"] = int(spec["maxLength"])
+    return out
 
 
 def _mcp_schema(tool: Dict[str, Any]) -> Dict[str, Any]:
     props: Dict[str, Any] = {}
     req: List[str] = []
     for a in tool.get("args") or []:
-        props[a["name"]] = {
-            "type": "number" if a.get("type") == "number" else "string",
-            "description": a.get("desc") or "",
-        }
+        props[a["name"]] = _mcp_arg_schema(a)
         if a.get("required"):
             req.append(a["name"])
     return {

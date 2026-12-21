@@ -28,7 +28,7 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.models.ai import (
     AiApproval, AiApprovalLease, AiConfig, AiConversation, AiEvalAttempt, AiEvalCase,
-    AiKnowledgeDoc, AiMessage, AiProvider, AiRun, AiRunLease, AiRunStep, AiSchedule,
+    AiKnowledgeDoc, AiMessage, AiProvider, AiQuestion, AiRun, AiRunLease, AiRunStep, AiSchedule,
     AiScheduleRun, AiSkill, AiSkillVersion, AiTeam, AiUsage, AiWriteAction,
 )
 from app.models.base import Base
@@ -57,6 +57,7 @@ from app.models.ai import AiArtifact, AiDocumentUsage, AiExpert, AiExpertVersion
 ALL_TABLES += [
     AiExpert.__table__, AiExpertVersion.__table__, AiRunContext.__table__,
     AiArtifact.__table__, AiDocumentUsage.__table__,
+    AiQuestion.__table__,
 ]
 
 BASE_TOOLS = [

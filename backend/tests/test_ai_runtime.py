@@ -22,7 +22,7 @@ def _compile_jsonb_for_sqlite(element, compiler, **kw):
 
 
 from app.api.v1 import ai as ai_api
-from app.api.v1 import ai_platform, ai_runtime_gateway as gw, ai_tools
+from app.api.v1 import ai_control, ai_platform, ai_runtime_gateway as gw, ai_tools
 from app.core.config import settings
 from app.models.ai import (
     AiApproval,
@@ -30,6 +30,7 @@ from app.models.ai import (
     AiArtifact,
     AiConfig,
     AiConversation,
+    AiDocumentUsage,
     AiEvalAttempt,
     AiEvalCase,
     AiExpert,
@@ -37,6 +38,7 @@ from app.models.ai import (
     AiKnowledgeDoc,
     AiMessage,
     AiProvider,
+    AiQuestion,
     AiRun,
     AiRunContext,
     AiRunLease,
@@ -110,6 +112,7 @@ def rt(tmp_path, monkeypatch):
             AiRunStep.__table__,
             AiApproval.__table__,
             AiApprovalLease.__table__,
+            AiQuestion.__table__,
             AiWriteAction.__table__,
             AiRunLease.__table__,
             AiEvalAttempt.__table__,
@@ -124,6 +127,7 @@ def rt(tmp_path, monkeypatch):
             AiExpertVersion.__table__,
             AiRunContext.__table__,
             AiArtifact.__table__,
+            AiDocumentUsage.__table__,
             BizAiTask.__table__,
             BizIssue.__table__,
         ],
@@ -1226,7 +1230,7 @@ def test_runtime_agent_events_success_streams_polls_steps_and_persists(rt, monke
     assert "基础系统提示" in payload["systemPrompt"]
     assert "【补充指令】\n专家指令" in payload["systemPrompt"]
     assert payload["messages"] == [{"role": "user", "content": "请回答"}]
-    workspace_reads = ["ls", "read_file", "glob", "grep", "current_time"]
+    workspace_reads = ["ls", "read_file", "glob", "grep", "current_time", "write_todos", "ask_user_question", "send_file_to_user"]
     assert payload["allowedTools"] == ["list_tables", "describe_table"] + workspace_reads
     assert payload["maxModelRounds"] == 4
     assert payload["maxToolCalls"] == 8
@@ -1785,3 +1789,186 @@ def test_workspace_file_service_versions_rollback_conflict_and_traversal(monkeyp
         wf.rollback_file(user.id, second["before"], second["after"])
     wf.rollback_file(user.id, first["before"], first["after"])
     assert not (root / "doc.txt").exists()
+
+def _wait_question_for_run(rt, run_id, timeout=8.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with rt.session() as db:
+            row = (
+                db.query(AiQuestion)
+                .filter(AiQuestion.run_id == run_id, AiQuestion.status == "pending")
+                .order_by(AiQuestion.id.desc())
+                .first()
+            )
+            if row is not None:
+                return row.id
+        time.sleep(0.02)
+    raise AssertionError("no question was created for run %s" % run_id)
+
+
+def _call_question_in_thread(rt, client, token, run_id, questions):
+    import threading
+
+    box = {}
+
+    def worker():
+        try:
+            box["response"] = _mcp(
+                client, token, "tools/call",
+                {"name": "self_ask_user_question", "arguments": {"questions": questions}},
+                msg_id=93,
+            )
+        except Exception as exc:  # pragma: no cover
+            box["error"] = exc
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    question_id = _wait_question_for_run(rt, run_id)
+    return thread, box, question_id
+
+
+def test_runtime_todos_and_send_file_to_user_artifacts(rt, client, monkeypatch, tmp_path):
+    workspace = tmp_path / "aiws"
+    monkeypatch.setenv("SC_AI_WORKSPACE_ROOT", str(workspace))
+    root = workspace / ("u%d" % rt.user_id)
+    (root / "outbox").mkdir(parents=True, exist_ok=True)
+    (root / "outbox" / "report.txt").write_text("C1-SEND-FILE", encoding="utf-8")
+    run_id, token = _make_run(rt)
+
+    def call(name, arguments):
+        response = _mcp(client, token, "tools/call", {"name": name, "arguments": arguments})
+        return response.json()["result"]
+
+    todo = call("self_write_todos", {"todos": [
+        {"content": "读资料", "status": "in_progress"}, {"content": "写结论"},
+    ]})
+    assert todo["isError"] is False
+    payload = json.loads(todo["content"][0]["text"])
+    assert payload["count"] == 2
+    assert payload["todos"][1]["status"] == "pending"
+    invalid = call("self_write_todos", {"todos": [{"content": "   ", "status": "pending"}]})
+    assert invalid["isError"] is True and "不能为空" in invalid["content"][0]["text"]
+
+    sent = call("send_file_to_user", {"path": "outbox/report.txt"})
+    assert sent["isError"] is False
+    artifact_payload = json.loads(sent["content"][0]["text"])
+    assert artifact_payload["filename"] == "report.txt"
+    assert artifact_payload["format"] == "txt" and artifact_payload["mimeType"].startswith("text/plain")
+    assert artifact_payload["sizeBytes"] == len(b"C1-SEND-FILE")
+    assert artifact_payload["downloadUrl"].startswith("/api/v1/ai/artifacts/")
+    assert "私有工作区文件已提供给用户下载" in artifact_payload["note"]
+    with rt.session() as db:
+        artifact = db.get(AiArtifact, artifact_payload["artifactId"])
+        assert artifact is not None and artifact.user_id == rt.user_id and artifact.run_id == run_id
+        assert bytes(artifact.content) == b"C1-SEND-FILE"
+        assert db.query(AiDocumentUsage).count() == 1
+        steps = db.query(AiRunStep).filter(AiRunStep.run_id == run_id).order_by(AiRunStep.seq).all()
+        assert [s.name for s in steps] == ["write_todos", "write_todos", "send_file_to_user"]
+        assert [s.ok for s in steps] == [True, False, True]
+    denied = call("send_file_to_user", {"path": "../u999999/secret.txt"})
+    assert denied["isError"] is True
+    with rt.session() as db:
+        assert db.query(AiArtifact).count() == 1
+
+
+def test_runtime_ask_user_question_waits_for_answer_and_records_history(rt, client, monkeypatch, tmp_path):
+    monkeypatch.setenv("SC_AI_WORKSPACE_ROOT", str(tmp_path / "aiws"))
+    run_id, token = _make_run(rt)
+    questions = [
+        {"question": "报告面向哪类读者？", "header": "读者", "options": ["管理层", "研发团队"], "multiSelect": False},
+        {"question": "还有哪些补充说明？"},
+    ]
+    thread, box, question_id = _call_question_in_thread(rt, client, token, run_id, questions)
+    with rt.session() as db:
+        row = db.get(AiQuestion, question_id)
+        assert row.status == "pending" and row.user_id == rt.user_id
+        assert row.conversation_id == rt.conversation_id and len(row.questions) == 2
+        assert row.expires_at is not None
+        step = db.query(AiRunStep).filter(AiRunStep.run_id == run_id).one()
+        assert step.name == "ask_user_question" and step.id == row.step_id
+        seen = {}
+        pending = ai_runtime._question_events(run_id, seen)
+        assert len(pending) == 1 and pending[0]["type"] == "question_required"
+        assert pending[0]["questionId"] == question_id and len(pending[0]["questions"]) == 2
+        assert "ask_user_question" == pending[0]["name"]
+        assert ai_runtime._question_events(run_id, seen) == []
+
+        user = db.get(User, rt.user_id)
+        rejected = ai_control.answer_question(question_id, {"answers": []}, db=db, current_user=user)
+        assert rejected["code"] == 4000
+        db.refresh(row)
+        assert row.status == "pending"
+        answered = ai_control.answer_question(question_id, {"answers": [
+            {"questionIndex": 0, "answer": "管理层"},
+            {"questionIndex": 1, "answer": "重点看趋势"},
+        ]}, db=db, current_user=user)
+        assert answered["code"] == 0 and answered["data"]["status"] == "answered"
+        resolved = ai_runtime._question_events(run_id, seen)
+        assert len(resolved) == 1 and resolved[0]["type"] == "question_resolved"
+        assert resolved[0]["status"] == "answered"
+        again = ai_control.answer_question(question_id, {"answers": [{"questionIndex": 0, "answer": "x"}]}, db=db, current_user=user)
+        assert again["code"] == 4000
+
+    thread.join(10)
+    assert not thread.is_alive() and "error" not in box
+    result = box["response"].json()["result"]
+    assert result["isError"] is False
+    payload = json.loads(result["content"][0]["text"])
+    assert payload["status"] == "answered"
+    assert payload["answers"] == [
+        {"questionIndex": 0, "answer": "管理层"}, {"questionIndex": 1, "answer": "重点看趋势"},
+    ]
+    with rt.session() as db:
+        row = db.get(AiQuestion, question_id)
+        assert row.status == "answered" and row.answered_by == rt.user_id and row.answered_at is not None
+        step = db.query(AiRunStep).filter(AiRunStep.run_id == run_id).one()
+        assert step.ok is True and "管理层" in step.result
+        user = db.get(User, rt.user_id)
+        message = AiMessage(conversation_id=rt.conversation_id, user_id=rt.user_id, role="assistant", content="已询问用户")
+        db.add(message)
+        db.flush()
+        db.get(AiRun, run_id).assistant_message_id = message.id
+        db.commit()
+        detail = ai_api.get_conversation(rt.conversation_id, db=db, current_user=user)["data"]
+        assert detail["questions"][0]["id"] == question_id
+        assert detail["questions"][0]["status"] == "answered"
+        approx_steps = [m for m in detail["messages"] if m.get("steps")]
+        assert approx_steps[-1]["steps"][-1]["questionId"] == question_id
+
+
+def test_runtime_ask_user_question_skip_expire_and_cancel(rt, client, monkeypatch, tmp_path):
+    import threading
+
+    monkeypatch.setenv("SC_AI_WORKSPACE_ROOT", str(tmp_path / "aiws"))
+    run_id, token = _make_run(rt)
+    thread, box, q1 = _call_question_in_thread(rt, client, token, run_id, [{"question": "可以跳过吗？"}])
+    with rt.session() as db:
+        user = db.get(User, rt.user_id)
+        skip = ai_control.answer_question(q1, {"skipped": True}, db=db, current_user=user)
+        assert skip["code"] == 0 and skip["data"]["status"] == "skipped"
+    thread.join(10)
+    assert not thread.is_alive() and "error" not in box
+    skip_result = box["response"].json()["result"]
+    assert skip_result["isError"] is False
+    assert json.loads(skip_result["content"][0]["text"])["status"] == "skipped"
+
+    monkeypatch.setattr(ai_agent, "QUESTION_TIMEOUT_SECONDS", 0.05)
+    expired = _mcp(client, token, "tools/call", {
+        "name": "self_ask_user_question", "arguments": {"questions": [{"question": "会过期吗？"}]},
+    }, msg_id=94).json()["result"]
+    assert expired["isError"] is True and "过期" in expired["content"][0]["text"]
+    with rt.session() as db:
+        statuses = sorted(q.status for q in db.query(AiQuestion).filter(AiQuestion.run_id == run_id).all())
+        assert statuses == ["expired", "skipped"]
+        assert db.query(AiQuestion).filter(AiQuestion.status == "expired").one().answer is None
+
+    monkeypatch.setattr(ai_agent, "QUESTION_TIMEOUT_SECONDS", 180)
+    thread2, box2, q3 = _call_question_in_thread(rt, client, token, run_id, [{"question": "会取消吗？"}])
+    ai_agent._cancel_question(q3)
+    thread2.join(10)
+    assert not thread2.is_alive() and "error" not in box2
+    cancelled = box2["response"].json()["result"]
+    assert cancelled["isError"] is True and "取消" in cancelled["content"][0]["text"]
+    with rt.session() as db:
+        assert db.get(AiQuestion, q3).status == "cancelled"
+        assert db.get(AiQuestion, q1).status == "skipped"

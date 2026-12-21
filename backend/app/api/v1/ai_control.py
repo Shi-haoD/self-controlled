@@ -1,5 +1,6 @@
 """AI 写操作审批 API：审批列表、决策与回滚。"""
 
+import json
 from datetime import datetime
 from typing import Any, Dict, Optional
 
@@ -9,10 +10,10 @@ from sqlalchemy.orm import Session
 from app.api.v1 import ai_tools
 from app.core.deps import get_db
 from app.core.perms import is_superuser, require_perm
-from app.models.ai import AiApproval, AiWriteAction
+from app.models.ai import AiApproval, AiQuestion, AiWriteAction
 from app.models.biz import BizIssue
 from app.models.user import User
-from app.services.ai_agent import _dt_text, has_ai_permission
+from app.services.ai_agent import _dt_text, has_ai_permission, question_dict
 from app.services import ai_workspace_files
 from app.utils.response import fail_response, success_response
 
@@ -103,6 +104,90 @@ def decide_approval(
     db.commit()
     db.refresh(approval)
     return success_response(approval_dict(approval))
+
+
+QUESTION_STATUSES = ("pending", "answered", "skipped", "expired", "cancelled")
+
+
+@router.get("/questions")
+def list_questions(
+    status: Optional[str] = Query(None),
+    scope: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    """列出 AI 对话中向用户提出的问题（默认只看自己的；管理员可 scope=all）。"""
+    q = db.query(AiQuestion)
+    if not (is_superuser(current_user, db) and scope == "all"):
+        q = q.filter(AiQuestion.user_id == current_user.id)
+    if status:
+        if status not in QUESTION_STATUSES:
+            return fail_response("非法的提问状态", 4000)
+        q = q.filter(AiQuestion.status == status)
+    total = q.count()
+    rows = q.order_by(AiQuestion.id.desc()).offset(offset).limit(limit).all()
+    return success_response({"items": [question_dict(item) for item in rows], "total": total})
+
+
+@router.post("/questions/{question_id}/answer")
+def answer_question(
+    question_id: int,
+    body: Dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    """回答或跳过本人在 AI 对话中的提问；只有 pending 且未过期的提问可作答。"""
+    item = db.query(AiQuestion).with_for_update().filter(AiQuestion.id == question_id).first()
+    if not item or item.user_id != current_user.id:
+        return fail_response("提问不存在", 4004)
+    now = datetime.now()
+    if item.status == "pending" and item.expires_at and item.expires_at <= now:
+        item.status = "expired"
+        item.update_time = now
+        db.commit()
+        return fail_response("提问已过期", 409)
+    if item.status != "pending":
+        return fail_response("当前提问状态不可操作", 4000)
+    body = body if isinstance(body, dict) else {}
+    skipped = bool(body.get("skipped"))
+    if skipped:
+        item.status = "skipped"
+        item.answer = None
+    else:
+        raw_answers = body.get("answers")
+        if not isinstance(raw_answers, list) or not raw_answers:
+            return fail_response("请提供 answers 数组，或设置 skipped=true 跳过", 4000)
+        question_count = len(item.questions) if isinstance(item.questions, list) else 0
+        if len(raw_answers) > max(5, question_count):
+            return fail_response("answers 过多", 4000)
+        cleaned = []
+        seen = set()
+        for raw in raw_answers:
+            if not isinstance(raw, dict):
+                return fail_response("answers 的每一项必须是对象", 4000)
+            try:
+                index = int(raw.get("questionIndex"))
+            except Exception:
+                return fail_response("questionIndex 必须是整数", 4000)
+            if index < 0 or index >= question_count or index in seen:
+                return fail_response("questionIndex 越界或重复", 4000)
+            answer = str(raw.get("answer") or "").strip()
+            if not answer:
+                return fail_response("未回答的问题请使用 skipped=true 跳过，不能提交空答案", 4000)
+            if len(answer) > 2000:
+                return fail_response("单个回答不能超过 2000 字", 4000)
+            seen.add(index)
+            cleaned.append({"questionIndex": index, "answer": answer})
+        item.status = "answered"
+        item.answer = json.dumps(cleaned, ensure_ascii=False)
+    item.answered_by = current_user.id
+    item.answered_at = now
+    item.update_time = now
+    db.commit()
+    db.refresh(item)
+    return success_response(question_dict(item))
 
 
 def _conflict(message: str):

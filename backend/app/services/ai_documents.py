@@ -33,6 +33,15 @@ MIME_TYPES = {
     "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     "pdf": "application/pdf",
     "md": "text/markdown; charset=utf-8",
+    "txt": "text/plain; charset=utf-8",
+    "csv": "text/csv; charset=utf-8",
+    "json": "application/json; charset=utf-8",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "zip": "application/zip",
 }
 
 # 由 run_agent_events 在 claim_run 成功后绑定；asyncio.to_thread 会复制当前 context。
@@ -341,3 +350,80 @@ def generate_document(db: Session, user: Any, args: Dict[str, Any]) -> Dict[str,
         "downloadUrl": artifact_download_url(artifact_id),
         "note": "文档已保存。下载需要登录并携带 Authorization；仅本人或管理员可读取。",
     }
+
+
+def send_file_to_user(db: Session, user: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+    """把当前用户私有工作区中已有文件登记为 AiArtifact（不复制到公开目录）。
+
+    与 generate_document 共用 run/24h 配额账本；不渲染、不改写原文件内容。
+    """
+    from app.services import ai_workspace_files
+
+    ctx = current_run_context()
+    if not ctx or not ctx.get("run_id"):
+        raise PermissionError("send_file_to_user 仅可在 AI 对话运行中调用")
+    if int(ctx.get("user_id") or 0) != int(getattr(user, "id", 0) or 0):
+        raise PermissionError("文件运行上下文与当前用户不一致")
+    _root, target, rel = ai_workspace_files._resolve(int(user.id), args.get("path"))
+    data = ai_workspace_files._read_bytes(target, max_bytes=MAX_ARTIFACT_BYTES)
+    if not data:
+        raise ValueError("不能发送空文件")
+    size = len(data)
+    raw_name = _UNSAFE_FILENAME.sub("_", target.name).strip(" .")[:160] or "文件"
+    suffix = target.suffix.lower().lstrip(".")
+    fmt = suffix if suffix and re.fullmatch(r"[a-z0-9]{1,16}", suffix) else "file"
+    mime = MIME_TYPES.get(fmt) or "application/octet-stream"
+    run_id = int(ctx["run_id"])
+    conversation_id = int(ctx.get("conversation_id") or 0)
+    now = datetime.now()
+    cutoff = now - timedelta(hours=24)
+
+    run_count = db.query(AiDocumentUsage.id).filter(
+        AiDocumentUsage.run_id == run_id, AiDocumentUsage.user_id == int(user.id)
+    ).count()
+    if run_count >= MAX_DOCS_PER_RUN:
+        raise ValueError("本轮最多产生 %d 个文件产物，已达到上限" % MAX_DOCS_PER_RUN)
+    day_count = db.query(AiDocumentUsage.id).filter(
+        AiDocumentUsage.user_id == int(user.id), AiDocumentUsage.create_time >= cutoff
+    ).count()
+    if day_count >= MAX_DOCS_PER_USER_24H:
+        raise ValueError("近 24 小时最多产生 %d 个文件产物，已达到上限" % MAX_DOCS_PER_USER_24H)
+    used_bytes = db.query(func.coalesce(func.sum(AiDocumentUsage.size_bytes), 0)).filter(
+        AiDocumentUsage.user_id == int(user.id), AiDocumentUsage.create_time >= cutoff
+    ).scalar()
+    if int(used_bytes or 0) + size > MAX_USER_BYTES_24H:
+        raise ValueError("近 24 小时文件产出总大小不能超过 20 MiB")
+
+    digest = hashlib.sha256(data).hexdigest()
+    artifact = AiArtifact(
+        user_id=int(user.id),
+        conversation_id=conversation_id or None,
+        run_id=run_id,
+        title=raw_name[:MAX_TITLE_CHARS],
+        filename=raw_name,
+        format=fmt,
+        mime_type=mime,
+        size_bytes=size,
+        sha256=digest,
+        content=data,
+        create_time=now,
+    )
+    db.add(artifact)
+    try:
+        db.flush()
+        artifact_id = int(artifact.id)
+        db.add(AiDocumentUsage(
+            user_id=int(user.id),
+            conversation_id=conversation_id or None,
+            run_id=run_id,
+            artifact_id=artifact_id,
+            size_bytes=size,
+            create_time=now,
+        ))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    out = artifact_dict(artifact)
+    out["note"] = "私有工作区文件已提供给用户下载（路径：%s）。仅本人或管理员可读取。" % rel
+    return out

@@ -87,6 +87,8 @@ export interface AiMessageStep {
   ok?: boolean;
   error?: string;
   durationMs?: number;
+  approvalId?: null | number;
+  questionId?: null | number;
 }
 
 /** AI 专家（小办为内置示例）。后端不返回 instructions。 */

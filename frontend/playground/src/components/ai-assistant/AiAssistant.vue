@@ -21,6 +21,9 @@ import {
   aiPlatformApi,
   type AiApproval,
   type AiCitation,
+  type AiQuestion,
+  type AiQuestionAnswerItem,
+  type AiQuestionItem,
   type AiSkill,
   type AiSkillSummary,
 } from '#/api/ai/platform';
@@ -38,10 +41,15 @@ interface ChatStep extends AiMessageStep {
   running?: boolean;
   citations?: AiCitation[];
   approvalId?: null | number;
+  questionId?: null | number;
   document?: AiDocumentArtifactInfo | null;
 }
 
 interface ChatApproval extends AiApproval {
+  status: string;
+}
+
+interface ChatQuestion extends AiQuestion {
   status: string;
 }
 
@@ -55,6 +63,7 @@ interface ChatMsg {
   runError?: string;
   runId?: number;
   approvals?: ChatApproval[];
+  questions?: ChatQuestion[];
   expert?: AiExpertSummary | null;
 }
 
@@ -152,6 +161,8 @@ const skillOptions = computed<SkillOption[]>(() => {
 });
 const downloadingArtifactId = ref<number | null>(null);
 const approvalBusyIds = ref<string[]>([]);
+const questionBusyIds = ref<string[]>([]);
+const questionDrafts = ref<Record<string, string>>({});
 const approvalNow = ref(Date.now());
 let approvalClock: number | undefined;
 
@@ -420,6 +431,18 @@ function stepsSummary(steps?: ChatStep[]) {
 }
 
 function pendingText(m: ChatMsg) {
+  const waitingQuestion = m.questions?.find(
+    (question) => questionDisplayStatus(question) === 'pending',
+  );
+  if (waitingQuestion) {
+    return (
+      '等待你的回答：' +
+      (waitingQuestion.questions[0]?.header ||
+        waitingQuestion.questions[0]?.question ||
+        '补充信息') +
+      '…'
+    );
+  }
   const waiting = m.approvals?.find(
     (approval) => approvalDisplayStatus(approval) === 'pending',
   );
@@ -474,6 +497,7 @@ function normalizeSteps(raw: unknown): ChatStep[] {
             : undefined,
         citations: extractCitations(value.citations, value.result),
         approvalId: numberOrNull(value.approvalId),
+        questionId: numberOrNull(value.questionId),
         running: false,
       };
       step.document = documentOfStep(step);
@@ -524,6 +548,68 @@ function normalizeApprovals(raw: unknown): ChatApproval[] {
   for (const item of raw) {
     const approval = normalizeApproval(item);
     if (approval) list.push(approval);
+  }
+  return list;
+}
+
+function normalizeQuestion(raw: unknown): ChatQuestion | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  const id = numberOrNull(value.id);
+  if (id === null) return null;
+  const items: AiQuestionItem[] = [];
+  if (Array.isArray(value.questions)) {
+    for (const entry of value.questions) {
+      if (!entry || typeof entry !== 'object') continue;
+      const row = entry as Record<string, unknown>;
+      const question =
+        typeof row.question === 'string' ? row.question.trim() : '';
+      if (!question) continue;
+      const options = Array.isArray(row.options)
+        ? row.options
+            .filter((option): option is string => typeof option === 'string')
+            .map((option) => option.trim())
+            .filter(Boolean)
+        : undefined;
+      items.push({
+        question,
+        header:
+          typeof row.header === 'string' && row.header.trim()
+            ? row.header.trim()
+            : undefined,
+        options: options?.length ? options : undefined,
+        multiSelect: row.multiSelect === true || row.multi_select === true,
+      });
+    }
+  }
+  if (!items.length) return null;
+  return {
+    id,
+    runId: numberOrNull(value.runId),
+    stepId: numberOrNull(value.stepId),
+    conversationId: numberOrNull(value.conversationId),
+    userId: numberOrNull(value.userId) ?? undefined,
+    questions: items,
+    status:
+      typeof value.status === 'string' && value.status ? value.status : 'pending',
+    answer: typeof value.answer === 'string' ? value.answer : null,
+    answeredBy: numberOrNull(value.answeredBy),
+    answeredAt:
+      typeof value.answeredAt === 'string' ? value.answeredAt : undefined,
+    expiresAt: typeof value.expiresAt === 'string' ? value.expiresAt : undefined,
+    createTime:
+      typeof value.createTime === 'string' ? value.createTime : undefined,
+    updateTime:
+      typeof value.updateTime === 'string' ? value.updateTime : undefined,
+  };
+}
+
+function normalizeQuestions(raw: unknown): ChatQuestion[] {
+  if (!Array.isArray(raw)) return [];
+  const list: ChatQuestion[] = [];
+  for (const item of raw) {
+    const question = normalizeQuestion(item);
+    if (question) list.push(question);
   }
   return list;
 }
@@ -890,6 +976,275 @@ function attachHistoryApprovals(
   }
 }
 
+function questionStatusLabel(status?: string) {
+  switch ((status || 'pending').toLowerCase()) {
+    case 'answered': {
+      return '已回答';
+    }
+    case 'cancelled': {
+      return '已取消';
+    }
+    case 'expired': {
+      return '已过期';
+    }
+    case 'pending': {
+      return '等待回答';
+    }
+    case 'skipped': {
+      return '已跳过';
+    }
+    default: {
+      return status || '等待回答';
+    }
+  }
+}
+
+function questionStatusRank(status?: string) {
+  return (status || 'pending').toLowerCase() === 'pending' ? 0 : 1;
+}
+
+function questionDisplayStatus(question: ChatQuestion) {
+  const status = (question.status || 'pending').toLowerCase();
+  if (
+    status === 'pending' &&
+    approvalTimeMs(question.expiresAt) > 0 &&
+    approvalTimeMs(question.expiresAt) <= approvalNow.value
+  ) {
+    return 'expired';
+  }
+  return status;
+}
+
+function canAnswerQuestion(message: ChatMsg, question: ChatQuestion) {
+  const runStatus = (message.runStatus || '').toLowerCase();
+  if (
+    runStatus === 'cancelled' ||
+    runStatus === 'error' ||
+    runStatus === 'success'
+  ) {
+    return false;
+  }
+  return questionDisplayStatus(question) === 'pending';
+}
+
+function questionStatusHint(status: string) {
+  switch (status) {
+    case 'answered': {
+      return '回答已提交，AI 正在继续。';
+    }
+    case 'cancelled': {
+      return '问题已取消，AI 不会继续等待该回答。';
+    }
+    case 'expired': {
+      return '问题已过期，本次不会采用补充回答。';
+    }
+    case 'skipped': {
+      return '你已跳过，AI 会依据现有信息谨慎继续并说明限制。';
+    }
+    default: {
+      return 'AI 需要你补充信息后才能继续，请回答或跳过。';
+    }
+  }
+}
+
+function questionCountdown(question: ChatQuestion) {
+  return approvalCountdown({ expiresAt: question.expiresAt } as ChatApproval);
+}
+
+function questionKey(questionId: number, questionIndex: number) {
+  return String(questionId) + ':' + String(questionIndex);
+}
+
+function questionDraft(questionId: number, questionIndex: number) {
+  return questionDrafts.value[questionKey(questionId, questionIndex)] || '';
+}
+
+function setQuestionDraft(
+  questionId: number,
+  questionIndex: number,
+  value: string,
+) {
+  questionDrafts.value = {
+    ...questionDrafts.value,
+    [questionKey(questionId, questionIndex)]: value,
+  };
+}
+
+function onQuestionInput(
+  questionId: number,
+  questionIndex: number,
+  event: Event,
+) {
+  const target = event.target as HTMLTextAreaElement | null;
+  setQuestionDraft(questionId, questionIndex, target?.value || '');
+}
+
+function pickQuestionOption(
+  question: ChatQuestion,
+  item: AiQuestionItem,
+  questionIndex: number,
+  option: string,
+) {
+  const current = questionDraft(question.id, questionIndex);
+  if (!item.multiSelect) {
+    setQuestionDraft(question.id, questionIndex, option);
+    return;
+  }
+  const selected = current
+    .split('、')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const next = selected.includes(option)
+    ? selected.filter((part) => part !== option)
+    : [...selected, option];
+  setQuestionDraft(question.id, questionIndex, next.join('、'));
+}
+
+function isQuestionOptionSelected(
+  question: ChatQuestion,
+  questionIndex: number,
+  option: string,
+) {
+  return questionDraft(question.id, questionIndex)
+    .split('、')
+    .map((part) => part.trim())
+    .includes(option);
+}
+
+function parseQuestionAnswerItems(question: ChatQuestion) {
+  if (!question.answer || typeof question.answer !== 'string') return [];
+  try {
+    const parsed: unknown = JSON.parse(question.answer);
+    if (!Array.isArray(parsed)) return [];
+    const rows: Array<{ answer: string; questionIndex: number }> = [];
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== 'object') continue;
+      const row = entry as Record<string, unknown>;
+      const questionIndex = numberOrNull(row.questionIndex);
+      const answer = typeof row.answer === 'string' ? row.answer : '';
+      if (questionIndex !== null && answer) rows.push({ questionIndex, answer });
+    }
+    return rows;
+  } catch {
+    return [];
+  }
+}
+
+function questionItemAnswer(question: ChatQuestion, questionIndex: number) {
+  return (
+    parseQuestionAnswerItems(question).find(
+      (item) => item.questionIndex === questionIndex,
+    )?.answer || ''
+  );
+}
+
+function isQuestionBusy(id: number) {
+  return questionBusyIds.value.includes(String(id));
+}
+
+function applyQuestionPatch(id: number, patch: Partial<ChatQuestion>) {
+  for (const message of messages.value) {
+    for (const question of message.questions || []) {
+      if (question.id !== id) continue;
+      const next: Partial<ChatQuestion> = { ...patch };
+      if (
+        next.status &&
+        questionStatusRank(next.status) < questionStatusRank(question.status)
+      ) {
+        delete next.status;
+      }
+      Object.assign(question, next);
+    }
+  }
+}
+
+async function submitQuestion(question: ChatQuestion, skipped = false) {
+  if (isQuestionBusy(question.id)) return;
+  const owner = messages.value.find((message) =>
+    (message.questions || []).some((item) => item.id === question.id),
+  );
+  if (owner && !canAnswerQuestion(owner, question)) return;
+  if (questionDisplayStatus(question) !== 'pending') return;
+  let answers: AiQuestionAnswerItem[] = [];
+  if (!skipped) {
+    answers = question.questions
+      .map((_, index) => ({
+        questionIndex: index,
+        answer: questionDraft(question.id, index).trim(),
+      }))
+      .filter((item) => item.answer);
+    if (!answers.length) {
+      ElMessage.warning('请填写至少一个回答，或选择跳过');
+      return;
+    }
+  }
+  questionBusyIds.value = [...questionBusyIds.value, String(question.id)];
+  try {
+    const saved = normalizeQuestion(
+      await aiPlatformApi.answerQuestion(
+        question.id,
+        skipped ? { skipped: true } : { answers },
+      ),
+    );
+    if (saved) applyQuestionPatch(question.id, saved);
+    approvalNow.value = Date.now();
+    ElMessage.success(
+      skipped ? '已跳过问题，AI 继续处理…' : '回答已提交，AI 继续处理…',
+    );
+    scrollToBottom();
+  } catch (error) {
+    const message = errorMessage(error, '提交回答失败');
+    if (message.includes('过期')) {
+      applyQuestionPatch(question.id, { status: 'expired' });
+    }
+    ElMessage.error(message);
+  } finally {
+    questionBusyIds.value = questionBusyIds.value.filter(
+      (id) => id !== String(question.id),
+    );
+  }
+}
+
+function attachHistoryQuestions(list: ChatMsg[], questionList: ChatQuestion[]) {
+  if (!questionList.length) return;
+  const byStep = new Map<string, ChatMsg>();
+  for (const message of list) {
+    if (message.role !== 'assistant') continue;
+    for (const step of message.steps || []) {
+      byStep.set(String(step.id), message);
+    }
+  }
+  for (const question of questionList) {
+    let target: ChatMsg | undefined;
+    if (question.stepId !== null && question.stepId !== undefined) {
+      target = byStep.get(String(question.stepId));
+    }
+    if (!target && question.runId !== null && question.runId !== undefined) {
+      target = list.find(
+        (message) =>
+          message.role === 'assistant' &&
+          message.runId !== undefined &&
+          message.runId === question.runId,
+      );
+    }
+    if (!target) {
+      target = [...list].reverse().find((message) => message.role === 'assistant');
+    }
+    if (!target) continue;
+    if (!target.questions) target.questions = [];
+    if (!target.questions.some((item) => item.id === question.id)) {
+      target.questions.push(question);
+    }
+    if (question.stepId !== null && question.stepId !== undefined) {
+      for (const step of target.steps || []) {
+        if (String(step.id) === String(question.stepId)) {
+          step.questionId = question.id;
+        }
+      }
+    }
+  }
+}
+
 let skillsRequest: Promise<void> | null = null;
 function loadSkills(): Promise<void> {
   if (skillsRequest) return skillsRequest;
@@ -1222,6 +1577,9 @@ async function selectConversation(c: AiConversation) {
     const approvals = normalizeApprovals(
       (d as unknown as { approvals?: unknown }).approvals,
     );
+    const questions = normalizeQuestions(
+      (d as unknown as { questions?: unknown }).questions,
+    );
     conversationId.value = c.id;
     const restored: ChatMsg[] = (d.messages || [])
       .filter((m) => m.role === 'user' || m.role === 'assistant')
@@ -1240,9 +1598,11 @@ async function selectConversation(c: AiConversation) {
           runId: runId !== null && runId > 0 ? runId : undefined,
           expert: expertFromContext(raw.context),
           approvals: [],
+          questions: [],
         };
       });
     attachHistoryApprovals(restored, approvals);
+    attachHistoryQuestions(restored, questions);
     messages.value = restored;
     closedStepGroups.value = new Set();
     mobileHistoryOpen.value = false;
@@ -1514,8 +1874,61 @@ async function send() {
           step.citations = extractCitations(obj.citations, step.result);
           const approvalId = numberOrNull(obj.approvalId);
           if (approvalId !== null) step.approvalId = approvalId;
+          const questionId = numberOrNull(obj.questionId);
+          if (questionId !== null) step.questionId = questionId;
           step.document = documentOfStep(step);
           scrollToBottom();
+          break;
+        }
+        case 'question_required': {
+          const current = messages.value[aIdx];
+          if (!current) break;
+          const question = normalizeQuestion({
+            id: obj.questionId,
+            stepId: obj.stepId,
+            runId: obj.runId ?? current.runId,
+            conversationId: obj.conversationId ?? conversationId.value,
+            questions: obj.questions,
+            expiresAt: obj.expiresAt,
+            status: 'pending',
+          });
+          if (!question) break;
+          if (!current.questions) current.questions = [];
+          const existingQuestion = current.questions.find(
+            (item) => item.id === question.id,
+          );
+          if (existingQuestion) {
+            Object.assign(existingQuestion, {
+              ...question,
+              status: existingQuestion.status || question.status,
+              answer: existingQuestion.answer ?? question.answer,
+            });
+          } else {
+            current.questions.push(question);
+          }
+          const questionStep = current.steps?.find(
+            (item) => String(item.id) === String(obj.stepId),
+          );
+          if (questionStep) questionStep.questionId = question.id;
+          approvalNow.value = Date.now();
+          scrollToBottom();
+          break;
+        }
+        case 'question_resolved': {
+          const answeredId = numberOrNull(obj.questionId);
+          if (
+            answeredId === null ||
+            typeof obj.status !== 'string' ||
+            !obj.status
+          ) {
+            break;
+          }
+          const patch: Partial<ChatQuestion> = { status: obj.status };
+          if (typeof obj.answer === 'string' || obj.answer === null) {
+            patch.answer = obj.answer;
+          }
+          applyQuestionPatch(answeredId, patch);
+          approvalNow.value = Date.now();
           break;
         }
         case 'approval_required': {
@@ -1641,6 +2054,11 @@ async function send() {
           step.error = step.error || '未收到工具执行结果';
         }
       }
+      for (const question of current.questions || []) {
+        if ((question.status || 'pending').toLowerCase() === 'pending') {
+          question.status = 'cancelled';
+        }
+      }
       if (streamError) {
         current.error = true;
         current.runStatus = 'error';
@@ -1678,6 +2096,11 @@ async function send() {
         current.error = true;
         current.runStatus = 'error';
         current.runError = current.runError || message;
+      }
+      for (const question of current.questions || []) {
+        if ((question.status || 'pending').toLowerCase() === 'pending') {
+          question.status = 'cancelled';
+        }
       }
     } else {
       ElMessage.error(errorMessage(e, '发送失败'));
@@ -2607,6 +3030,125 @@ onBeforeUnmount(() => {
                         </li>
                       </ol>
                     </div>
+                  </section>
+
+                  <section
+                    v-if="m.role === 'assistant' && m.questions?.length"
+                    class="sc-ai-questions"
+                    aria-label="AI 向用户提问"
+                  >
+                    <article
+                      v-for="q in m.questions || []"
+                      :key="'question-' + q.id"
+                      class="sc-ai-question"
+                      :class="'is-' + questionDisplayStatus(q)"
+                    >
+                      <div class="sc-ai-question-head">
+                        <span class="sc-ai-question-mark" aria-hidden="true">?</span>
+                        <div class="sc-ai-question-heading">
+                          <div class="sc-ai-question-title">
+                            {{ q.questions[0]?.header || 'AI 需要你补充信息' }}
+                          </div>
+                          <div class="sc-ai-question-sub">ask_user_question</div>
+                        </div>
+                        <span class="sc-ai-question-status">
+                          {{ questionStatusLabel(questionDisplayStatus(q)) }}
+                        </span>
+                      </div>
+                      <p class="sc-ai-question-hint">
+                        {{ questionStatusHint(questionDisplayStatus(q)) }}
+                      </p>
+                      <div
+                        v-for="(item, qi) in q.questions"
+                        :key="q.id + '-item-' + qi"
+                        class="sc-ai-question-item"
+                      >
+                        <div class="sc-ai-question-text">
+                          {{ qi + 1 }}. {{ item.question }}
+                          <span v-if="item.multiSelect" class="sc-ai-question-multi">可多选</span>
+                        </div>
+                        <template v-if="canAnswerQuestion(m, q)">
+                          <div
+                            v-if="item.options?.length"
+                            class="sc-ai-question-options"
+                            role="group"
+                            :aria-label="item.question + ' 的选项'"
+                          >
+                            <button
+                              v-for="option in item.options"
+                              :key="option"
+                              type="button"
+                              class="sc-ai-question-option"
+                              :class="{
+                                'is-selected': isQuestionOptionSelected(q, qi, option),
+                              }"
+                              :aria-pressed="
+                                isQuestionOptionSelected(q, qi, option) ? 'true' : 'false'
+                              "
+                              :disabled="isQuestionBusy(q.id)"
+                              @click="pickQuestionOption(q, item, qi, option)"
+                            >
+                              {{ option }}
+                            </button>
+                          </div>
+                          <textarea
+                            class="sc-ai-question-input"
+                            :value="questionDraft(q.id, qi)"
+                            :aria-label="item.question"
+                            :placeholder="
+                              item.multiSelect
+                                ? '可多选上方选项，或输入补充回答…'
+                                : '输入你的回答…'
+                            "
+                            :disabled="isQuestionBusy(q.id)"
+                            rows="2"
+                            @input="onQuestionInput(q.id, qi, $event)"
+                          ></textarea>
+                        </template>
+                        <div
+                          v-else-if="questionDisplayStatus(q) === 'answered'"
+                          class="sc-ai-question-answer"
+                        >
+                          <span class="sc-ai-question-answer-label">你的回答</span>
+                          <span class="sc-ai-question-answer-text">
+                            {{ questionItemAnswer(q, qi) || '（未回答）' }}
+                          </span>
+                        </div>
+                      </div>
+                      <div
+                        v-if="canAnswerQuestion(m, q)"
+                        class="sc-ai-question-actions"
+                      >
+                        <button
+                          type="button"
+                          class="sc-ai-question-btn is-submit"
+                          :disabled="isQuestionBusy(q.id)"
+                          :aria-busy="isQuestionBusy(q.id) ? 'true' : 'false'"
+                          @click="submitQuestion(q, false)"
+                        >
+                          {{ isQuestionBusy(q.id) ? '提交中…' : '提交回答' }}
+                        </button>
+                        <button
+                          type="button"
+                          class="sc-ai-question-btn is-skip"
+                          :disabled="isQuestionBusy(q.id)"
+                          @click="submitQuestion(q, true)"
+                        >
+                          跳过
+                        </button>
+                      </div>
+                      <div class="sc-ai-question-meta">
+                        <span v-if="q.expiresAt && questionDisplayStatus(q) === 'pending'">
+                          有效期至 {{ fmtTime(q.expiresAt) }}
+                          <template v-if="questionCountdown(q)">
+                            · {{ questionCountdown(q) }}
+                          </template>
+                        </span>
+                        <span v-if="q.answeredAt">
+                          回答时间 {{ fmtTime(q.answeredAt) }}
+                        </span>
+                      </div>
+                    </article>
                   </section>
 
                   <section
@@ -4778,6 +5320,293 @@ html.dark .sc-ai-assist-popper {
 .sc-ai-approval-btn:disabled {
   cursor: not-allowed;
   opacity: 0.55;
+}
+
+/* 交互提问卡片 */
+.sc-ai-questions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.sc-ai-question {
+  padding: 12px 14px;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 12px;
+}
+
+.sc-ai-question.is-pending {
+  background: color-mix(in srgb, var(--sc-ai-primary) 5%, var(--sc-ai-bg));
+  border-color: color-mix(
+    in srgb,
+    var(--sc-ai-primary) 45%,
+    var(--sc-ai-border)
+  );
+}
+
+.sc-ai-question.is-answered {
+  border-color: color-mix(
+    in srgb,
+    var(--sc-ai-success) 35%,
+    var(--sc-ai-border)
+  );
+}
+
+.sc-ai-question.is-skipped,
+.sc-ai-question.is-expired,
+.sc-ai-question.is-cancelled {
+  background: var(--sc-ai-soft);
+}
+
+.sc-ai-question-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  align-items: flex-start;
+}
+
+.sc-ai-question-mark {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--sc-ai-primary);
+  background: var(--sc-ai-primary-soft);
+  border-radius: 50%;
+}
+
+.sc-ai-question-heading {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.sc-ai-question-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--sc-ai-text);
+  overflow-wrap: anywhere;
+}
+
+.sc-ai-question-sub {
+  margin-top: 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-question-status {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sc-ai-text-2);
+  white-space: nowrap;
+  background: var(--sc-ai-soft);
+  border-radius: 999px;
+}
+
+.sc-ai-question.is-pending .sc-ai-question-status {
+  color: var(--sc-ai-primary);
+  background: var(--sc-ai-primary-soft);
+}
+
+.sc-ai-question.is-answered .sc-ai-question-status {
+  color: var(--sc-ai-success-ink);
+  background: var(--sc-ai-success-soft);
+}
+
+.sc-ai-question-hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--sc-ai-text-2);
+}
+
+.sc-ai-question-item {
+  margin-top: 10px;
+}
+
+.sc-ai-question-text {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.6;
+  color: var(--sc-ai-text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.sc-ai-question-multi {
+  display: inline-block;
+  padding: 0 5px;
+  margin-left: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--sc-ai-text-2);
+  background: var(--sc-ai-soft);
+  border-radius: 5px;
+}
+
+.sc-ai-question-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.sc-ai-question-option {
+  max-width: 100%;
+  min-height: 28px;
+  padding: 4px 10px;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--sc-ai-text);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border);
+  border-radius: 8px;
+}
+
+.sc-ai-question-option:hover:not(:disabled) {
+  background: var(--sc-ai-soft);
+}
+
+.sc-ai-question-option.is-selected {
+  font-weight: 600;
+  background: var(--sc-ai-primary-soft);
+  border-color: var(--sc-ai-primary);
+}
+
+.sc-ai-question-option:focus-visible,
+.sc-ai-question-btn:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
+}
+
+.sc-ai-question-option:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.sc-ai-question-input {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  min-height: 56px;
+  padding: 8px 10px;
+  margin-top: 7px;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--sc-ai-text);
+  resize: vertical;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 8px;
+}
+
+.sc-ai-question-input::placeholder {
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-question-input:focus {
+  border-color: var(--sc-ai-primary);
+  outline: 2px solid color-mix(in srgb, var(--sc-ai-primary) 32%, transparent);
+  outline-offset: 1px;
+}
+
+.sc-ai-question-input:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.sc-ai-question-answer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+  padding: 7px 10px;
+  margin-top: 6px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  background: var(--sc-ai-soft);
+  border-radius: 8px;
+}
+
+.sc-ai-question-answer-label {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-question-answer-text {
+  color: var(--sc-ai-text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.sc-ai-question-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.sc-ai-question-btn {
+  height: 30px;
+  padding: 0 12px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--sc-ai-text);
+  cursor: pointer;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 8px;
+}
+
+.sc-ai-question-btn.is-submit {
+  color: var(--sc-ai-on-primary);
+  background: var(--sc-ai-primary);
+  border-color: var(--sc-ai-primary);
+}
+
+.sc-ai-question-btn.is-skip {
+  color: var(--sc-ai-text-2);
+}
+
+.sc-ai-question-btn:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+
+.sc-ai-question-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.sc-ai-question-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-muted);
+}
+
+@media (max-width: 760px) {
+  .sc-ai-question {
+    padding: 10px;
+  }
 }
 
 /* 专家选择与身份徽标 */

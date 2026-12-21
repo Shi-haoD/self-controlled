@@ -261,6 +261,41 @@ export interface AiApproval {
   updateTime?: string;
 }
 
+export interface AiQuestionItem {
+  question: string;
+  header?: string;
+  options?: string[];
+  multiSelect?: boolean;
+}
+
+export interface AiQuestion {
+  id: number;
+  runId?: null | number;
+  stepId?: null | number;
+  conversationId?: null | number;
+  userId?: number;
+  questions: AiQuestionItem[];
+  status?: string;
+  answer?: null | string;
+  answeredBy?: null | number;
+  answeredAt?: string;
+  expiresAt?: string;
+  createTime?: string;
+  updateTime?: string;
+}
+
+export interface AiQuestionQuery {
+  status?: string;
+  scope?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface AiQuestionAnswerItem {
+  questionIndex: number;
+  answer: string;
+}
+
 export type AiScheduleType = 'daily' | 'interval' | 'weekly';
 
 export interface AiSchedule {
@@ -390,6 +425,14 @@ export const aiPlatformApi = {
     requestClient.post<AiApproval>(`/ai/approvals/${id}/decision`, data),
   rollbackApproval: (id: number) =>
     requestClient.post<AiApproval>(`/ai/approvals/${id}/rollback`, {}),
+
+  // 向用户提问
+  listQuestions: (params: AiQuestionQuery = {}) =>
+    requestClient.get<AiListResult<AiQuestion>>('/ai/questions', { params }),
+  answerQuestion: (
+    id: number,
+    data: { answers?: AiQuestionAnswerItem[]; skipped?: boolean },
+  ) => requestClient.post<AiQuestion>(`/ai/questions/${id}/answer`, data),
 
   // 定时任务
   listSchedules: (params: { scope?: string } = {}) =>

@@ -30,6 +30,7 @@ from app.models.ai import (
     AiKnowledgeDoc,
     AiMessage,
     AiProvider,
+    AiQuestion,
     AiRun,
     AiRunLease,
     AiRunStep,
@@ -66,6 +67,9 @@ READONLY_NAMES = [
     "glob",
     "grep",
     "current_time",
+    "write_todos",
+    "ask_user_question",
+    "send_file_to_user",
 ]
 
 
@@ -107,6 +111,7 @@ def env(tmp_path, monkeypatch):
             AiRunStep.__table__,
             AiApproval.__table__,
             AiApprovalLease.__table__,
+            AiQuestion.__table__,
             AiWriteAction.__table__,
             AiRunLease.__table__,
             AiEvalAttempt.__table__,
@@ -923,7 +928,8 @@ def test_get_conversation_steps_and_delete_cleans_runs(env):
             "error": None,
             "durationMs": 12,
             "citations": [],
-            "approvalId": None,
+                "approvalId": None,
+                "questionId": None,
         },
         {
             "id": ids[4],
@@ -935,7 +941,8 @@ def test_get_conversation_steps_and_delete_cleans_runs(env):
             "error": "失败原因",
             "durationMs": 3,
             "citations": [],
-            "approvalId": None,
+                "approvalId": None,
+                "questionId": None,
         },
     ]
     old_view = messages_by_id[ids[2]]

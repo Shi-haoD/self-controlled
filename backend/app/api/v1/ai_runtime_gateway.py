@@ -23,7 +23,7 @@ from sqlalchemy import DateTime, bindparam, func, text as sql_text
 from app.api.v1 import ai_tools
 from app.core import ai_client
 from app.core.database import SessionLocal
-from app.models.ai import AiApproval, AiProvider, AiRun, AiRunStep
+from app.models.ai import AiApproval, AiProvider, AiQuestion, AiRun, AiRunStep
 from app.models.user import User
 from app.services import ai_agent, ai_documents, ai_runtime
 
@@ -336,6 +336,36 @@ async def _mcp_tools_call(ctx: Dict[str, Any], params: Dict[str, Any]) -> Dict[s
             "工具调用失败：本次任务工具调用总数超过上限（最多 %d 次）" % int(ai_runtime.RUNTIME_MAX_TOOL_CALLS),
             True,
         )
+
+    if name == "ask_user_question":
+        normalized, arg_error = ai_agent.validate_tool_args(name, arguments)
+        if arg_error or normalized is None:
+            err = "参数校验失败：" + str(arg_error or "未知错误")
+            ai_agent._finish_step(step_id, ok=False, result="工具调用失败：" + err, error=err, duration_ms=0)
+            return _mcp_tool_result("工具调用失败：" + err, True)
+        arguments = normalized
+        q_started = time.time()
+        question_id: Optional[int] = None
+        try:
+            created = ai_agent._create_question(
+                ctx["run_id"], step_id, ctx["user_id"], ctx["conversation_id"], arguments["questions"]
+            )
+            question_id = int(created["id"])
+            q_status, q_answer = await ai_agent._wait_question(question_id)
+        except asyncio.CancelledError:
+            if question_id is not None:
+                ai_agent._cancel_question(question_id)
+            raise
+        except Exception:
+            if question_id is not None:
+                ai_agent._cancel_question(question_id)
+            raise
+        q_ok, q_result, q_error = ai_agent._question_answer_result(question_id, q_status, q_answer)
+        ai_agent._finish_step(
+            step_id, ok=q_ok, result=q_result, error=(str(q_error) if q_error else None),
+            duration_ms=int((time.time() - q_started) * 1000),
+        )
+        return _mcp_tool_result(q_result, not q_ok)
 
     approval_id: Optional[int] = None
     try:
