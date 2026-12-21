@@ -5,6 +5,8 @@ ai_runtime.run_runtime_agent_events + SQLite 验证 frozen prompt、owner 绑定
 一次性 preview、成功/失败状态和产物归档。
 """
 import asyncio
+import json
+import os
 import time
 from datetime import datetime
 from types import SimpleNamespace
@@ -13,10 +15,12 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app.api.v1 import ai_tools, octop_ppt as octop
-from app.models.ai import AiArtifact, AiConversation, AiDocumentUsage, AiProvider
+from app.api.v1 import ai_task, ai_tools, octop_ppt as octop
+from app.api.v1 import ppt as ppt_api
+from app.models.ai import AiArtifact, AiConversation, AiDocumentUsage, AiExpert, AiProvider
 from app.models.base import Base
-from app.models.biz import BizPptDoc
+from app.models.biz import BizPptDoc, BizPptTemplate
+from app.models.user import User
 from app.services import ai_documents, ai_runtime
 
 USER = SimpleNamespace(id=101, username="alice")
@@ -79,10 +83,13 @@ def env(tmp_path, monkeypatch):
         engine,
         tables=[
             AiProvider.__table__,
+            AiExpert.__table__,
             AiConversation.__table__,
             AiArtifact.__table__,
             AiDocumentUsage.__table__,
             BizPptDoc.__table__,
+            BizPptTemplate.__table__,
+            User.__table__,
         ],
     )
     with Session() as db:
@@ -98,6 +105,13 @@ def env(tmp_path, monkeypatch):
         db.add(provider)
         db.commit()
         provider_id = provider.id
+        db.add_all(
+            [
+                User(id=101, username="alice", password="x", real_name="Alice"),
+                User(id=202, username="bob", password="x", real_name="Bob"),
+            ]
+        )
+        db.commit()
 
     rendered = []
     saved_files = []
@@ -580,3 +594,693 @@ def test_report_runtime_artifact_uses_document_quota_ledger(env):
         octop._save_report_runtime_artifact(
             uid=101, conversation_id=999, run_id=1, title="超额报告", fmt="md", data=b"report"
         )
+
+
+def _forbid_old_octop_metadata(*args, **kwargs):
+    raise AssertionError("runtime metadata must not call old Octop")
+
+
+def test_report_runtime_metadata_models_are_self_db_openai_only(env, monkeypatch):
+    monkeypatch.setattr(octop, "octop_get", _forbid_old_octop_metadata)
+    with env.Session() as db:
+        compat = AiProvider(
+            name="compat",
+            base_url="http://unit.invalid",
+            api_key="sk-compat-secret",
+            protocol="",
+            model="compat-model",
+            enabled=1,
+            is_default=0,
+        )
+        mixed = AiProvider(
+            name="mixed-case",
+            base_url="http://unit.invalid",
+            api_key="sk-mixed-secret",
+            protocol=" OpenAI ",
+            model="mixed-model",
+            enabled=1,
+            is_default=0,
+        )
+        disabled = AiProvider(
+            name="disabled-openai",
+            base_url="http://unit.invalid",
+            api_key="sk-disabled-secret",
+            protocol="openai",
+            model="disabled-model",
+            enabled=0,
+            is_default=0,
+        )
+        anthropic = AiProvider(
+            name="anthropic-only",
+            base_url="http://unit.invalid",
+            api_key="sk-anthropic-secret",
+            protocol="Anthropic",
+            model="claude-unit",
+            enabled=1,
+            is_default=0,
+        )
+        db.add_all([compat, mixed, disabled, anthropic])
+        db.commit()
+
+        res = asyncio.run(octop.octop_models(db=db))
+        assert res["code"] == 0
+        items = res["data"]["items"]
+        expected_ids = {
+            "prov/report-model": env.provider_id,
+            "compat/compat-model": compat.id,
+            "mixed-case/mixed-model": mixed.id,
+        }
+        assert [i["ref"] for i in items] == list(expected_ids)
+        blob = json.dumps(res)
+        assert "api_key" not in blob and "sk-" not in blob
+        for item in items:
+            assert set(item) == {"ref", "label", "provider", "model"}
+            assert item["label"] == item["model"]
+            assert item["ref"] == item["provider"] + "/" + item["model"]
+            # 预览/确认按同一 ref 解析时必须回到同一服务商与模型，不能落到默认 provider。
+            plan = octop._resolve_report_runtime_plan(db, item["ref"])
+            assert plan["providerId"] == expected_ids[item["ref"]]
+            assert plan["providerName"] == item["provider"]
+            assert plan["model"] == item["model"]
+            assert plan["requestedModel"] == item["ref"]
+
+
+def test_report_runtime_metadata_experts_are_self_db_enabled_only(env, monkeypatch):
+    monkeypatch.setattr(octop, "octop_get", _forbid_old_octop_metadata)
+    with env.Session() as db:
+        db.add_all(
+            [
+                AiExpert(
+                    code="office-automation",
+                    name="小办",
+                    emoji="🤖",
+                    tagline="办公自动化专家",
+                    description="更长的介绍",
+                    welcome="欢迎语不应返回",
+                    instructions="TOP-SECRET-INSTRUCTIONS",
+                    enabled=True,
+                    sort_order=1,
+                ),
+                AiExpert(
+                    code="report-writer",
+                    name="报告专家",
+                    tagline="",
+                    description="描述兜底",
+                    instructions="SECOND-SECRET",
+                    enabled=True,
+                    sort_order=2,
+                ),
+                AiExpert(
+                    code="disabled-expert",
+                    name="停用专家",
+                    tagline="disabled",
+                    instructions="DISABLED-SECRET",
+                    enabled=False,
+                    sort_order=0,
+                ),
+            ]
+        )
+        db.commit()
+
+        res = asyncio.run(octop.octop_experts(db=db))
+        assert res["code"] == 0
+        items = res["data"]
+        assert isinstance(items, list)
+        assert [i["id"] for i in items] == ["office-automation", "report-writer"]
+        for item in items:
+            assert set(item) == {"id", "name", "desc", "kind", "usable"}
+            assert item["kind"] == "agent" and item["usable"] is True
+        assert items[0]["name"] == "小办"
+        assert items[0]["desc"] == "办公自动化专家"
+        assert items[1]["desc"] == "描述兜底"
+        blob = json.dumps(res, ensure_ascii=False)
+        for secret in (
+            "TOP-SECRET-INSTRUCTIONS",
+            "SECOND-SECRET",
+            "DISABLED-SECRET",
+            "欢迎语不应返回",
+            "disabled-expert",
+        ):
+            assert secret not in blob
+
+
+def test_report_runtime_metadata_health_uses_runtime_config_and_local_counts(env, monkeypatch):
+    monkeypatch.setattr(octop, "octop_get", _forbid_old_octop_metadata)
+    with env.Session() as db:
+        db.add_all(
+            [
+                AiExpert(code="health-one", name="可用一", enabled=True, sort_order=1),
+                AiExpert(code="health-two", name="可用二", enabled=True, sort_order=2),
+                AiExpert(code="health-off", name="停用", enabled=False, sort_order=0),
+            ]
+        )
+        db.commit()
+        data = asyncio.run(octop.octop_health(db=db))["data"]
+        assert data["ok"] is True
+        assert data["engine"] == "octop-harness"
+        assert data["agents"] == 2
+        assert data["runtimeConfigured"] is True
+        assert data["providerReady"] is True
+        assert "url" not in data
+        blob = json.dumps(data)
+        assert "unit-runtime-token" not in blob and "sk-unit-secret" not in blob
+
+        monkeypatch.delenv("SC_AI_RUNTIME_TOKEN", raising=False)
+        missing_runtime = asyncio.run(octop.octop_health(db=db))["data"]
+        assert missing_runtime["ok"] is False
+        assert missing_runtime["engine"] == "octop-harness"
+        assert missing_runtime["agents"] == 2
+        assert missing_runtime["runtimeConfigured"] is False
+        assert "unit-runtime-token" not in json.dumps(missing_runtime)
+
+        monkeypatch.setenv("SC_AI_RUNTIME_TOKEN", "unit-runtime-token")
+        db.query(AiProvider).update({AiProvider.enabled: 0})
+        db.commit()
+        no_provider = asyncio.run(octop.octop_health(db=db))["data"]
+        assert no_provider["ok"] is False
+        assert no_provider["runtimeConfigured"] is True
+        assert no_provider["providerReady"] is False
+        assert no_provider["agents"] == 2
+
+
+def test_report_runtime_metadata_legacy_endpoints_still_use_octop(env, monkeypatch):
+    monkeypatch.setenv("SC_AI_REPORT_ENGINE", "legacy")
+    calls = []
+
+    def fake_get(path, timeout=30.0):
+        calls.append(path)
+        if path == "/api/providers/resolved":
+            return [
+                {"provider_name": "oldprov", "model": "old-model", "name": "Old Model"},
+                {"provider_name": "", "model": "skip"},
+            ]
+        if path == "/api/agents?limit=200":
+            return [
+                {
+                    "id": 7,
+                    "name": "旧 Agent",
+                    "description": "旧描述",
+                    "config": {"conversation_mode": "chat"},
+                }
+            ]
+        if path == "/api/experts":
+            return [{"id": "legacy-expert", "label": {"zh": "旧专家"}, "description": {"zh": "旧预设"}}]
+        if path == "/api/agents":
+            return {"items": [{"id": 1}, {"id": 2}]}
+        raise AssertionError("unexpected old Octop path: " + path)
+
+    monkeypatch.setattr(octop, "octop_get", fake_get)
+    with env.Session() as db:
+        models = asyncio.run(octop.octop_models(db=db))["data"]
+        assert models == {
+            "items": [
+                {"ref": "oldprov/old-model", "label": "Old Model", "provider": "oldprov", "model": "old-model"}
+            ]
+        }
+
+        experts = asyncio.run(octop.octop_experts(db=db))["data"]
+        assert [(e["id"], e["kind"]) for e in experts] == [("agent:7", "agent"), ("legacy-expert", "preset")]
+        assert experts[0]["usable"] is True
+
+        health = asyncio.run(octop.octop_health(db=db))["data"]
+        assert health["ok"] is True and health["agents"] == 2 and "url" in health
+
+    assert calls.count("/api/providers/resolved") == 1
+    assert calls.count("/api/agents?limit=200") == 1
+    assert calls.count("/api/experts") == 1
+    assert calls.count("/api/agents") == 1
+
+    # 两个引擎开关都未设置时也走旧 Octop，保持默认 legacy 不变。
+    monkeypatch.delenv("SC_AI_REPORT_ENGINE", raising=False)
+    monkeypatch.delenv("SC_AI_AGENT_ENGINE", raising=False)
+    assert octop._report_engine_setting() == "legacy"
+    with env.Session() as db:
+        default_health = asyncio.run(octop.octop_health(db=db))["data"]
+    assert default_health["ok"] is True and default_health["agents"] == 2
+    assert calls.count("/api/agents") == 2
+
+
+PPT_RUNTIME_BYTES = b"PK-fake-pptx-bytes-for-runtime-ppt"
+
+
+def _ppt_body(**overrides):
+    body = {
+        "kind": "ppt",
+        "expertId": "office-automation",
+        "model": "prov/report-model",
+        "title": "季度工作汇报",
+        "year": 2026,
+        "datasets": ["daily_by_project"],
+        "extra": "突出交付成果",
+        "digest": DATA_MD,
+        "pages": 6,
+        "username": "mallory",
+        "userId": 999,
+    }
+    body.update(overrides)
+    return body
+
+
+def _ppt_outline_text():
+    return json.dumps(
+        {
+            "slides": [
+                {"title": "2026 交付回顾", "bullets": ["总工时 123.4h", "覆盖 2 个项目"]},
+                {"title": "关键成果", "bullets": ["Alpha 按期上线", "交付验证通过"]},
+                {"title": "下一步计划", "bullets": ["继续跟踪反馈"]},
+            ]
+        },
+        ensure_ascii=False,
+    )
+
+
+def _ppt_outline_events(text):
+    def build(kwargs):
+        yield {
+            "type": "run_start",
+            "runId": 777,
+            "conversationId": kwargs["conversation_id"],
+            "engine": "octop-harness",
+            "engineVersion": "1.0.15",
+            "traceId": "p" * 32,
+        }
+        yield {"type": "delta", "delta": text[:13]}
+        yield {"type": "delta", "delta": text[13:]}
+        yield {
+            "type": "done",
+            "done": True,
+            "conversationId": kwargs["conversation_id"],
+            "latencyMs": 66,
+            "usage": {"total_tokens": 90},
+        }
+
+    return build
+
+
+def _install_ppt_worker_doubles(env, monkeypatch, *, pages=3, render_error=None):
+    rec = {}
+
+    def fake_dataset_context(tid, db, user, codes, year):
+        rec["dataset_args"] = (user.id, list(codes), year)
+        brief = {
+            "period": "2026-01-01 ~ 2026-12-31",
+            "datasets": {"daily_by_project": {"name": "项目工时", "digest": {"hours": 123.4}}},
+            "close": {"records": 12, "hours": 123.4, "projects": 2},
+        }
+        ds_rows = {"daily_by_project": {"rows": [{"项目": "Alpha", "工时": 123.4}]}}
+        charts = [{"title": "项目工时分布（小时）", "kind": "col", "categories": ["Alpha"], "values": [123.4]}]
+        return ds_rows, brief, charts
+
+    monkeypatch.setattr(octop, "_ppt_runtime_dataset_context", fake_dataset_context)
+
+    # _render_pptx 由 worker 以位置参数 charts + 关键字 pages/ds_rows 调用。
+    page_count = pages
+
+    def render_pptx(out_path, outline, template_path, template_kind, charts=None, pages=None, ds_rows=None):
+        rec["render"] = {
+            "out_path": out_path,
+            "outline": outline,
+            "template_path": template_path,
+            "template_kind": template_kind,
+            "charts": charts,
+            "pages": pages,
+            "ds_rows": ds_rows,
+        }
+        if render_error is not None:
+            raise render_error
+        with open(out_path, "wb") as fh:
+            fh.write(PPT_RUNTIME_BYTES)
+        return page_count
+
+    monkeypatch.setattr(ai_task, "_render_pptx", render_pptx)
+    monkeypatch.setattr(ai_task, "PPT_OUT_DIR", str(env.tmp_path / "ppt-out"))
+    slides_calls = []
+
+    def fake_slides(file_id, path):
+        slides_calls.append((file_id, path, os.path.exists(path)))
+        return ["/uploads/ppt-preview/%s/1.png" % file_id, "/uploads/ppt-preview/%s/2.png" % file_id]
+
+    monkeypatch.setattr(ppt_api, "_slides_of", fake_slides)
+    rec["slides_calls"] = slides_calls
+    monkeypatch.setattr(octop, "_start_ticker", lambda tid: None)
+    return rec
+
+
+def test_ppt_confirm_routes_to_runtime_before_consuming_preview(env, monkeypatch):
+    preview = asyncio.run(octop.octop_prepare(_ppt_body(), USER))["data"]
+    assert preview["kind"] == "ppt" and preview["format"] == "pptx"
+    assert preview["dataDigest"] == DATA_MD
+    pid = preview["previewId"]
+
+    # 别人的预览不能确认，也不能被这次失败消费。
+    r = asyncio.run(octop.octop_confirm({"previewId": pid}, OTHER))
+    assert r["code"] == 4030 and octop.TASKS == {}
+    assert octop._PREVIEWS[pid]["used"] is False
+
+    # runtime 配置失效时必须在消费一次性预览之前报 4003。
+    monkeypatch.delenv("SC_AI_RUNTIME_TOKEN")
+    r = asyncio.run(octop.octop_confirm({"previewId": pid}, USER))
+    assert r["code"] == 4003 and octop.TASKS == {}
+    assert octop._PREVIEWS[pid]["used"] is False
+
+    monkeypatch.setenv("SC_AI_RUNTIME_TOKEN", "unit-runtime-token")
+    threads = _spy_threads(monkeypatch)
+    r = asyncio.run(octop.octop_confirm({"previewId": pid}, USER))
+    assert r["code"] == 0 and len(threads) == 1
+    th = threads[0]
+    assert th.kwargs.get("daemon") is True
+    assert th.kwargs.get("target") is octop._run_ppt_runtime
+    tid, payload = th.kwargs["args"]
+    assert payload["userId"] == 101 and payload["username"] == "alice"
+    assert payload["_prepared"]["dataMd"] == DATA_MD
+    assert payload["_runtime"]["providerId"] == env.provider_id
+    assert payload["_runtime"]["model"] == "report-model"
+
+    task = octop.TASKS[tid]
+    assert task["kind"] == "ppt" and task["engine"] == "octop-harness" and task["mode"] == "octop"
+    assert task["userId"] == 101 and task["username"] == "alice"
+    assert task["providerId"] == env.provider_id and task["model"] == "report-model"
+    assert task["output"] is None and task["format"] == "pptx"
+
+    again = asyncio.run(octop.octop_confirm({"previewId": pid}, USER))
+    assert again["code"] == 4009 and len(threads) == 1
+
+
+def test_ppt_runtime_single_outline_then_native_render_success(env, monkeypatch):
+    rec = _install_ppt_worker_doubles(env, monkeypatch, pages=3)
+    preview = asyncio.run(octop.octop_prepare(_ppt_body(), USER))["data"]
+    captured = []
+    base_fake = _fail_runtime_events(_ppt_outline_events(_ppt_outline_text()))
+
+    async def spy_fake(**kwargs):
+        captured.append(kwargs)
+        async for ev in base_fake(**kwargs):
+            yield ev
+
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", spy_fake)
+    threads = _spy_threads(monkeypatch)
+    assert asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))["code"] == 0
+    tid, payload = threads[0].kwargs["args"]
+
+    # 预览数据必须来自冻结摘要，不重算；也不允许走旧 Octop。
+    monkeypatch.setattr(
+        octop,
+        "_build_digest",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("PPT digest was recomputed")),
+    )
+    for name in ("mint_token", "ensure_agent", "octop_post", "octop_get", "_drive", "_chat"):
+        monkeypatch.setattr(
+            octop,
+            name,
+            lambda *args, _name=name, **kwargs: (_ for _ in ()).throw(
+                AssertionError("runtime PPT must not call legacy " + _name)
+            ),
+        )
+
+    octop._run_ppt_runtime(tid, payload)
+    task = octop.TASKS[tid]
+    assert task["status"] == "done", task.get("error")
+    assert task["error"] is None and task["finished"] is True
+    assert task["engine"] == "octop-harness" and task["mode"] == "octop" and task["kind"] == "ppt"
+    assert task["runId"] == 777 and task["engineVersion"] == "1.0.15"
+    assert task["docId"] and task["pageCount"] == 3
+    assert task["previews"] and len(task["previews"]) == 2
+    assert task["title"] == "季度工作汇报"
+    file_name = task["fileName"]
+    assert file_name.startswith("季度工作汇报-") and file_name.endswith(".pptx")
+    assert task["downloadUrl"] == "/api/v1/report/file/" + tid
+    assert task["fileUrl"] == "/uploads/ppt-out/%s.pptx" % tid
+    assert task["format"] == "pptx"
+    out = task["output"]
+    assert out["docId"] == task["docId"] and out["pageCount"] == 3
+    assert out["fileName"] == file_name
+    assert out["downloadUrl"] == "/api/v1/report/file/" + tid
+    assert out["format"] == "pptx" and out["engine"] == "octop-harness"
+    assert out["artifactId"] == task["artifactId"]
+    assert out["artifactDownloadUrl"] == "/api/v1/ai/artifacts/%d/download" % task["artifactId"]
+    assert out["sha256"] and out["sizeBytes"] == len(PPT_RUNTIME_BYTES)
+    assert any(s["title"] == "self octop-harness 已启动" for s in task["steps"])
+    assert any(s["title"] == "解析大纲" and s["status"] == "ok" for s in task["steps"])
+
+    assert len(captured) == 1
+    call = captured[0]
+    assert call["messages"][-1]["content"] == preview["prompt"]
+    assert call["user_id"] == 101 and call["conversation_id"] > 0
+    assert call["provider"].id == env.provider_id and call["provider_id"] == env.provider_id
+    assert call["model"] == "report-model" and call["provider_name"] == "prov"
+    assert len(call["messages"]) == 2
+    system = call["messages"][0]["content"]
+    user_prompt = call["messages"][-1]["content"]
+    assert call["messages"][0]["role"] == "system" and call["messages"][1]["role"] == "user"
+    assert DATA_MD in system and "inbox/data.md" in system
+    assert "不要输出 Markdown 正文或代码围栏" in system
+    assert "123.4" in user_prompt and "突出交付成果" in user_prompt
+    assert '"slides"' in user_prompt and "只输出 JSON" in user_prompt
+    assert call["user_content"] == user_prompt
+    excluded = set(call["excluded_tool_names"])
+    assert set(ai_tools.WRITE_TOOL_NAMES) <= excluded and "ask_user_question" in excluded
+    assert ai_runtime._filter_runtime_tool_names(
+        ["read_file", "write_file", "ask_user_question"], None, excluded_tool_names=call["excluded_tool_names"]
+    ) == ["read_file"]
+
+    render = rec["render"]
+    assert rec["dataset_args"] == (101, ["daily_by_project"], 2026)
+    assert render["template_path"] is None and render["template_kind"] == "pptx"
+    assert render["pages"] is None and render["ds_rows"]["daily_by_project"]["rows"][0]["项目"] == "Alpha"
+    assert render["charts"] and render["charts"][0]["title"] == "项目工时分布（小时）"
+    assert [s["title"] for s in render["outline"]] == ["2026 交付回顾", "关键成果", "下一步计划"]
+    assert os.path.exists(render["out_path"])
+    assert rec["slides_calls"] and rec["slides_calls"][0][2] is True
+
+    with env.Session() as db:
+        conv = db.query(AiConversation).one()
+        assert conv.user_id == 101 and conv.provider_id == env.provider_id
+        assert conv.model == "report-model" and conv.title == "AI PPT：季度工作汇报"
+        art = db.query(AiArtifact).one()
+        assert art.user_id == 101 and art.run_id == 777 and art.conversation_id == conv.id
+        assert art.format == "pptx" and art.content == PPT_RUNTIME_BYTES
+        assert art.filename == "季度工作汇报.pptx"
+        usage = db.query(AiDocumentUsage).one()
+        assert usage.user_id == 101 and usage.artifact_id == art.id and usage.size_bytes == len(PPT_RUNTIME_BYTES)
+        doc = db.query(BizPptDoc).one()
+        assert doc.id == task["docId"] and doc.name == "季度工作汇报"
+        assert doc.username == "alice" and doc.source == "ai" and doc.doc_type == "pptx"
+        assert doc.task_id == tid and doc.slide_count == 3
+        assert doc.file_url == "/uploads/ppt-out/%s.pptx" % tid
+        assert doc.template_id is None and doc.cover_color == "#1E293B"
+        slides = json.loads(doc.slides)
+        assert isinstance(slides, list) and len(slides) > 0
+
+
+def _prepare_and_confirm_ppt(monkeypatch, **body_overrides):
+    preview = asyncio.run(octop.octop_prepare(_ppt_body(**body_overrides), USER))["data"]
+    threads = _spy_threads(monkeypatch)
+    result = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))
+    assert result["code"] == 0 and len(threads) == 1
+    return threads[0].kwargs["args"]
+
+
+def test_ppt_runtime_uses_frozen_template_and_trims_to_template_slide_count(env, monkeypatch):
+    template_src = env.tmp_path / "quarterly.pptx"
+    template_src.write_bytes(b"PK-template-placeholder")
+    with env.Session() as db:
+        tpl = BizPptTemplate(
+            name="季报模板",
+            file_url="/uploads/ppt-templates/quarterly.pptx",
+            slides_json=json.dumps(
+                {
+                    "slideCount": 2,
+                    "slides": [
+                        {"title": "封面", "texts": ["标题", "报告周期"]},
+                        {"title": "内容页", "texts": ["关键要点"]},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
+        db.add(tpl)
+        db.commit()
+        tpl_id = tpl.id
+    monkeypatch.setattr(
+        octop,
+        "_resolve_template_info",
+        lambda raw: {
+            "id": tpl_id,
+            "name": "季报模板",
+            "fileName": "quarterly.pptx",
+            "src": str(template_src),
+        }
+        if str(raw) == str(tpl_id)
+        else None,
+    )
+    rec = _install_ppt_worker_doubles(env, monkeypatch, pages=2)
+    preview = asyncio.run(octop.octop_prepare(_ppt_body(templateId=tpl_id), USER))["data"]
+    assert preview["template"]["name"] == "季报模板"
+    threads = _spy_threads(monkeypatch)
+    assert asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))["code"] == 0
+    tid, payload = threads[0].kwargs["args"]
+    assert payload["_prepared"]["template"]["id"] == tpl_id
+
+    captured = []
+    base_fake = _fail_runtime_events(_ppt_outline_events(_ppt_outline_text()))
+
+    async def spy_fake(**kwargs):
+        captured.append(kwargs)
+        async for ev in base_fake(**kwargs):
+            yield ev
+
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", spy_fake)
+    # 即便模板选择随后变化，本任务也只能使用 preview 时冻结的模板文件/结构。
+    monkeypatch.setattr(
+        octop,
+        "_resolve_template_info",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("template was re-resolved at confirm")),
+    )
+    octop._run_ppt_runtime(tid, payload)
+    task = octop.TASKS[tid]
+    assert task["status"] == "done", task.get("error")
+    assert task["pageCount"] == 2 and task["docId"]
+    render = rec["render"]
+    assert render["template_path"] == str(template_src) and render["template_kind"] == "pptx"
+    assert [s["title"] for s in render["outline"]] == ["2026 交付回顾", "关键成果"]
+    assert render["pages"] == render["outline"]
+    user_prompt = captured[0]["messages"][-1]["content"]
+    assert user_prompt == preview["prompt"]
+    assert "封面" in user_prompt and "内容页" in user_prompt
+    assert any(s["title"] == "大纲适配模板" for s in task["steps"])
+    with env.Session() as db:
+        doc = db.query(BizPptDoc).one()
+        assert doc.template_id == tpl_id and doc.slide_count == 2
+
+
+def test_ppt_runtime_invalid_outline_uses_data_driven_fallback(env, monkeypatch):
+    tid, payload = _prepare_and_confirm_ppt(monkeypatch)
+
+    async def fake(**kwargs):
+        yield {
+            "type": "run_start",
+            "runId": 778,
+            "conversationId": kwargs["conversation_id"],
+            "engineVersion": "1.0.15",
+            "traceId": "f" * 32,
+        }
+        yield {"type": "delta", "delta": "这不是 JSON，只是一段解释。"}
+        yield {"type": "done", "done": True, "conversationId": kwargs["conversation_id"], "usage": {}}
+
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", fake)
+    rec = _install_ppt_worker_doubles(env, monkeypatch, pages=2)
+    octop._run_ppt_runtime(tid, payload)
+    task = octop.TASKS[tid]
+    assert task["status"] == "done", task.get("error")
+    assert task["output"]["docId"] == task["docId"]
+    assert rec["render"]["outline"]
+    warns = [s for s in task["steps"] if s["title"] == "解析大纲" and s["status"] == "warn"]
+    assert warns and "改用数据驱动大纲" in warns[0]["detail"]
+
+
+def test_ppt_runtime_render_error_is_a_failed_task_without_artifact_or_doc(env, monkeypatch):
+    tid, payload = _prepare_and_confirm_ppt(monkeypatch)
+    monkeypatch.setattr(
+        ai_runtime,
+        "run_runtime_agent_events",
+        _fail_runtime_events(_ppt_outline_events(_ppt_outline_text())),
+    )
+    rec = _install_ppt_worker_doubles(
+        env, monkeypatch, render_error=RuntimeError("pptx render exploded")
+    )
+    octop._run_ppt_runtime(tid, payload)
+    task = octop.TASKS[tid]
+    assert task["status"] == "failed" and task["finished"] is True
+    assert "RuntimeError: pptx render exploded" in task["error"]
+    assert task["output"] is None and not task.get("docId")
+    assert any(s["title"] == "PPT 生成失败" and s["status"] == "fail" for s in task["steps"])
+    assert rec["slides_calls"] == []
+    with env.Session() as db:
+        assert db.query(AiConversation).count() == 1
+        assert db.query(AiArtifact).count() == 0
+        assert db.query(AiDocumentUsage).count() == 0
+        assert db.query(BizPptDoc).count() == 0
+
+
+def test_ppt_runtime_quota_failure_is_visible_and_does_not_deliver(env, monkeypatch):
+    tid, payload = _prepare_and_confirm_ppt(monkeypatch)
+    monkeypatch.setattr(
+        ai_runtime,
+        "run_runtime_agent_events",
+        _fail_runtime_events(_ppt_outline_events(_ppt_outline_text())),
+    )
+    _install_ppt_worker_doubles(env, monkeypatch, pages=2)
+    now = datetime.now()
+    with env.Session() as db:
+        db.add_all(
+            [
+                AiDocumentUsage(user_id=101, size_bytes=1, create_time=now)
+                for _ in range(ai_documents.MAX_DOCS_PER_USER_24H)
+            ]
+        )
+        db.commit()
+    octop._run_ppt_runtime(tid, payload)
+    task = octop.TASKS[tid]
+    assert task["status"] == "failed" and task["finished"] is True
+    assert "近 24 小时最多生成 40 个文档" in task["error"]
+    assert task["output"] is None and not task.get("docId")
+    assert any(s["title"] == "PPT 生成失败" and s["status"] == "fail" for s in task["steps"])
+    with env.Session() as db:
+        assert db.query(AiConversation).count() == 1
+        assert db.query(AiDocumentUsage).count() == ai_documents.MAX_DOCS_PER_USER_24H
+        assert db.query(AiArtifact).count() == 0
+        assert db.query(BizPptDoc).count() == 0
+
+
+def test_ppt_runtime_oversized_render_is_failed_without_archive(env, monkeypatch):
+    tid, payload = _prepare_and_confirm_ppt(monkeypatch)
+    monkeypatch.setattr(
+        ai_runtime,
+        "run_runtime_agent_events",
+        _fail_runtime_events(_ppt_outline_events(_ppt_outline_text())),
+    )
+    _install_ppt_worker_doubles(env, monkeypatch, pages=2)
+
+    def huge_render(out_path, *args, **kwargs):
+        with open(out_path, "wb") as fh:
+            fh.write(b"x" * (ai_documents.MAX_ARTIFACT_BYTES + 1))
+        return 2
+
+    monkeypatch.setattr(ai_task, "_render_pptx", huge_render)
+    octop._run_ppt_runtime(tid, payload)
+    task = octop.TASKS[tid]
+    assert task["status"] == "failed" and task["finished"] is True
+    assert "单产物不能超过 5 MiB" in task["error"]
+    assert task["output"] is None and not task.get("docId")
+    with env.Session() as db:
+        assert db.query(AiArtifact).count() == 0
+        assert db.query(AiDocumentUsage).count() == 0
+        assert db.query(BizPptDoc).count() == 0
+
+
+def test_ppt_runtime_error_event_is_failed_without_render_or_archive(env, monkeypatch):
+    tid, payload = _prepare_and_confirm_ppt(monkeypatch)
+    rec = _install_ppt_worker_doubles(env, monkeypatch, pages=2)
+
+    def events(kwargs):
+        yield {
+            "type": "run_start",
+            "runId": 779,
+            "conversationId": kwargs["conversation_id"],
+            "engineVersion": "1.0.15",
+            "traceId": "e" * 32,
+        }
+        yield {"type": "delta", "delta": '{"slides":[{"title":"半截'}
+        yield {"type": "error", "error": "AI Runtime 调用超时（超过 300 秒）"}
+        yield {"type": "done", "done": True, "conversationId": kwargs["conversation_id"], "usage": {}}
+
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", _fail_runtime_events(events))
+    octop._run_ppt_runtime(tid, payload)
+    task = octop.TASKS[tid]
+    assert task["status"] == "failed" and task["finished"] is True
+    assert "AI Runtime 调用超时（超过 300 秒）" in task["error"]
+    assert task["output"] is None
+    assert rec["slides_calls"] == []
+    assert "render" not in rec
+    with env.Session() as db:
+        assert db.query(AiArtifact).count() == 0 and db.query(BizPptDoc).count() == 0

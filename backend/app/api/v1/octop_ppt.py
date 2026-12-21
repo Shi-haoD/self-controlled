@@ -36,7 +36,7 @@ from app.core.deps import get_current_user
 
 from app.core.database import SessionLocal
 from app.core.perms import is_superuser, require_perm
-from app.models.ai import AiArtifact, AiConversation, AiDocumentUsage, AiProvider
+from app.models.ai import AiArtifact, AiConversation, AiDocumentUsage, AiExpert, AiProvider
 from app.models.biz import BizPptDoc, BizPptTemplate
 from app.models.user import User
 from app.utils.response import fail_response, success_response
@@ -1563,7 +1563,7 @@ _REPORT_RUNTIME_PROMPT = (
 )
 
 
-def _resolve_report_runtime_plan(db: Any, model_ref: str) -> Dict[str, Any]:
+def _resolve_report_runtime_plan(db: Any, model_ref: str, label: str = "报告") -> Dict[str, Any]:
     """从 Self 的 ai_provider 表选出本次 run 的 OpenAI 兼容服务商（不访问旧 Octop）。"""
     providers = (
         db.query(AiProvider)
@@ -1572,7 +1572,7 @@ def _resolve_report_runtime_plan(db: Any, model_ref: str) -> Dict[str, Any]:
         .all()
     )
     if not providers:
-        raise ValueError("未配置可用的 AI 服务商（ai_provider），无法使用 octop-harness 生成报告")
+        raise ValueError(f"未配置可用的 AI 服务商（ai_provider），无法使用 octop-harness 生成{label}")
     ref = str(model_ref or "").strip()
     prefix, _, suffix = ref.partition("/")
     prefix, suffix = prefix.strip(), suffix.strip()
@@ -1595,13 +1595,13 @@ def _resolve_report_runtime_plan(db: Any, model_ref: str) -> Dict[str, Any]:
         # 并在任务步骤里写明实际使用的服务商/模型（worker 中产生 warn 步骤）。
         openai_rows = [r for r in providers if (str(r.protocol or "openai").strip().lower() or "openai") == "openai"]
         if not openai_rows:
-            raise ValueError("没有 OpenAI 兼容协议的可用 AI 服务商，无法使用 octop-harness 生成报告")
+            raise ValueError(f"没有 OpenAI 兼容协议的可用 AI 服务商，无法使用 octop-harness 生成{label}")
         chosen = next((r for r in openai_rows if int(r.is_default or 0) == 1), openai_rows[0])
         model = str(chosen.model or "").strip()
     protocol = str(chosen.protocol or "openai").strip().lower() or "openai"
     if protocol != "openai":
         raise ValueError(
-            f"服务商「{chosen.name}」使用 {protocol} 协议，octop-harness 报告仅支持 OpenAI 兼容协议；请更换服务商/模型"
+            f"服务商「{chosen.name}」使用 {protocol} 协议，octop-harness {label}仅支持 OpenAI 兼容协议；请更换服务商/模型"
         )
     if not model:
         raise ValueError(f"服务商「{chosen.name}」没有可用模型")
@@ -1622,6 +1622,19 @@ def _report_runtime_plan_from_env(model_ref: str) -> Dict[str, Any]:
     db = SessionLocal()
     try:
         return _resolve_report_runtime_plan(db, model_ref)
+    finally:
+        db.close()
+
+
+def _ppt_runtime_plan_from_env(model_ref: str) -> Dict[str, Any]:
+    """PPT 确认前检查运行时配置并解析 provider；失败抛 ValueError，不消费预览。"""
+    from app.services import ai_runtime
+
+    if not ai_runtime.runtime_configured():
+        raise ValueError("PPT 生成引擎为 octop-harness，但未配置 AI Runtime（缺少 SC_AI_RUNTIME_TOKEN）")
+    db = SessionLocal()
+    try:
+        return _resolve_report_runtime_plan(db, model_ref, "PPT")
     finally:
         db.close()
 
@@ -2026,6 +2039,501 @@ def _run_report_runtime(tid: str, payload: Dict[str, Any]) -> None:
         asyncio.run(_drive_report_runtime(tid, payload))
     except Exception as exc:  # noqa: BLE001
         _step(tid, "报告生成失败", "fail", f"{type(exc).__name__}: {str(exc)[:200]}")
+        _finish(tid, ok=False, error=f"{type(exc).__name__}: {exc}"[:300])
+
+
+_PPT_RUNTIME_PROMPT = (
+    "【Self octop-harness PPT 运行约定（最高优先级）】\n"
+    "你运行在 self-controlled 的 octop-harness 工作区，不是旧 Octop 控制面。\n"
+    "1. 本轮没有 octop 的 inbox/outbox 目录；运行配置已排除写入、编辑、执行、发送文件类工具"
+    "和向用户提问工具，PPT 任务不会请求人工审批或等待用户回答。只读工具以运行时实际提供的清单为准。\n"
+    "2. 最终回答只输出一个 JSON 对象："
+    '{\"slides\":[{\"title\":\"页标题\",\"bullets\":[\"要点1\",\"要点2\"]}]}。'
+    "不要输出 Markdown 正文或代码围栏。\n"
+    "3. 严格基于给定数据摘要中的事实和数字，不得编造；数字只能来自数据摘要或只读工具返回。\n"
+    "4. 系统会解析这份大纲并确定性地渲染成 pptx；不需要也不应该自行写文件。"
+)
+
+
+def _ppt_runtime_dataset_context(
+    tid: str, db: Any, user: Any, codes: List[str], year: Any
+) -> tuple:
+    """读取预览同一口径的数据集，生成 outline prompt 所需的摘要和原生图表数据。
+
+    与本地 PPT 管线保持一致；单个数据集失败只告警，不把整个任务打断。
+    """
+    from app.api.v1.dataset import DATASETS
+
+    start = end = None
+    try:
+        if year:
+            y = int(year)
+            start, end = "%d-01-01" % y, "%d-12-31" % y
+    except (TypeError, ValueError):
+        start = end = None
+    ds_rows: Dict[str, Any] = {}
+    ds_brief: Dict[str, Any] = {"period": f"{start or '不限'} ~ {end or '不限'}", "datasets": {}}
+    close = {"records": 0, "hours": 0.0, "projects": 0}
+    for code in codes:
+        cfg = DATASETS.get(code)
+        if not cfg:
+            _step(tid, f"数据集 {code}", "warn", "不存在，已跳过")
+            continue
+        try:
+            data = cfg["fn"](db, user, {"start": start, "end": end})
+            rows = data.get("rows") or []
+            ds_rows[code] = data
+            ds_brief["datasets"][code] = {
+                "name": cfg["name"],
+                "digest": data.get("digest") or {},
+                "rows": rows[:12],
+            }
+            if code == "daily_work":
+                close["records"] = len(rows)
+                close["hours"] = round(sum(r.get("工时", 0) or 0 for r in rows), 1)
+                close["projects"] = len({r.get("项目") for r in rows if r.get("项目")})
+            elif code == "daily_by_project" and not close["records"]:
+                close["records"] = sum(int(r.get("记录数", 0) or 0) for r in rows)
+                close["hours"] = round(sum(r.get("工时", 0) or 0 for r in rows), 1)
+                close["projects"] = len(rows)
+            _step(tid, f"读取数据集：{cfg['name']}", "ok", f"{len(rows)} 行")
+        except Exception as exc:  # noqa: BLE001
+            try:
+                db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            _step(tid, f"读取数据集：{cfg['name']}", "warn", str(exc)[:80])
+    ds_brief["close"] = close
+
+    charts: List[Dict[str, Any]] = []
+    try:
+        bp = (ds_rows.get("daily_by_project") or {}).get("rows") or []
+        bp_sorted = sorted(
+            [r for r in bp if (r.get("工时") or 0) > 0],
+            key=lambda r: float(r.get("工时") or 0),
+            reverse=True,
+        )[:8]
+        if bp_sorted:
+            charts.append(
+                {
+                    "title": "项目工时分布（小时）",
+                    "kind": "col",
+                    "categories": [str(r.get("项目") or "未填写")[:14] for r in bp_sorted],
+                    "values": [round(float(r.get("工时") or 0), 1) for r in bp_sorted],
+                }
+            )
+        bm = (ds_rows.get("daily_by_month") or {}).get("rows") or []
+        bm_sorted = sorted(bm, key=lambda r: str(r.get("月份") or ""))
+        if len(bm_sorted) >= 2:
+            charts.append(
+                {
+                    "title": "按月工时趋势（小时）",
+                    "kind": "line",
+                    "categories": [str(r.get("月份") or "") for r in bm_sorted],
+                    "values": [round(float(r.get("工时") or 0), 1) for r in bm_sorted],
+                }
+            )
+    except Exception as exc:  # noqa: BLE001
+        _step(tid, "生成图表", "warn", str(exc)[:80])
+    return ds_rows, ds_brief, charts
+
+
+def _ppt_runtime_template_context(db: Any, prepared: Dict[str, Any]) -> tuple:
+    """把预览时冻结的模板引用解析为模板文件与结构；不按当前 templateId 重新选择模板。"""
+    tpl = prepared.get("template")
+    template_info: Dict[str, Any] = {}
+    template_path: Optional[str] = None
+    template_kind = "pptx"
+    tpl_id: Optional[int] = None
+    if not isinstance(tpl, dict):
+        return template_info, template_path, template_kind, tpl_id
+    try:
+        tpl_id = int(tpl.get("id")) if tpl.get("id") not in (None, "") else None
+    except (TypeError, ValueError):
+        tpl_id = None
+    src = str(tpl.get("src") or "").strip()
+    if src:
+        from app.api.v1 import ai_task as _ppt_ai
+
+        template_kind = _ppt_ai._file_kind_of(src)
+        if os.path.exists(src):
+            template_path = src
+    template_info = {
+        "id": tpl_id,
+        "name": str(tpl.get("name") or ""),
+        "fileName": str(tpl.get("fileName") or "template.pptx"),
+    }
+    if tpl_id is not None:
+        try:
+            row = db.get(BizPptTemplate, tpl_id)
+            if row is not None:
+                template_info["name"] = str(getattr(row, "name", "") or template_info["name"])
+                structure = json.loads(getattr(row, "slides_json", "") or "{}")
+                if isinstance(structure, dict):
+                    template_info.update(structure)
+        except Exception:  # noqa: BLE001
+            # 模板结构只影响提示词；文件仍在时渲染器仍可沿用模板版式。
+            pass
+    return template_info, template_path, template_kind, tpl_id
+
+
+def _ppt_runtime_preview_outline_prompt(
+    uid: int, payload: Dict[str, Any], meta: Dict[str, Any], tpl: Optional[Dict[str, Any]]
+) -> str:
+    """在预览阶段算出确认后真正会发送的 PPT 大纲提示词（数据口径与 worker 一致）。"""
+    from app.api.v1 import ai_task as _ppt_ai
+
+    db = SessionLocal()
+    try:
+        owner = db.get(User, uid) if uid else None
+        if owner is None:
+            raise ValueError("登录用户不存在，无法生成 PPT 预览")
+        template_info, _path, _kind, _tpl_id = _ppt_runtime_template_context(db, {"template": tpl})
+        codes = _norm_codes(payload.get("datasets") or meta.get("datasets"), _PPT_DEFAULT_DATASETS)
+        _rows, ds_brief, _charts = _ppt_runtime_dataset_context(
+            "", db, owner, codes, payload.get("year") or meta.get("year")
+        )
+    finally:
+        db.close()
+    prompt_body = dict(payload)
+    prompt_body["extra"] = meta.get("extra") if meta.get("extra") is not None else payload.get("extra")
+    return _ppt_ai._ppt_outline_prompt(template_info, ds_brief, prompt_body)
+
+
+async def _drive_ppt_runtime(tid: str, payload: Dict[str, Any]) -> None:
+    """单次 octop-harness PPT run：模型只出大纲 JSON → 原生渲染器 → 入库/预览/归档。"""
+    t = TASKS.get(tid)
+    if t is None:
+        return
+    try:
+        t["start"] = time.time()
+        prepared = payload.get("_prepared") if isinstance(payload.get("_prepared"), dict) else None
+        if not prepared:
+            raise ValueError("PPT 预览数据缺失，请重新生成预览")
+        meta = prepared.get("meta") if isinstance(prepared.get("meta"), dict) else {}
+        title = str(t.get("title") or meta.get("title") or "AI PPT").strip() or "AI PPT"
+        try:
+            uid = int(payload.get("userId") or t.get("userId") or 0)
+        except (TypeError, ValueError):
+            uid = 0
+        if uid <= 0:
+            raise ValueError("PPT 任务缺少登录用户归属，无法启动 octop-harness 运行")
+        plan = payload.get("_runtime") if isinstance(payload.get("_runtime"), dict) else None
+        if plan is None:
+            plan = _ppt_runtime_plan_from_env(str(payload.get("model") or meta.get("model") or ""))
+
+        db = SessionLocal()
+        try:
+            provider_row = db.get(AiProvider, int(plan.get("providerId") or 0))
+            if provider_row is None or int(provider_row.enabled or 0) != 1:
+                raise ValueError("所选 AI 服务商不存在或已停用，请重新生成 PPT 预览")
+            from app.services import ai_agent as _ai_agent
+
+            snapshot = _ai_agent.snapshot_provider(provider_row)
+            model = str(plan.get("model") or provider_row.model or "").strip()
+            if not model:
+                raise ValueError("所选 AI 服务商没有可用模型")
+            conv = AiConversation(
+                user_id=uid,
+                provider_id=int(provider_row.id),
+                model=model[:100],
+                title=("AI PPT：" + title)[:200],
+            )
+            db.add(conv)
+            db.commit()
+            db.refresh(conv)
+            conv_id = int(conv.id)
+            provider_id = int(provider_row.id)
+            provider_name = str(provider_row.name or "")
+        finally:
+            db.close()
+
+        t["engine"] = "octop-harness"
+        t["mode"] = "octop"
+        t["kind"] = "ppt"
+        t["format"] = "pptx"
+        t["providerId"] = provider_id
+        t["providerName"] = provider_name
+        t["model"] = model
+        t["conversationId"] = conv_id
+        t["userId"] = uid
+        _step(
+            tid,
+            "连接 Self AI Runtime",
+            "run",
+            f"octop-harness · 服务商 {provider_name} · 模型 {model}",
+        )
+        _start_ticker(tid)
+        requested = str(plan.get("requestedModel") or "")
+        if requested and requested not in (model, f"{provider_name}/{model}"):
+            _step(
+                tid,
+                "模型选择说明",
+                "warn",
+                f"预览模型 {requested} 未匹配到 Self 服务商，已使用 {provider_name} / {model}",
+            )
+
+        codes = _norm_codes(payload.get("datasets") or meta.get("datasets"), _PPT_DEFAULT_DATASETS)
+        year = payload.get("year") or meta.get("year")
+        db = SessionLocal()
+        try:
+            owner = db.get(User, uid)
+            if owner is None:
+                raise ValueError("登录用户不存在，无法生成 PPT")
+            template_info, template_path, template_kind, tpl_id = _ppt_runtime_template_context(
+                db, prepared
+            )
+            if isinstance(prepared.get("template"), dict) and not template_path:
+                _step(tid, "模板文件", "warn", "预览时的模板文件已不可用，改用内置版式")
+            ds_rows, ds_brief, charts = _ppt_runtime_dataset_context(tid, db, owner, codes, year)
+        finally:
+            db.close()
+
+        from app.api.v1 import ai_task as _ppt_ai
+
+        outline_prompt = str(prepared.get("prompt") or "")
+        if not outline_prompt.strip():
+            raise ValueError("PPT 预览缺少已确认的提示词，请重新生成预览")
+        system_prompt = _PPT_RUNTIME_PROMPT
+        frozen_data = str(prepared.get("dataMd") or "")
+        if frozen_data:
+            system_prompt += "\n\n【预览确认时冻结的工作数据摘要（inbox/data.md）】\n" + frozen_data
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": outline_prompt},
+        ]
+        _step(tid, "组装大纲提示词", "ok", f"{len(outline_prompt)} 字 · 仅要求输出 JSON 大纲")
+
+        from app.services import ai_runtime
+        from app.api.v1 import ai_tools as _ai_tools
+
+        parts: List[str] = []
+        error_text = ""
+        got_done = False
+        run_id: Optional[int] = None
+        engine_version = ""
+        usage: Dict[str, Any] = {}
+        last_touch = time.time()
+        started = time.time()
+        async for ev in ai_runtime.run_runtime_agent_events(
+            user_id=uid,
+            conversation_id=conv_id,
+            provider=snapshot,
+            model=model,
+            messages=messages,
+            params={},
+            user_content=outline_prompt,
+            provider_id=provider_id,
+            provider_name=provider_name,
+            started=started,
+            allowed_tool_names=None,
+            excluded_tool_names=list(_ai_tools.WRITE_TOOL_NAMES) + ["ask_user_question"],
+        ):
+            if not isinstance(ev, dict):
+                continue
+            etype = str(ev.get("type") or "")
+            if etype == "run_start":
+                raw_run_id = ev.get("runId")
+                if isinstance(raw_run_id, int):
+                    run_id = raw_run_id
+                trace_id = str(ev.get("traceId") or "")
+                engine_version = str(ev.get("engineVersion") or "")
+                t["runId"] = run_id
+                t["traceId"] = trace_id
+                t["engineVersion"] = engine_version
+                _step(
+                    tid,
+                    "self octop-harness 已启动",
+                    "ok",
+                    f"run #{run_id} · {engine_version or 'unknown'} · trace {trace_id[:12]}",
+                )
+            elif etype == "delta":
+                piece = ev.get("delta")
+                if isinstance(piece, str) and piece:
+                    parts.append(piece)
+                t["partialChars"] = sum(len(p) for p in parts)
+                if time.time() - last_touch >= 2:
+                    _save_task(tid)
+                    last_touch = time.time()
+            elif etype == "tool_start":
+                name = str(ev.get("name") or "tool")
+                _step(tid, "工具 · " + str(ev.get("title") or name)[:80], "run", name[:120])
+            elif etype == "tool_result":
+                ok = bool(ev.get("ok"))
+                res = str(ev.get("result") or "").replace("\n", " ")[:160]
+                _step(tid, "工具完成", "ok" if ok else "fail", (("ok " if ok else "失败 ") + res).strip())
+            elif etype == "approval_required":
+                t["pendingApprovalId"] = ev.get("approvalId")
+                _step(
+                    tid,
+                    "等待人工审批",
+                    "warn",
+                    f"Agent 请求调用 {str(ev.get('name') or '写入类工具')}；PPT 任务不会自动批准",
+                )
+            elif etype == "approval_resolved":
+                _step(tid, "人工审批已处理", "ok", f"approval #{ev.get('approvalId')} · {ev.get('status')}")
+                t.pop("pendingApprovalId", None)
+            elif etype == "question_required":
+                _step(tid, "等待用户回答", "warn", "Agent 向用户提问；PPT 任务无人值守，不会自动回答")
+            elif etype == "question_resolved":
+                _step(tid, "用户已回答", "ok", f"question #{ev.get('questionId')} · {ev.get('status')}")
+            elif etype == "error":
+                error_text = str(ev.get("error") or "AI Runtime 执行失败")
+            elif etype == "done":
+                got_done = True
+                raw_usage = ev.get("usage")
+                if isinstance(raw_usage, dict):
+                    usage = raw_usage
+                t["usage"] = usage
+                if ev.get("latencyMs") is not None:
+                    t["latencyMs"] = ev.get("latencyMs")
+
+        if error_text:
+            raise RuntimeError(error_text)
+        if not got_done:
+            raise RuntimeError("AI Runtime 流意外结束，未返回 done 事件")
+        text = "".join(parts).strip()
+        outline = _ppt_ai._parse_outline(text, 0)
+        if outline:
+            _step(tid, "解析大纲", "ok", f"{len(outline)} 页 · {len(text)} 字")
+        else:
+            _step(tid, "解析大纲", "warn", f"模型输出不是可用的大纲 JSON（{len(text)} 字），改用数据驱动大纲")
+            outline = _ppt_ai._fallback_outline(ds_brief, title)
+        if not outline:
+            raise ValueError("未能生成 PPT 大纲")
+
+        try:
+            target_pages = int(template_info.get("slideCount") or 0)
+        except (TypeError, ValueError):
+            target_pages = 0
+        if target_pages and len(outline) > target_pages:
+            outline = outline[:target_pages]
+            _step(tid, "大纲适配模板", "ok", f"按模板页数截断为 {target_pages} 页")
+        if not outline:
+            raise ValueError("PPT 大纲为空")
+
+        out_name = safe_file_name(f"{title[:30]}-{time.strftime('%Y%m%d%H%M%S')}", "pptx")
+        out_dir = _ppt_ai.PPT_OUT_DIR
+        os.makedirs(out_dir, exist_ok=True)
+        out_path = os.path.join(out_dir, f"{tid}.pptx")
+        _step(tid, "填充模板", "run", f"{len(outline)} 页")
+        # 模板时把同一份 outline 作为逐页内容交给原生填充器：清空模板旧文字，
+        # 避免只做启发式文本替换而遗留上一份汇报的占位内容。
+        render_pages = outline if template_path and template_kind == "pptx" else None
+        pages = int(
+            _ppt_ai._render_pptx(
+                out_path,
+                outline,
+                template_path,
+                template_kind,
+                charts,
+                pages=render_pages,
+                ds_rows=ds_rows,
+            )
+        )
+        if pages <= 0 or not os.path.isfile(out_path):
+            raise ValueError("PPT 渲染结果为空")
+        with open(out_path, "rb") as _fh:
+            file_bytes = _fh.read()
+        if not file_bytes:
+            raise ValueError("PPT 渲染结果为空")
+        _step(tid, "保存文件", "ok", f"{out_name} · {round(len(file_bytes) / 1024 / 1024, 2)}MB · {pages} 页")
+
+        artifact_public = _save_report_runtime_artifact(
+            uid=uid,
+            conversation_id=conv_id,
+            run_id=run_id,
+            title=title,
+            fmt="pptx",
+            data=file_bytes,
+        )
+        artifact_id = int(artifact_public["id"])
+        artifact_url = str(artifact_public["downloadUrl"])
+        _step(tid, "归档交付物", "ok", f"文档产物 #{artifact_id} · {len(file_bytes)} 字节")
+
+        md = "\n".join(
+            f"## {s['title']}\n" + "\n".join(f"- {b}" for b in s["bullets"]) for s in outline
+        )
+        slides = _ppt_ai.markdown_to_slides(md, title)
+        db = SessionLocal()
+        try:
+            doc = BizPptDoc(
+                name=title[:80],
+                slides=json.dumps(slides, ensure_ascii=False),
+                slide_count=pages,
+                cover_color="#1E293B",
+                template_id=tpl_id,
+                source="ai",
+                file_url=f"/uploads/ppt-out/{tid}.pptx",
+                task_id=tid,
+                username=str(payload.get("username") or ""),
+            )
+            db.add(doc)
+            db.commit()
+            db.refresh(doc)
+            doc_id = int(doc.id)
+        finally:
+            db.close()
+        _step(tid, "保存到我的 PPT", "ok", f"#{doc_id} {title[:24]} · {pages} 页")
+
+        previews: List[str] = []
+        try:
+            from app.api.v1.ppt import _slides_of
+
+            _step(tid, "生成预览图", "run", "正在把 pptx 转成页面图片…")
+            previews = _slides_of(f"doc-{doc_id}", out_path) or []
+            _step(tid, "生成预览图", "ok", f"{len(previews)} 页")
+        except Exception as exc:  # noqa: BLE001
+            previews = []
+            _step(tid, "生成预览图", "warn", str(exc)[:160])
+
+        download_url = f"/api/v1/report/file/{tid}"
+        t.update(
+            docId=doc_id,
+            pageCount=pages,
+            previews=previews,
+            title=title[:120],
+            status="done",
+            fileName=out_name,
+            filePath=out_path,
+            fileUrl=f"/uploads/ppt-out/{tid}.pptx",
+            downloadUrl=download_url,
+            format="pptx",
+            mode="octop",
+            engine="octop-harness",
+            runId=run_id,
+            conversationId=conv_id,
+            artifactId=artifact_id,
+            artifactDownloadUrl=artifact_url,
+            artifact=artifact_public,
+            output={
+                "docId": doc_id,
+                "fileName": out_name,
+                "pageCount": pages,
+                "downloadUrl": download_url,
+                "fileUrl": f"/uploads/ppt-out/{tid}.pptx",
+                "format": "pptx",
+                "artifactId": artifact_id,
+                "artifactDownloadUrl": artifact_url,
+                "artifact": artifact_public,
+                "sha256": artifact_public.get("sha256"),
+                "sizeBytes": artifact_public.get("sizeBytes"),
+                "engine": "octop-harness",
+            },
+        )
+        _step(tid, "完成", "ok", f"共 {pages} 页")
+        _finish(tid, ok=True)
+    except Exception as exc:  # noqa: BLE001
+        _step(tid, "PPT 生成失败", "fail", f"{type(exc).__name__}: {str(exc)[:200]}")
+        _finish(tid, ok=False, error=f"{type(exc).__name__}: {exc}"[:300])
+
+
+def _run_ppt_runtime(tid: str, payload: Dict[str, Any]) -> None:
+    """后台线程入口：跑一次 asyncio 的 octop-harness PPT run。"""
+    try:
+        asyncio.run(_drive_ppt_runtime(tid, payload))
+    except Exception as exc:  # noqa: BLE001
+        _step(tid, "PPT 生成失败", "fail", f"{type(exc).__name__}: {str(exc)[:200]}")
         _finish(tid, ok=False, error=f"{type(exc).__name__}: {exc}"[:300])
 
 
@@ -2505,6 +3013,10 @@ def _build_octop_preview(body: Dict[str, Any], user: Any) -> Dict[str, Any]:
             "author": author,
         }
 
+    if kind == "ppt" and _report_engine_setting() == "octop_harness":
+        # 预览里展示的大纲提示词必须是确认后真正发送的那一份，不能用旧 Octop 提示词。
+        prompt = _ppt_runtime_preview_outline_prompt(uid, payload, meta, tpl)
+
     entry = {
         "previewId": uuid.uuid4().hex[:24],
         "ownerId": uid,
@@ -2559,11 +3071,14 @@ async def octop_confirm(body: Dict[str, Any] = Body(default_factory=dict), user=
             _PREVIEWS.pop(pid, None)
             return fail_response(message="提示词预览已过期或不存在，请重新点「生成报告」", code=4004)
         runtime_plan: Optional[Dict[str, Any]] = None
-        if entry["kind"] == "report" and _report_engine_setting() == "octop_harness":
+        if entry["kind"] in ("report", "ppt") and _report_engine_setting() == "octop_harness":
             _rt_meta = (entry.get("artifact") or {}).get("meta") or {}
             _rt_model = str((entry.get("payload") or {}).get("model") or _rt_meta.get("model") or "")
             try:
-                runtime_plan = _report_runtime_plan_from_env(_rt_model)
+                if entry["kind"] == "ppt":
+                    runtime_plan = _ppt_runtime_plan_from_env(_rt_model)
+                else:
+                    runtime_plan = _report_runtime_plan_from_env(_rt_model)
             except ValueError as exc:
                 # 配置/服务商问题不能静默退回旧引擎，也不能消费一次性预览
                 return fail_response(message=str(exc)[:200], code=4003)
@@ -2615,7 +3130,7 @@ async def octop_confirm(body: Dict[str, Any] = Body(default_factory=dict), user=
                 worker = _run_report
             TASKS[tid] = report_task
         else:
-            TASKS[tid] = {
+            ppt_task = {
                 "id": tid,
                 "status": "running",
                 "steps": [],
@@ -2634,7 +3149,27 @@ async def octop_confirm(body: Dict[str, Any] = Body(default_factory=dict), user=
                 "previewId": pid,
                 "prompt": artifact.get("prompt") or "",
             }
-            worker = _run
+            if runtime_plan is not None:
+                ppt_task.update(
+                    {
+                        "mode": "octop",
+                        "engine": "octop-harness",
+                        "format": "pptx",
+                        "output": None,
+                        "error": None,
+                        "providerId": runtime_plan["providerId"],
+                        "providerName": runtime_plan["providerName"],
+                        "model": runtime_plan["model"],
+                        "requestedModel": runtime_plan.get("requestedModel") or "",
+                        "runId": None,
+                        "conversationId": None,
+                    }
+                )
+                payload["_runtime"] = runtime_plan
+                worker = _run_ppt_runtime
+            else:
+                worker = _run
+            TASKS[tid] = ppt_task
         entry["taskId"] = tid
     threading.Thread(target=worker, args=(tid, payload), daemon=True).start()
     return success_response({"taskId": tid, "id": tid})
@@ -2706,7 +3241,38 @@ async def octop_report(body: Dict[str, Any] = Body(default_factory=dict), user=D
 
 
 @router.get("/ppt/octop/models", summary="octop 可选模型（provider/model）", dependencies=[Depends(require_perm("report.ai.view"))])
-async def octop_models():
+async def octop_models(db=Depends(get_db)):
+    if _report_engine_setting() == "octop_harness":
+        # Self 运行时：只列能被 _resolve_report_runtime_plan 精确解析回本行的 OpenAI 兼容服务商。
+        rows = (
+            db.query(AiProvider)
+            .filter(AiProvider.enabled == 1)
+            .order_by(AiProvider.id.asc())
+            .all()
+        )
+        items = []
+        for row in rows:
+            pn = str(row.name or "").strip()
+            mid = str(row.model or "").strip()
+            protocol = str(row.protocol or "openai").strip().lower() or "openai"
+            if not pn or not mid or protocol != "openai":
+                continue
+            ref = f"{pn}/{mid}"
+            try:
+                plan = _resolve_report_runtime_plan(db, ref)
+            except ValueError:
+                continue
+            # 预览/确认会按同一 ref 解析；解析不到本行（或会产生 fallback warning）的条目不列。
+            if (
+                int(plan.get("providerId") or 0) != int(row.id)
+                or str(plan.get("model") or "") != mid
+                or ref != str(plan.get("providerName") or "") + "/" + str(plan.get("model") or "")
+            ):
+                continue
+            items.append({"ref": ref, "label": mid, "provider": pn, "model": mid})
+            if len(items) >= 200:
+                break
+        return success_response({"items": items})
     try:
         rows = octop_get("/api/providers/resolved") or []
     except Exception as e:  # noqa: BLE001
@@ -2722,8 +3288,31 @@ async def octop_models():
 
 
 @router.get("/ppt/octop/experts", summary="octop 专家（实际 agent + 预设）", dependencies=[Depends(require_perm("report.ai.view"))])
-async def octop_experts():
+async def octop_experts(db=Depends(get_db)):
     """以 octop 里真实存在的 agent 为主（含用户新建的专家），再补上还没建 agent 的预设。"""
+    if _report_engine_setting() == "octop_harness":
+        rows = (
+            db.query(AiExpert)
+            .filter(AiExpert.enabled.is_(True))
+            .order_by(AiExpert.sort_order.asc(), AiExpert.id.asc())
+            .all()
+        )
+        items: List[Dict[str, Any]] = []
+        for expert in rows:
+            code = str(expert.code or "").strip()
+            if not code:
+                continue
+            desc = str(expert.tagline or "").strip() or str(expert.description or "").strip()
+            items.append(
+                {
+                    "id": code,
+                    "name": str(expert.name or "").strip() or code,
+                    "desc": desc[:80],
+                    "kind": "agent",
+                    "usable": True,
+                }
+            )
+        return success_response(items)
     items: List[Dict[str, Any]] = []
     try:
         names = set()
@@ -2826,7 +3415,33 @@ async def octop_tasks(
 
 
 @router.get("/ppt/octop/health", summary="octop 连通性", dependencies=[Depends(require_perm("report.ai.view"))])
-async def octop_health():
+async def octop_health(db=Depends(get_db)):
+    if _report_engine_setting() == "octop_harness":
+        from app.services import ai_runtime
+
+        try:
+            runtime_ok = bool(ai_runtime.runtime_configured())
+        except Exception:  # noqa: BLE001
+            runtime_ok = False
+        try:
+            _resolve_report_runtime_plan(db, "")
+            provider_ok = True
+        except Exception:  # noqa: BLE001
+            provider_ok = False
+        agents = db.query(AiExpert).filter(AiExpert.enabled.is_(True)).count()
+        ok = runtime_ok and provider_ok
+        payload: Dict[str, Any] = {
+            "ok": ok,
+            "engine": "octop-harness",
+            "agents": int(agents or 0),
+            "runtimeConfigured": runtime_ok,
+            "providerReady": provider_ok,
+        }
+        if not ok:
+            payload["error"] = (
+                "AI Runtime 未配置" if not runtime_ok else "没有可用的 OpenAI 兼容 AI 服务商"
+            )
+        return success_response(payload)
     try:
         agents = octop_get("/api/agents")
         n = len(agents) if isinstance(agents, list) else len(agents.get("items", []))
