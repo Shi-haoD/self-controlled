@@ -14,7 +14,7 @@ from app.models.ai import AiApproval, AiQuestion, AiWriteAction
 from app.models.biz import BizIssue
 from app.models.user import User
 from app.services.ai_agent import _dt_text, has_ai_permission, question_dict
-from app.services import ai_workspace_files
+from app.services import ai_sandbox, ai_workspace_files
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -246,6 +246,10 @@ def rollback_approval(
             ai_workspace_files.rollback_file(action.user_id, action.before_json, action.after_json)
         except ValueError as exc:
             return _conflict(str(exc))
+    elif action.tool_name == "execute":
+        # 代码已执行无法撤回；回滚只撤销它新保存的文件产物（配额账本保持只追加）。
+        after = action.after_json if isinstance(action.after_json, dict) else {}
+        ai_sandbox.discard_sandbox_artifacts(db, action.user_id, after.get("artifactId") or [])
     else:
         return fail_response("不支持回滚该类型的写操作", 4000)
     action.undone = True

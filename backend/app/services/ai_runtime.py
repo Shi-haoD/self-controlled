@@ -574,7 +574,12 @@ async def run_runtime_agent_events(
         allowed_names = list(dict.fromkeys(
             n for n in allowed_names
             if n not in blocked
-            and (wanted is None or n in wanted or n in ai_agent.WORKSPACE_TOOL_NAMES)
+            and (
+                wanted is None
+                or n in wanted
+                or n in ai_agent.WORKSPACE_TOOL_NAMES
+                or n in ai_agent.SANDBOX_TOOL_NAMES
+            )
         ))
 
         try:

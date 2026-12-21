@@ -28,7 +28,7 @@ from app.models.biz import BizAiTask, BizIssue, SysDictItem
 from app.models.host import ManagedHost
 from app.models.system import SystemMonitorSample, SystemMonitorSetting
 from app.models.user import User
-from app.services import ai_documents, ai_workspace_files
+from app.services import ai_documents, ai_sandbox, ai_workspace_files
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -321,10 +321,19 @@ TOOLS: List[Dict[str, Any]] = [
         "args": [{"name": "path", "type": "string", "required": True, "desc": "工作区内已有文件的相对路径"}],
         "example": {"path": "outbox/report.docx"},
     },
+    {
+        "name": "execute", "title": "执行 Python 沙箱代码", "kind": "write", "write": True,
+        "desc": "在隔离沙箱中对当前用户私有工作区的副本运行 Python 数据分析（pandas/numpy/scipy/statsmodels/matplotlib 等），没有网络。每次调用都必须经用户人工审批；stdout/stderr 返回文本，新生成或修改的文件自动保存为可下载文档产物。需要 python-docx、openpyxl、python-pptx、matplotlib 可直接 import。",
+        "args": [
+            {"name": "code", "type": "string", "required": True, "desc": "完整可运行的 Python 源代码（最多 18000 字符）。用 open('文件名','w') 写出的新文件会作为产物返回。"},
+            {"name": "timeoutSeconds", "type": "integer", "required": False, "desc": "执行时限，1–30 秒，默认 20 秒。"},
+        ],
+        "example": {"code": "import pandas as pd\nprint('hello')\npd.DataFrame({'x':[1,2]}).to_csv('result.csv', index=False)", "timeoutSeconds": 20},
+    },
 ]
 
 TOOL_MAP = {t["name"]: t for t in TOOLS}
-WRITE_TOOL_NAMES = ("create_issue", "update_issue_status", "write_file", "edit_file")
+WRITE_TOOL_NAMES = ("create_issue", "update_issue_status", "write_file", "edit_file", "execute")
 
 
 def _write_todos(db: Any, user: Any, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -948,6 +957,7 @@ DISPATCH = {
     "ask_user_question": lambda db, user, a: (_ for _ in ()).throw(
         PermissionError("ask_user_question 只能在 AI 对话运行中通过交互界面回答")
     ),
+    "execute": lambda db, user, a: ai_sandbox.execute(db, user, a),
 }
 
 

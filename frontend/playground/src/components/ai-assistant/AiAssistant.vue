@@ -43,7 +43,7 @@ interface ChatStep extends AiMessageStep {
   citations?: AiCitation[];
   approvalId?: null | number;
   questionId?: null | number;
-  document?: AiDocumentArtifactInfo | null;
+  documents?: AiDocumentArtifactInfo[];
 }
 
 interface ChatApproval extends AiApproval {
@@ -550,7 +550,7 @@ function normalizeSteps(raw: unknown): ChatStep[] {
         questionId: numberOrNull(value.questionId),
         running: false,
       };
-      step.document = documentOfStep(step);
+      step.documents = documentsOfStep(step);
       return step;
     });
 }
@@ -705,9 +705,34 @@ function stepCitations(step: ChatStep): AiCitation[] {
   return extractCitations(undefined, step.result);
 }
 
-function documentOfStep(step: ChatStep): AiDocumentArtifactInfo | null {
-  if (step.ok === false || step.error) return null;
-  return artifactOfResult(step.result);
+function parseResultObject(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  if (typeof value !== 'string' || !value.trim().startsWith('{')) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function documentsOfStep(step: ChatStep): AiDocumentArtifactInfo[] {
+  if (step.ok === false || step.error) return [];
+  const parsed = parseResultObject(step.result);
+  if (!parsed) return [];
+  const raw = Array.isArray(parsed.artifacts) ? parsed.artifacts : [parsed];
+  const docs: AiDocumentArtifactInfo[] = [];
+  for (const item of raw) {
+    const doc = artifactOfResult(item);
+    if (doc && !docs.some((existing) => existing.artifactId === doc.artifactId)) {
+      docs.push(doc);
+    }
+  }
+  return docs;
 }
 
 async function downloadDocument(doc: AiDocumentArtifactInfo) {
@@ -2083,7 +2108,7 @@ async function send() {
                 ? obj.title
                 : undefined,
             args: obj.args,
-            document: null,
+            documents: [],
             running: true,
           });
           scrollToBottom();
@@ -2111,7 +2136,7 @@ async function send() {
           if (approvalId !== null) step.approvalId = approvalId;
           const questionId = numberOrNull(obj.questionId);
           if (questionId !== null) step.questionId = questionId;
-          step.document = documentOfStep(step);
+          step.documents = documentsOfStep(step);
           scrollToBottom();
           break;
         }
@@ -3204,49 +3229,51 @@ onBeforeUnmount(() => {
                             </div>
                           </details>
 
-                          <div v-if="s.document" class="sc-ai-doc-card">
-                            <div class="sc-ai-doc-icon" aria-hidden="true">
-                              {{ (s.document.format || 'DOC').toUpperCase() }}
-                            </div>
-                            <div class="sc-ai-doc-main">
-                              <div class="sc-ai-doc-title">
-                                {{
-                                  s.document.title ||
-                                  s.document.filename ||
-                                  '生成的文档'
-                                }}
-                              </div>
-                              <div class="sc-ai-doc-meta">
-                                <span v-if="s.document.format">{{
-                                  s.document.format.toUpperCase()
-                                }}</span>
-                                <span
-                                  v-if="typeof s.document.sizeBytes === 'number'"
-                                >{{ fmtBytes(s.document.sizeBytes) }}</span>
-                                <span v-if="s.document.filename">{{
-                                  s.document.filename
-                                }}</span>
-                              </div>
-                              <div v-if="s.document.note" class="sc-ai-doc-note">
-                                {{ s.document.note }}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              class="sc-ai-doc-download"
-                              :disabled="
-                                !s.document.artifactId ||
-                                downloadingArtifactId !== null
-                              "
-                              @click="downloadDocument(s.document)"
+                          <template v-if="s.documents?.length">
+                            <div
+                              v-for="doc in s.documents"
+                              :key="String(s.id) + '-doc-' + doc.artifactId"
+                              class="sc-ai-doc-card"
                             >
-                              {{
-                                downloadingArtifactId === s.document.artifactId
-                                  ? '下载中…'
-                                  : '下载文档'
-                              }}
-                            </button>
-                          </div>
+                              <div class="sc-ai-doc-icon" aria-hidden="true">
+                                {{ (doc.format || 'DOC').toUpperCase() }}
+                              </div>
+                              <div class="sc-ai-doc-main">
+                                <div class="sc-ai-doc-title">
+                                  {{ doc.title || doc.filename || '生成的文档' }}
+                                </div>
+                                <div class="sc-ai-doc-meta">
+                                  <span v-if="doc.format">{{
+                                    doc.format.toUpperCase()
+                                  }}</span>
+                                  <span
+                                    v-if="typeof doc.sizeBytes === 'number'"
+                                  >{{ fmtBytes(doc.sizeBytes) }}</span>
+                                  <span v-if="doc.filename">{{
+                                    doc.filename
+                                  }}</span>
+                                </div>
+                                <div v-if="doc.note" class="sc-ai-doc-note">
+                                  {{ doc.note }}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                class="sc-ai-doc-download"
+                                :disabled="
+                                  !doc.artifactId ||
+                                  downloadingArtifactId !== null
+                                "
+                                @click="downloadDocument(doc)"
+                              >
+                                {{
+                                  downloadingArtifactId === doc.artifactId
+                                    ? '下载中…'
+                                    : '下载文件'
+                                }}
+                              </button>
+                            </div>
+                          </template>
 
                           <div
                             v-if="stepCitations(s).length"

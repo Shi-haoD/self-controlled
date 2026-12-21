@@ -1,6 +1,8 @@
 """Offline tests for Phase B: ai-runtime gateway, engine selection and runtime loop."""
 
 import asyncio
+import base64
+import hashlib
 import inspect
 import json
 import time
@@ -54,7 +56,7 @@ from app.models.ai import (
 from app.models.base import Base
 from app.models.biz import BizAiTask, BizIssue
 from app.models.user import Role, User
-from app.services import ai_agent, ai_runtime
+from app.services import ai_agent, ai_runtime, ai_sandbox
 
 PROVIDER_SECRET = "sk-runtime-secret-123"
 MCP_PATH = "/api/v1/ai/internal/runtime/mcp"
@@ -72,6 +74,7 @@ ALLOWED_TOKEN_TOOLS = list(ai_agent.READONLY_TOOL_NAMES) + [
     "edit_file",
     "list_hosts",
     "host_monitor_status",
+    "execute",
 ]
 
 
@@ -172,7 +175,10 @@ def rt(tmp_path, monkeypatch):
     monkeypatch.setattr(ai_agent, "is_superuser", fake_is_superuser)
     monkeypatch.setattr(ai_agent, "get_user_permissions", fake_get_user_permissions)
     monkeypatch.setattr(ai_tools, "_audit", fake_audit)
-    for name in ("SC_ALLOW_QUERY", "SC_AI_AGENT_ENGINE", "SC_AI_RUNTIME_TOKEN", "SC_AI_RUNTIME_URL"):
+    for name in (
+        "SC_ALLOW_QUERY", "SC_AI_AGENT_ENGINE", "SC_AI_RUNTIME_TOKEN", "SC_AI_RUNTIME_URL",
+        "SC_AI_SANDBOX_URL", "SC_AI_SANDBOX_TOKEN",
+    ):
         monkeypatch.delenv(name, raising=False)
     return RuntimeTestEnv(engine, Session, user_id, conversation_id, provider_id, ctx, audit_calls)
 
@@ -739,7 +745,12 @@ def test_mcp_tools_list_only_effective_readonly_intersection(rt, client, monkeyp
     # query_readonly and tail_logs remain outside the runtime allowlist.
     rt.ctx.superuser = True
     listed, _ = names()
+    assert "execute" not in listed  # sandbox service not configured: do not advertise it
+    monkeypatch.setenv("SC_AI_SANDBOX_URL", "http://sandbox.invalid:8092")
+    monkeypatch.setenv("SC_AI_SANDBOX_TOKEN", "sandbox-test-token")
+    listed, _ = names()
     assert set(listed) == set(ai_agent.READONLY_TOOL_NAMES) | set(ai_tools.WRITE_TOOL_NAMES)
+    assert "execute" in listed
     assert set(ai_agent.HOST_TOOL_NAMES) <= set(listed)
     assert {"write_file", "edit_file"} <= set(listed)
     assert not ({"query_readonly", "tail_logs"} & set(listed))
@@ -1972,3 +1983,165 @@ def test_runtime_ask_user_question_skip_expire_and_cancel(rt, client, monkeypatc
     with rt.session() as db:
         assert db.get(AiQuestion, q3).status == "cancelled"
         assert db.get(AiQuestion, q1).status == "skipped"
+
+
+# --------------------------------------------------------------------------
+# Phase C2: approval-gated Python sandbox and private file artifacts
+# --------------------------------------------------------------------------
+
+
+def _sandbox_fake_payload(contents=("a,b\n1,2\n",), *, ok=True, exit_code=0, stdout="hello sandbox\n"):
+    outputs = []
+    for index, text in enumerate(contents):
+        raw = text.encode("utf-8")
+        name = "report-%d.csv" % (index + 1)
+        outputs.append({
+            "path": "outbox/" + name,
+            "name": name,
+            "sizeBytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "mimeType": "text/csv",
+            "dataBase64": base64.b64encode(raw).decode("ascii"),
+        })
+    return {
+        "ok": ok, "exitCode": exit_code, "timedOut": False, "durationMs": 17,
+        "stdout": stdout, "stderr": "", "stdoutTruncated": False, "stderrTruncated": False,
+        "inputs": ["uploads/input.csv"], "inputFiles": 1, "inputBytes": 20,
+        "outputs": outputs, "outputTotalBytes": sum(o["sizeBytes"] for o in outputs),
+        "skippedOutputs": [], "note": "",
+    }
+
+
+def test_execute_is_gated_by_sandbox_config_and_write_permissions(rt, monkeypatch):
+    user = SimpleNamespace(id=rt.user_id)
+    rt.ctx.superuser = True
+    assert "execute" not in ai_agent.agent_tool_names(None, user)
+    monkeypatch.setenv("SC_AI_SANDBOX_URL", "http://sandbox.invalid:8092")
+    assert "execute" not in ai_agent.agent_tool_names(None, user)  # token still missing
+    monkeypatch.setenv("SC_AI_SANDBOX_TOKEN", "sandbox-test-token")
+    assert "execute" in ai_agent.agent_tool_names(None, user)
+    rt.ctx.superuser = False
+    rt.ctx.permissions = ["report.tools.use"]
+    assert "execute" not in ai_agent.agent_tool_names(None, user)
+    rt.ctx.permissions = ["report.tools.use", "ai.chat.write"]
+    assert "execute" in ai_agent.agent_tool_names(None, user)
+    assert ai_tools.TOOL_MAP["execute"]["write"] is True
+    assert "execute" in ai_tools.WRITE_TOOL_NAMES
+
+
+def test_runtime_execute_requires_approval_stores_artifact_and_rollback(rt, client, monkeypatch):
+    monkeypatch.setenv("SC_AI_SANDBOX_URL", "http://sandbox.invalid:8092")
+    monkeypatch.setenv("SC_AI_SANDBOX_TOKEN", "sandbox-test-token")
+    rt.ctx.permissions = ["report.tools.use", "ai.chat.write", "ai.chat.approve"]
+    calls = []
+
+    def fake_call(code, timeout_seconds, run_id, user_id):
+        calls.append((code, timeout_seconds, run_id, user_id))
+        return _sandbox_fake_payload(("a,b\n1,2\n", "second,file\n3,4\n"))
+
+    monkeypatch.setattr(ai_sandbox, "_call_sandbox", fake_call)
+    run_id, token = _make_run(rt)
+    approval_id, response = _mcp_with_decision(
+        rt, client, token, run_id, "self_execute",
+        {"code": "import pandas as pd\nprint('sandbox')", "timeoutSeconds": 12}, "approved",
+    )
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["isError"] is False
+    payload = json.loads(result["content"][0]["text"])
+    assert payload["exitCode"] == 0
+    assert "targetType" not in payload and "after" not in payload
+    assert payload["stdout"].startswith("hello sandbox")
+    assert calls and calls[0][1] == 12 and calls[0][2] == run_id and calls[0][3] == rt.user_id
+    assert len(payload["artifacts"]) == 2
+    first = payload["artifacts"][0]
+    assert first["filename"] == "report-1.csv" and first["path"] == "outbox/report-1.csv"
+    assert first["sizeBytes"] == 8 and first["artifactId"] > 0
+    assert first["downloadUrl"].endswith("/ai/artifacts/%d/download" % first["artifactId"])
+    expected_ids = [a["artifactId"] for a in payload["artifacts"]]
+    with rt.session() as db:
+        approval = db.get(AiApproval, approval_id)
+        assert approval.status == "executed" and approval.tool_name == "execute"
+        assert approval.risk_level == "high" and "隔离沙箱" in approval.summary
+        action = db.query(AiWriteAction).filter(AiWriteAction.approval_id == approval_id).one()
+        assert action.target_type == "sandbox_execution" and action.undone is False
+        assert action.after_json["artifactId"] == expected_ids
+        artifacts = db.query(AiArtifact).order_by(AiArtifact.id.asc()).all()
+        assert len(artifacts) == 2 and artifacts[0].content.startswith(b"a,b")
+        assert db.query(AiDocumentUsage).count() == 2
+        step = db.query(AiRunStep).filter(AiRunStep.run_id == run_id).one()
+        assert step.name == "execute" and step.ok is True
+    from app.api.v1 import ai_control
+    from app.models.user import User as UserModel
+
+    with rt.session() as db:
+        user = db.get(UserModel, rt.user_id)
+        rolled = ai_control.rollback_approval(approval_id, db=db, current_user=user)
+        assert rolled.get("code") == 0
+        assert db.get(AiApproval, approval_id).status == "rolled_back"
+        assert db.query(AiWriteAction).filter(AiWriteAction.approval_id == approval_id).one().undone is True
+        assert db.query(AiArtifact).count() == 0
+        # quota ledger intentionally remains append-only after rollback
+        assert db.query(AiDocumentUsage).count() == 2
+
+
+def test_runtime_execute_rejected_never_calls_sandbox(rt, client, monkeypatch):
+    monkeypatch.setenv("SC_AI_SANDBOX_URL", "http://sandbox.invalid:8092")
+    monkeypatch.setenv("SC_AI_SANDBOX_TOKEN", "sandbox-test-token")
+    rt.ctx.permissions = ["report.tools.use", "ai.chat.write", "ai.chat.approve"]
+    calls = []
+
+    def fake_call(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("sandbox must not be called after rejection")
+
+    monkeypatch.setattr(ai_sandbox, "_call_sandbox", fake_call)
+    run_id, token = _make_run(rt)
+    approval_id, response = _mcp_with_decision(
+        rt, client, token, run_id, "execute", {"code": "print(123)"}, "rejected",
+    )
+    result = response.json()["result"]
+    assert result["isError"] is True and "用户已拒绝" in result["content"][0]["text"]
+    assert calls == []
+    with rt.session() as db:
+        assert db.get(AiApproval, approval_id).status == "rejected"
+        assert db.query(AiArtifact).count() == 0
+        assert db.query(AiDocumentUsage).count() == 0
+        assert db.query(AiWriteAction).count() == 0
+
+
+def test_sandbox_output_validation_and_artifact_quota(rt, monkeypatch):
+    raw = b"x,y\n1,2\n"
+    good = {
+        "path": "outbox/ok.csv", "name": "ok.csv", "sizeBytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(), "mimeType": "text/csv",
+        "dataBase64": base64.b64encode(raw).decode("ascii"),
+    }
+    decoded = ai_sandbox._decode_outputs([
+        good,
+        {**good, "path": "../escape.csv"},
+        {**good, "path": "/abs.csv"},
+        {**good, "sha256": "0" * 64},
+        {**good, "sizeBytes": len(raw) + 1},
+        {**good, "dataBase64": "not-base64!!!"},
+    ])
+    assert len(decoded) == 1 and decoded[0]["path"] == "outbox/ok.csv"
+
+    many = [dict(good, path="outbox/%d.csv" % i, name="%d.csv" % i) for i in range(4)]
+    decoded_many = ai_sandbox._decode_outputs(many)
+    assert len(decoded_many) == 4
+    with rt.session() as db:
+        artifacts, errors = ai_sandbox._store_outputs(db, rt.user_id, rt.conversation_id, 99991, decoded_many)
+        db.commit()
+        assert len(artifacts) == 3 and len(errors) == 1 and "3 个" in errors[0]
+        assert db.query(AiArtifact).count() == 3
+        assert db.query(AiDocumentUsage).count() == 3
+
+    from datetime import datetime as dt
+
+    with rt.session() as db:
+        for _ in range(40):
+            db.add(AiDocumentUsage(user_id=424242, size_bytes=1, create_time=dt.now()))
+        db.commit()
+        none_artifacts, quota_errors = ai_sandbox._store_outputs(db, 424242, None, 99992, decoded)
+        assert none_artifacts == [] and quota_errors and "24 小时 40 个" in quota_errors[0]
