@@ -2235,3 +2235,85 @@ def test_review_document_quota_ledger_survives_conversation_delete(env, monkeypa
             assert db.query(AiArtifact).filter(AiArtifact.user_id == env.ids.full).count() == 0
     finally:
         ai_documents.reset_run_context(token)
+
+
+def test_workspace_upload_list_quota_and_owner_isolation(env, tmp_path, monkeypatch):
+    """C1 工作区上传：只进本人目录、抓取式文件名清洗、白名单/容量/覆盖快照。"""
+    from app.services import ai_workspace_files as wf
+
+    ws = tmp_path / "workspace-upload-unit"
+    monkeypatch.setenv("SC_AI_WORKSPACE_ROOT", str(ws))
+    env.use("full")
+    empty = ok(env.get("/workspace/files"))
+    assert empty["items"] == [] and empty["total"] == 0 and empty["usageBytes"] == 0
+    assert empty["quotaBytes"] == wf.MAX_USER_BYTES
+
+    original = "姓名,分数\n张三,90\n".encode("utf-8")
+    uploaded = ok(env.post(
+        "/workspace/files",
+        files={"file": ("../../季度 数据.csv", original, "text/csv")},
+        data={"directory": "reports/2026"},
+    ))
+    assert uploaded["path"] == "reports/2026/季度 数据.csv"
+    assert uploaded["bytes"] == len(original) and uploaded["replaced"] is False
+    assert uploaded["sha256"] == wf._sha(original)
+    assert "message" in uploaded and uploaded["updatedAt"]
+    assert (ws / ("u%d" % env.ids.full) / "reports/2026/季度 数据.csv").read_bytes() == original
+    assert not (tmp_path / "季度 数据.csv").exists()
+
+    listed = ok(env.get("/workspace/files"))
+    assert listed["total"] == 1 and listed["items"][0]["path"] == uploaded["path"]
+    assert listed["items"][0]["name"] == "季度 数据.csv"
+    assert listed["items"][0]["bytes"] == len(original)
+    assert listed["usageBytes"] == len(original) and listed["truncated"] is False
+    assert "content" not in listed["items"][0]
+
+    # 其他用户看不到也改不了；目录穿越/扩展名/空文件/超量均拒绝。
+    env.use("other")
+    other_list = ok(env.get("/workspace/files"))
+    assert other_list["items"] == [] and other_list["total"] == 0
+    good = b"x,y\n1,2\n"
+    bad(env.post("/workspace/files",
+                 files={"file": ("note.txt", good, "text/plain")},
+                 data={"directory": "../u%d" % env.ids.full}), 4000)
+    bad(env.post("/workspace/files", files={"file": ("run.exe", b"MZ", "application/octet-stream")}), 4000)
+    bad(env.post("/workspace/files", files={"file": ("empty.txt", b"", "text/plain")}), 4000)
+    assert not (ws / ("u%d" % env.ids.full) / "run.exe").exists()
+    other_upload = ok(env.post("/workspace/files", files={"file": ("note.txt", good, "text/plain")}))
+    assert other_upload["path"] == "note.txt"
+    assert (ws / ("u%d" % env.ids.other) / "note.txt").read_bytes() == good
+
+    # 覆盖同名文件保留 .versions 快照；快照不暴露在列表里。
+    replacement = b"a,b\n3,4\n"
+    env.use("full")
+    overwritten = ok(env.post(
+        "/workspace/files",
+        files={"file": ("季度 数据.csv", replacement, "text/csv")},
+        data={"directory": "reports/2026"},
+    ))
+    assert overwritten["path"] == uploaded["path"] and overwritten["replaced"] is True
+    full_dir = ws / ("u%d" % env.ids.full) / "reports/2026"
+    assert (full_dir / "季度 数据.csv").read_bytes() == replacement
+    snapshots = list((ws / ("u%d" % env.ids.full) / ".versions").iterdir())
+    assert len(snapshots) == 1 and snapshots[0].read_bytes() == original
+    after_overwrite = ok(env.get("/workspace/files"))
+    assert after_overwrite["total"] == 1
+    assert ".versions" not in str(after_overwrite["items"])
+
+    # 总容量（含历史快照）与单文件上限都在落盘前拦截。
+    original_quota = wf.MAX_USER_BYTES
+    try:
+        wf.MAX_USER_BYTES = after_overwrite["usageBytes"] + 3
+        bad(env.post("/workspace/files", files={"file": ("quota.txt", b"1234", "text/plain")}), 4000)
+        assert not (ws / ("u%d" % env.ids.full) / "quota.txt").exists()
+    finally:
+        wf.MAX_USER_BYTES = original_quota
+    original_upload = wf.MAX_UPLOAD_BYTES
+    try:
+        wf.MAX_UPLOAD_BYTES = 5
+        bad(env.post("/workspace/files", files={"file": ("big.txt", b"123456", "text/plain")}), 4000)
+    finally:
+        wf.MAX_UPLOAD_BYTES = original_upload
+
+    # 上传后的文件可被服务层的 list_files 复用同名/内容摘要，无需记录路径以外数据。
+    assert wf._sha(replacement) == overwritten["sha256"]

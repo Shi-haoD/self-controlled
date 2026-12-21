@@ -23,6 +23,14 @@ MAX_GLOB_ITEMS = 200
 MAX_GREP_MATCHES = 100
 MAX_READ_LINES = 400
 VERSION_DIR = ".versions"
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_USER_BYTES = 100 * 1024 * 1024
+MAX_USER_FILES = 200
+UPLOAD_EXTENSIONS = frozenset({
+    ".txt", ".md", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml", ".log",
+    ".docx", ".xlsx", ".pptx", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".zip",
+})
+_UNSAFE_UPLOAD_NAME = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]')
 
 
 def _root_dir() -> Path:
@@ -129,6 +137,96 @@ def _atomic_write(path: Path, text_value: str) -> bytes:
         f.write(data)
     os.replace(tmp, path)
     return data
+
+
+def _atomic_write_binary(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex[:8])
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _updated_text(stamp: float) -> str:
+    return datetime.fromtimestamp(stamp).astimezone().isoformat(timespec="seconds")
+
+
+def _upload_name(raw: Any) -> str:
+    value = str(raw or "").replace("\\", "/").rsplit("/", 1)[-1]
+    value = _UNSAFE_UPLOAD_NAME.sub("_", value).strip(" .")
+    if not value:
+        raise ValueError("文件名不能为空")
+    stem, ext = os.path.splitext(value)
+    ext = ext.lower()
+    if ext not in UPLOAD_EXTENSIONS:
+        raise ValueError("不支持的文件类型，支持文本、表格、Office/PDF、常见图片与 ZIP")
+    stem = stem.strip(" .")[:80].rstrip(" .") or "file"
+    return stem + ext
+
+
+def _workspace_used_bytes(root: Path) -> int:
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for filename in filenames:
+            try:
+                total += (Path(dirpath) / filename).stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def list_files(db: Any, user: Any, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    args = args or {}
+    limit = _paging(args, "limit", MAX_LS_ITEMS, 1, MAX_LS_ITEMS)
+    root = _user_root(user.id)
+    rows: List[Tuple[float, Dict[str, Any]]] = []
+    for p in _iter_files(user.id, root):
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        rel = _rel(user.id, p)
+        rows.append((st.st_mtime, {"path": rel, "name": p.name, "bytes": int(st.st_size),
+                                   "updatedAt": _updated_text(st.st_mtime)}))
+    rows.sort(key=lambda row: (-row[0], row[1]["path"]))
+    items = [row[1] for row in rows[:limit]]
+    return {"items": items, "total": len(rows), "usageBytes": _workspace_used_bytes(root),
+            "quotaBytes": MAX_USER_BYTES, "limit": limit, "truncated": len(rows) > len(items)}
+
+
+def upload_file(db: Any, user: Any, *, filename: Any, data: bytes, directory: Any = "") -> Dict[str, Any]:
+    """保存用户通过对话框上传的文件到自己的私有工作区（不走模型审批）。"""
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise ValueError("文件为空")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise ValueError("文件过大，单个文件上限 %d MiB" % (MAX_UPLOAD_BYTES // (1024 * 1024)))
+    name = _upload_name(filename)
+    root, folder, folder_rel = _resolve(user.id, directory or "", allow_dot=True)
+    if folder.exists() and not folder.is_dir():
+        raise ValueError("上传目录不是文件夹")
+    folder.mkdir(parents=True, exist_ok=True)
+    root, target, rel = _resolve(user.id, name if folder_rel == "." else folder_rel + "/" + name)
+    if target.exists() and not target.is_file():
+        raise ValueError("同名目标不是普通文件")
+    before = target.read_bytes() if target.exists() else None
+    delta = len(data) - (len(before) if before is not None else 0)
+    if _workspace_used_bytes(root) + delta > MAX_USER_BYTES:
+        raise ValueError("私有工作区容量不足（总上限 %d MiB）" % (MAX_USER_BYTES // (1024 * 1024)))
+    if before is None and len(_iter_files(user.id, root)) >= MAX_USER_FILES:
+        raise ValueError("私有工作区文件数量已达上限 %d 个" % MAX_USER_FILES)
+    if before is not None:
+        _save_version(root, target)
+    _atomic_write_binary(target, bytes(data))
+    return {"path": rel, "name": target.name, "bytes": len(data), "sha256": _sha(bytes(data)),
+            "updatedAt": _updated_text(target.stat().st_mtime), "replaced": before is not None,
+            "message": "已上传到当前用户的私有工作区（仅自己可见）"}
 
 
 def _save_version(root: Path, path: Path) -> str:

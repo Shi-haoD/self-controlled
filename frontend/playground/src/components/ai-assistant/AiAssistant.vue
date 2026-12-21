@@ -16,6 +16,7 @@ import {
   type AiExpertSummary,
   type AiMessageStep,
   type AiPublicProvider,
+  type AiWorkspaceFile,
 } from '#/api/ai';
 import {
   aiPlatformApi,
@@ -114,6 +115,47 @@ const otherOverlayOpen = ref(false);
 const showBackToBottom = ref(false);
 const autoFollow = ref(true);
 const toolsEnabled = ref(readToolsPreference());
+interface WorkspaceFileRef {
+  path: string;
+  name: string;
+}
+interface WorkspaceFileUsage {
+  usageBytes: number;
+  quotaBytes: number;
+  total: number;
+  limit: number;
+  truncated: boolean;
+}
+const WORKSPACE_FILE_ACCEPT =
+  '.txt,.md,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.log,.docx,.xlsx,.pptx,.pdf,.png,.jpg,.jpeg,.webp,.gif,.zip';
+const WORKSPACE_FILE_TYPES = WORKSPACE_FILE_ACCEPT.split(',').map((ext) =>
+  ext.slice(1),
+);
+const WORKSPACE_FILE_EXTENSIONS = new Set(
+  WORKSPACE_FILE_ACCEPT.split(',').map((ext) => ext.slice(1)),
+);
+const WORKSPACE_FILE_MAX_BYTES = 10 * 1024 * 1024;
+const WORKSPACE_FILES_LIMIT = 200;
+// 仅保存在当前组件实例内存中（ref），不落 localStorage；文件属于当前对话的下一次输入。
+const selectedWorkspaceFiles = ref<WorkspaceFileRef[]>([]);
+const workspaceFileDialogOpen = ref(false);
+const workspaceFileDraft = ref<WorkspaceFileRef[]>([]);
+const workspaceFileItems = ref<AiWorkspaceFile[]>([]);
+const workspaceFileUsage = ref<WorkspaceFileUsage | null>(null);
+const workspaceFileLoading = ref(false);
+const workspaceFileLoadError = ref('');
+const workspaceFileQuery = ref('');
+const workspaceFileUploading = ref(false);
+const workspaceFileUploadError = ref('');
+const workspaceFileInputRef = ref<HTMLInputElement>();
+let workspaceFilesLoadSeq = 0;
+const filteredWorkspaceFiles = computed(() => {
+  const query = workspaceFileQuery.value.trim().toLowerCase();
+  if (!query) return workspaceFileItems.value;
+  return workspaceFileItems.value.filter((file) =>
+    file.path.toLowerCase().includes(query),
+  );
+});
 const closedStepGroups = ref<Set<number>>(new Set());
 const skillId = ref<null | number>(null);
 const skills = ref<AiSkill[]>([]);
@@ -254,6 +296,14 @@ watch(toolsEnabled, (value) => {
     expertId.value = null;
     expertModeNotice.value = EXPERT_OFF_NOTE;
     ElMessage.warning(EXPERT_OFF_NOTE);
+  }
+  if (selectedWorkspaceFiles.value.length > 0 || workspaceFileDialogOpen.value) {
+    if (selectedWorkspaceFiles.value.length > 0) {
+      ElMessage.warning(
+        '已关闭 Agent 工具，工作区文件引用已取消；请重新开启 Agent 工具后再上传或引用。',
+      );
+    }
+    resetWorkspaceFileSelection();
   }
 });
 
@@ -1558,6 +1608,7 @@ function newConversation() {
   autoFollow.value = true;
   showBackToBottom.value = false;
   expertModeNotice.value = '';
+  resetWorkspaceFileSelection();
   ensureExpertModeConsistent();
   nextTick(() => {
     resizeInput();
@@ -1581,6 +1632,8 @@ async function selectConversation(c: AiConversation) {
       (d as unknown as { questions?: unknown }).questions,
     );
     conversationId.value = c.id;
+    // 文件引用只属于原对话的输入，切到别的会话后不再沿用。
+    resetWorkspaceFileSelection();
     const restored: ChatMsg[] = (d.messages || [])
       .filter((m) => m.role === 'user' || m.role === 'assistant')
       .map((m) => {
@@ -1647,6 +1700,164 @@ async function removeConversation(c: AiConversation) {
   }
 }
 
+/**
+ * 释放工作区文件引用（仅内存 ref）：新建 / 切换对话、关闭 Agent 工具后都不再沿用。
+ */
+function resetWorkspaceFileSelection() {
+  workspaceFilesLoadSeq += 1;
+  workspaceFileLoading.value = false;
+  selectedWorkspaceFiles.value = [];
+  workspaceFileDraft.value = [];
+  workspaceFileDialogOpen.value = false;
+  workspaceFileUploadError.value = '';
+  workspaceFileLoadError.value = '';
+}
+
+/**
+ * 引用文件的说明只追加一次，用户消息气泡与 /ai/chat/stream 的 content 共用同一结果。
+ */
+function appendWorkspaceFilesToContent(text: string, files: WorkspaceFileRef[]) {
+  if (!files.length) return text;
+  const lines = files.map((file) => '- ' + file.path).join('\n');
+  return (
+    text +
+    '\n\n[工作区文件]\n请使用 read_file 等工具读取以下私有工作区文件：\n' +
+    lines
+  );
+}
+
+async function loadWorkspaceFiles() {
+  const seq = ++workspaceFilesLoadSeq;
+  workspaceFileLoading.value = true;
+  workspaceFileLoadError.value = '';
+  try {
+    const data = await aiApi.listWorkspaceFiles({ limit: WORKSPACE_FILES_LIMIT });
+    if (seq !== workspaceFilesLoadSeq) return;
+    workspaceFileItems.value = Array.isArray(data?.items) ? data.items : [];
+    workspaceFileUsage.value = {
+      usageBytes: Number(data?.usageBytes) || 0,
+      quotaBytes: Number(data?.quotaBytes) || 0,
+      total: Number(data?.total) || workspaceFileItems.value.length,
+      limit: Number(data?.limit) || WORKSPACE_FILES_LIMIT,
+      truncated: Boolean(data?.truncated),
+    };
+  } catch (e: unknown) {
+    if (seq !== workspaceFilesLoadSeq) return;
+    workspaceFileLoadError.value = errorMessage(e, '工作区文件加载失败');
+  } finally {
+    if (seq === workspaceFilesLoadSeq) workspaceFileLoading.value = false;
+  }
+}
+
+function openWorkspaceFileDialog() {
+  if (!toolsEnabled.value) {
+    ElMessage.warning('开启 Agent 工具后才能上传或引用工作区文件。');
+    return;
+  }
+  // 弹窗内编辑的是草稿：取消 / 关闭不改变已确认的引用，确认后才写回。
+  workspaceFileDraft.value = selectedWorkspaceFiles.value.map((file) => ({ ...file }));
+  workspaceFileQuery.value = '';
+  workspaceFileUploadError.value = '';
+  workspaceFileDialogOpen.value = true;
+  void loadWorkspaceFiles();
+}
+
+function onWorkspaceFileDialogClosed() {
+  workspaceFileUploadError.value = '';
+  workspaceFileDraft.value = [];
+}
+
+function isWorkspaceFileDraftSelected(path: string) {
+  return workspaceFileDraft.value.some((file) => file.path === path);
+}
+
+function toggleWorkspaceFileDraft(file: AiWorkspaceFile) {
+  const index = workspaceFileDraft.value.findIndex(
+    (item) => item.path === file.path,
+  );
+  if (index >= 0) workspaceFileDraft.value.splice(index, 1);
+  else workspaceFileDraft.value.push({ path: file.path, name: file.name });
+}
+
+function confirmWorkspaceFileSelection() {
+  selectedWorkspaceFiles.value = workspaceFileDraft.value.map((file) => ({
+    ...file,
+  }));
+  workspaceFileDialogOpen.value = false;
+}
+
+function removeSelectedWorkspaceFile(path: string) {
+  selectedWorkspaceFiles.value = selectedWorkspaceFiles.value.filter(
+    (file) => file.path !== path,
+  );
+}
+
+function onWorkspaceFileUploadClick() {
+  if (workspaceFileUploading.value) return;
+  workspaceFileInputRef.value?.click();
+}
+
+async function onWorkspaceFileInputChange(event: Event) {
+  const inputEl = event.target as HTMLInputElement | null;
+  const file = inputEl?.files?.[0] || null;
+  // 立刻清空 value，允许再次选择同名文件。
+  if (inputEl) inputEl.value = '';
+  if (!file || workspaceFileUploading.value) return;
+  workspaceFileUploadError.value = '';
+  const name = file.name || '文件';
+  const dot = name.lastIndexOf('.');
+  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : '';
+  if (!WORKSPACE_FILE_EXTENSIONS.has(ext)) {
+    workspaceFileUploadError.value =
+      '不支持的文件类型「' +
+      (ext ? '.' + ext : '无扩展名') +
+      '」，支持：' +
+      WORKSPACE_FILE_TYPES.join('、') +
+      '。';
+    return;
+  }
+  if (file.size > WORKSPACE_FILE_MAX_BYTES) {
+    workspaceFileUploadError.value =
+      '文件「' +
+      name +
+      '」为 ' +
+      fmtBytes(file.size) +
+      '，超过单个文件 10 MiB 上限，请压缩或拆分后重试。';
+    return;
+  }
+  workspaceFileUploading.value = true;
+  try {
+    const saved = await aiApi.uploadWorkspaceFile(file);
+    ElMessage.success(
+      saved.replaced ? '已覆盖同名文件：' + saved.path : '已上传：' + saved.path,
+    );
+    await loadWorkspaceFiles();
+    const uploaded: AiWorkspaceFile = {
+      path: saved.path,
+      name: saved.name || saved.path,
+      bytes: Number(saved.bytes) || file.size,
+      updatedAt: saved.updatedAt || '',
+    };
+    // 即使刷新列表失败，也把刚上传的文件并入列表（同路径替换），保证可勾选。
+    workspaceFileItems.value = [
+      uploaded,
+      ...workspaceFileItems.value.filter((item) => item.path !== uploaded.path),
+    ];
+    const query = workspaceFileQuery.value.trim().toLowerCase();
+    if (query && !uploaded.path.toLowerCase().includes(query)) {
+      workspaceFileQuery.value = '';
+    }
+    if (!workspaceFileDialogOpen.value) return;
+    if (!isWorkspaceFileDraftSelected(uploaded.path)) {
+      workspaceFileDraft.value.push({ path: uploaded.path, name: uploaded.name });
+    }
+  } catch (e: unknown) {
+    workspaceFileUploadError.value = errorMessage(e, '上传失败，请稍后重试');
+  } finally {
+    workspaceFileUploading.value = false;
+  }
+}
+
 function selectedPayload(): Record<string, any> {
   const key = modelKey.value;
   if (!key) return {};
@@ -1676,6 +1887,14 @@ async function send() {
     );
     return;
   }
+  // 文件引用只在 Agent 模式下可用；关闭工具时 watch 已清空，这里再兜底一次。
+  if (mode === 'chat' && selectedWorkspaceFiles.value.length > 0) {
+    resetWorkspaceFileSelection();
+    ElMessage.warning(
+      '工作区文件仅在 Agent 模式下可引用，本次未发送；请重新开启 Agent 工具后再试。',
+    );
+    return;
+  }
   expertModeNotice.value = '';
   const expertForRun = mode === 'agent' ? expertId.value : null;
   const expertSummaryForRun =
@@ -1692,7 +1911,12 @@ async function send() {
     .slice(-20)
     .map((m) => ({ role: m.role, content: m.content }));
 
-  messages.value.push({ role: 'user', content: text });
+  // 本次发送引用工作区文件：气泡与 /ai/chat/stream 的 content 使用同一份 sendText。
+  const workspaceFilesForRun = selectedWorkspaceFiles.value.map((file) => ({
+    ...file,
+  }));
+  const sendText = appendWorkspaceFilesToContent(text, workspaceFilesForRun);
+  messages.value.push({ role: 'user', content: sendText });
   const aIdx = messages.value.length;
   messages.value.push({
     role: 'assistant',
@@ -1713,7 +1937,7 @@ async function send() {
 
   try {
     const payload: Record<string, any> = {
-      content: text,
+      content: sendText,
       history,
       ...selectedPayload(),
       mode,
@@ -1772,6 +1996,17 @@ async function send() {
       );
     }
     if (!resp.body) throw new Error('当前浏览器不支持流式响应');
+
+    // 请求已被服务端接受：清空随本次请求发送的引用（生成期间新选的文件保留）。
+    if (workspaceFilesForRun.length > 0) {
+      const sentPaths = new Set(workspaceFilesForRun.map((file) => file.path));
+      selectedWorkspaceFiles.value = selectedWorkspaceFiles.value.filter(
+        (file) => !sentPaths.has(file.path),
+      );
+      workspaceFileDraft.value = workspaceFileDraft.value.filter(
+        (file) => !sentPaths.has(file.path),
+      );
+    }
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder('utf-8');
@@ -2275,7 +2510,12 @@ function hasOtherElementPlusOverlay() {
   if (typeof document === 'undefined') return false;
   const nodes = document.querySelectorAll<HTMLElement>(OTHER_OVERLAY_SELECTOR);
   for (const el of nodes) {
-    if (el.closest('.sc-ai-assist-modal, .sc-ai-assist-dialog')) continue;
+    if (
+      el.closest(
+        '.sc-ai-assist-modal, .sc-ai-assist-dialog, .sc-ai-file-modal, .sc-ai-file-dialog',
+      )
+    )
+      continue;
     if (isVisibleInPage(el)) return true;
   }
   return false;
@@ -2389,6 +2629,8 @@ async function handlePendingExpertRequest() {
 watch(open, async (visible) => {
   if (!visible) {
     mobileHistoryOpen.value = false;
+    // 主对话关闭时一并关闭文件弹窗，避免留下孤立的 overlay。
+    workspaceFileDialogOpen.value = false;
     return;
   }
   await loadDialogData();
@@ -2428,6 +2670,7 @@ onBeforeUnmount(() => {
   assistantStore.setGenerating(false);
   assistantStore.clearExpertRequest();
   open.value = false;
+  workspaceFileDialogOpen.value = false;
   abortCtrl.value?.abort();
   stopOverlayObserver();
   mobileQuery?.removeEventListener('change', handleMobileQueryChange);
@@ -2463,6 +2706,7 @@ onBeforeUnmount(() => {
       draggable
       append-to-body
       :close-on-click-modal="false"
+      :close-on-press-escape="!workspaceFileDialogOpen"
       @opened="onDialogOpened"
     >
       <template #header>
@@ -3346,6 +3590,104 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
+          <!-- 工作区文件：composer 上方的引用入口与已选 chips（仅当前输入使用） -->
+          <div class="sc-ai-workspace-bar">
+            <div class="sc-ai-workspace-bar-head">
+              <button
+                class="sc-ai-workspace-trigger"
+                type="button"
+                :disabled="!toolsEnabled"
+                :title="
+                  toolsEnabled
+                    ? '选择或上传工作区文件'
+                    : '开启 Agent 工具后才能上传或引用工作区文件'
+                "
+                aria-label="打开工作区文件选择与上传"
+                aria-haspopup="dialog"
+                :aria-describedby="
+                  toolsEnabled ? undefined : 'sc-ai-workspace-disabled-hint'
+                "
+                @click="openWorkspaceFileDialog"
+              >
+                <svg
+                  class="sc-ai-workspace-icon"
+                  viewBox="0 0 24 24"
+                  width="15"
+                  height="15"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  focusable="false"
+                >
+                  <path
+                    d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l8.49-8.49a3.5 3.5 0 0 1 4.95 4.95l-8.49 8.49a1.5 1.5 0 0 1-2.12-2.12l7.78-7.78"
+                  />
+                </svg>
+                <span>工作区文件</span>
+                <span
+                  v-if="selectedWorkspaceFiles.length > 0"
+                  class="sc-ai-workspace-count"
+                  aria-hidden="true"
+                >
+                  {{ selectedWorkspaceFiles.length }}
+                </span>
+              </button>
+              <span
+                v-if="!toolsEnabled"
+                id="sc-ai-workspace-disabled-hint"
+                class="sc-ai-workspace-disabled"
+              >
+                开启 Agent 工具后可上传或引用工作区文件
+              </span>
+              <span
+                v-else-if="selectedWorkspaceFiles.length > 0"
+                class="sc-ai-workspace-tip"
+              >
+                仅用于当前对话的本次输入，发送后自动清空引用。
+              </span>
+            </div>
+            <ul
+              v-if="selectedWorkspaceFiles.length > 0"
+              class="sc-ai-workspace-chips"
+              aria-label="已引用的工作区文件"
+            >
+              <li
+                v-for="file in selectedWorkspaceFiles"
+                :key="file.path"
+                class="sc-ai-workspace-chip"
+              >
+                <span class="sc-ai-workspace-chip-text">
+                  <span class="sc-ai-workspace-chip-name">{{ file.name }}</span>
+                  <span class="sc-ai-workspace-chip-path">{{ file.path }}</span>
+                </span>
+                <button
+                  class="sc-ai-workspace-chip-remove"
+                  type="button"
+                  :aria-label="'移除工作区文件 ' + file.path"
+                  :title="'移除 ' + file.path"
+                  @click="removeSelectedWorkspaceFile(file.path)"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    width="12"
+                    height="12"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    aria-hidden="true"
+                    focusable="false"
+                  >
+                    <path d="M6 6l12 12M18 6L6 18" />
+                  </svg>
+                </button>
+              </li>
+            </ul>
+          </div>
+
           <div class="sc-ai-composer">
             <textarea
               ref="inputRef"
@@ -3378,6 +3720,204 @@ onBeforeUnmount(() => {
         </section>
       </div>
     </el-dialog>
+
+    <el-dialog
+      v-model="workspaceFileDialogOpen"
+      class="sc-ai-file-dialog"
+      modal-class="sc-ai-file-modal"
+      width="min(640px, calc(100vw - 32px))"
+      title="工作区文件"
+      append-to-body
+      align-center
+      :close-on-click-modal="false"
+      @closed="onWorkspaceFileDialogClosed"
+    >
+      <div class="sc-ai-workspace-dialog">
+        <p class="sc-ai-workspace-dialog-desc">
+          上传或选择当前账号私有工作区中的文件。确认引用后，文件路径会随下一条消息发送，AI 通过 Agent 工具读取内容。
+        </p>
+        <p v-if="!toolsEnabled" class="sc-ai-workspace-alert" role="status">
+          Agent 工具已关闭，无法上传或引用工作区文件；请开启后再试。
+        </p>
+
+        <div class="sc-ai-workspace-upload">
+          <input
+            ref="workspaceFileInputRef"
+            class="sc-ai-workspace-file-input"
+            type="file"
+            tabindex="-1"
+            aria-hidden="true"
+            :accept="WORKSPACE_FILE_ACCEPT"
+            @change="onWorkspaceFileInputChange"
+          />
+          <button
+            type="button"
+            class="sc-ai-workspace-upload-btn"
+            :disabled="workspaceFileUploading || !toolsEnabled"
+            :aria-busy="workspaceFileUploading"
+            aria-label="上传文件到工作区"
+            @click="onWorkspaceFileUploadClick"
+          >
+            <span
+              v-if="workspaceFileUploading"
+              class="sc-ai-workspace-spinner"
+              aria-hidden="true"
+            ></span>
+            {{ workspaceFileUploading ? '上传中…' : '上传文件' }}
+          </button>
+          <span class="sc-ai-workspace-upload-note">
+            单个文件，最大 10 MiB；支持 txt、md、pdf、docx、xlsx、png、zip 等格式（上传到工作区根目录）。
+          </span>
+        </div>
+        <p
+          v-if="workspaceFileUploadError"
+          class="sc-ai-workspace-alert"
+          role="alert"
+        >
+          {{ workspaceFileUploadError }}
+        </p>
+
+        <div class="sc-ai-workspace-meta">
+          <span v-if="workspaceFileUsage" class="sc-ai-workspace-quota">
+            存储用量：{{ fmtBytes(workspaceFileUsage.usageBytes) }} /
+            {{ fmtBytes(workspaceFileUsage.quotaBytes) }}
+          </span>
+          <span v-else class="sc-ai-workspace-quota">存储用量：—</span>
+          <span class="sc-ai-workspace-draft-count">
+            已勾选 {{ workspaceFileDraft.length }} 个
+          </span>
+        </div>
+        <input
+          v-model="workspaceFileQuery"
+          class="sc-ai-workspace-search"
+          type="search"
+          aria-label="按路径搜索工作区文件"
+          placeholder="按路径搜索，例如 notes/"
+        />
+
+        <div class="sc-ai-workspace-list-wrap">
+          <p
+            v-if="workspaceFileLoading && workspaceFileItems.length === 0"
+            class="sc-ai-workspace-state"
+            role="status"
+          >
+            <span class="sc-ai-workspace-spinner" aria-hidden="true"></span>
+            正在加载工作区文件…
+          </p>
+          <div
+            v-else-if="workspaceFileLoadError && workspaceFileItems.length === 0"
+            class="sc-ai-workspace-state sc-ai-workspace-error"
+            role="alert"
+          >
+            <p>{{ workspaceFileLoadError }}</p>
+            <button
+              type="button"
+              class="sc-ai-workspace-btn"
+              :disabled="workspaceFileLoading"
+              @click="loadWorkspaceFiles"
+            >
+              {{ workspaceFileLoading ? '重试中…' : '重试' }}
+            </button>
+          </div>
+          <p
+            v-else-if="workspaceFileItems.length === 0"
+            class="sc-ai-workspace-state"
+          >
+            工作区暂无文件，可先上传一个。
+          </p>
+          <template v-else>
+            <div
+              v-if="workspaceFileLoadError"
+              class="sc-ai-workspace-inline-error"
+              role="alert"
+            >
+              <span>{{ workspaceFileLoadError }}</span>
+              <button
+                type="button"
+                class="sc-ai-workspace-btn"
+                :disabled="workspaceFileLoading"
+                @click="loadWorkspaceFiles"
+              >
+                {{ workspaceFileLoading ? '重试中…' : '重试' }}
+              </button>
+            </div>
+            <p
+              v-if="workspaceFileLoading"
+              class="sc-ai-workspace-status"
+              role="status"
+            >
+              <span class="sc-ai-workspace-spinner" aria-hidden="true"></span>
+              正在刷新工作区文件…
+            </p>
+            <ul
+              v-if="filteredWorkspaceFiles.length > 0"
+              class="sc-ai-workspace-list"
+              aria-label="工作区文件列表"
+            >
+              <li v-for="file in filteredWorkspaceFiles" :key="file.path">
+                <label
+                  class="sc-ai-workspace-row"
+                  :class="{
+                    'is-selected': isWorkspaceFileDraftSelected(file.path)
+                  }"
+                >
+                  <input
+                    class="sc-ai-workspace-check"
+                    type="checkbox"
+                    :checked="isWorkspaceFileDraftSelected(file.path)"
+                    :aria-label="'选择文件 ' + file.path"
+                    @change="toggleWorkspaceFileDraft(file)"
+                  />
+                  <span class="sc-ai-workspace-row-main">
+                    <span class="sc-ai-workspace-row-path">{{ file.path }}</span>
+                    <span class="sc-ai-workspace-row-meta">
+                      <span>{{ fmtBytes(file.bytes) }}</span>
+                      <span aria-hidden="true">·</span>
+                      <span :title="file.updatedAt">
+                        更新于 {{ fmtTime(file.updatedAt) }}
+                      </span>
+                    </span>
+                  </span>
+                </label>
+              </li>
+            </ul>
+            <p v-else class="sc-ai-workspace-state">
+              没有匹配「{{ workspaceFileQuery.trim() }}」的文件。
+            </p>
+            <p
+              v-if="workspaceFileUsage?.truncated"
+              class="sc-ai-workspace-truncated"
+            >
+              共 {{ workspaceFileUsage.total }} 个文件，当前仅加载前 {{ workspaceFileItems.length }} 个；可输入路径筛选已加载文件。
+            </p>
+          </template>
+        </div>
+      </div>
+      <template #footer>
+        <div class="sc-ai-workspace-footer">
+          <span class="sc-ai-workspace-footer-count">
+            已选 {{ workspaceFileDraft.length }} 个文件
+          </span>
+          <div class="sc-ai-workspace-footer-actions">
+            <button
+              type="button"
+              class="sc-ai-workspace-btn"
+              @click="workspaceFileDialogOpen = false"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="sc-ai-workspace-btn is-primary"
+              :disabled="workspaceFileUploading || !toolsEnabled"
+              @click="confirmWorkspaceFileSelection"
+            >
+              引用所选文件 ({{ workspaceFileDraft.length }})
+            </button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -3389,6 +3929,8 @@ onBeforeUnmount(() => {
 
 .sc-ai-fab,
 .sc-ai-assist-modal,
+.sc-ai-file-modal,
+.sc-ai-file-dialog,
 .sc-ai-assist-popper {
   --sc-ai-bg: var(--el-bg-color);
   --sc-ai-panel: var(--el-fill-color-lighter);
@@ -3447,6 +3989,8 @@ onBeforeUnmount(() => {
 /* playground 没有加载 Element Plus dark css-vars，因此按项目的 html.dark 约定覆写局部 token。 */
 html.dark .sc-ai-fab,
 html.dark .sc-ai-assist-modal,
+html.dark .sc-ai-file-modal,
+html.dark .sc-ai-file-dialog,
 html.dark .sc-ai-assist-popper {
   --sc-ai-bg: hsl(var(--popover));
   --sc-ai-panel: hsl(var(--accent-lighter));
@@ -5901,10 +6445,586 @@ html.dark .sc-ai-assist-popper {
   }
 }
 
+/* 工作区文件入口、chips 与文件选择弹窗（沿用主题 token，随深浅主题切换）。 */
+.sc-ai-file-modal :where(button, input, [tabindex]:not([tabindex='-1'])):focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
+}
+
+.sc-ai-file-modal :where(button:disabled, [aria-disabled='true']) {
+  cursor: not-allowed;
+}
+
+.sc-ai-workspace-bar {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 16px 0;
+  background: var(--sc-ai-bg);
+}
+
+.sc-ai-workspace-bar-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: center;
+  min-width: 0;
+}
+
+.sc-ai-workspace-trigger {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  height: 28px;
+  padding: 0 9px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--sc-ai-text-2);
+  cursor: pointer;
+  background: var(--sc-ai-soft);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 8px;
+  transition:
+    border-color 0.14s ease,
+    color 0.14s ease,
+    background 0.14s ease;
+}
+
+.sc-ai-workspace-trigger:hover:not(:disabled) {
+  color: var(--sc-ai-text);
+  border-color: var(--sc-ai-primary);
+}
+
+.sc-ai-workspace-trigger:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.sc-ai-workspace-icon {
+  flex: 0 0 auto;
+}
+
+.sc-ai-workspace-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--sc-ai-primary);
+  background: var(--sc-ai-primary-soft);
+  border-radius: 999px;
+}
+
+.sc-ai-workspace-disabled {
+  padding: 3px 7px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-warning-soft);
+  border-radius: 6px;
+}
+
+.sc-ai-workspace-tip {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-workspace-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.sc-ai-workspace-chip {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 4px 4px 9px;
+  background: var(--sc-ai-primary-soft);
+  border: 1px solid
+    color-mix(in srgb, var(--sc-ai-primary) 24%, var(--sc-ai-border));
+  border-radius: 9px;
+}
+
+.sc-ai-workspace-chip-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.sc-ai-workspace-chip-name {
+  max-width: 240px;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--sc-ai-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-ai-workspace-chip-path {
+  max-width: 240px;
+  overflow: hidden;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--sc-ai-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-ai-workspace-chip-remove {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  color: var(--sc-ai-text-muted);
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+}
+
+.sc-ai-workspace-chip-remove:hover {
+  color: var(--sc-ai-danger-ink);
+  background: var(--sc-ai-danger-soft);
+}
+
+.sc-ai-workspace-chip-remove:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 1px;
+}
+
+.sc-ai-file-modal .el-dialog {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: min(640px, calc(100vw - 32px)) !important;
+  max-width: calc(100vw - 32px) !important;
+  max-height: min(760px, calc(100vh - 32px));
+  padding: 0;
+  overflow: hidden;
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border);
+  border-radius: var(--sc-ai-radius);
+  box-shadow: var(--sc-ai-shadow-dialog);
+}
+
+.sc-ai-file-modal .el-dialog__header {
+  flex: 0 0 auto;
+  padding: 16px 20px 12px;
+  margin: 0;
+  border-bottom: 1px solid var(--sc-ai-border);
+}
+
+.sc-ai-file-modal .el-dialog__title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--sc-ai-text);
+}
+
+.sc-ai-file-modal .el-dialog__headerbtn {
+  top: 12px;
+  right: 12px;
+  width: 32px;
+  height: 32px;
+  background: transparent;
+  border-radius: 8px;
+  transition: background 0.15s ease;
+}
+
+.sc-ai-file-modal .el-dialog__headerbtn:hover {
+  background: var(--sc-ai-soft);
+}
+
+.sc-ai-file-modal .el-dialog__headerbtn .el-dialog__close {
+  font-size: 18px;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-file-modal .el-dialog__headerbtn:hover .el-dialog__close {
+  color: var(--sc-ai-text);
+}
+
+.sc-ai-file-modal .el-dialog__headerbtn:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
+}
+
+.sc-ai-file-modal .el-dialog__body {
+  flex: 1;
+  min-height: 0;
+  padding: 14px 20px;
+  overflow-y: auto;
+  color: var(--sc-ai-text);
+}
+
+.sc-ai-file-modal .el-dialog__footer {
+  flex: 0 0 auto;
+  padding: 12px 20px 14px;
+  background: var(--sc-ai-bg);
+  border-top: 1px solid var(--sc-ai-border);
+}
+
+.sc-ai-workspace-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+}
+
+.sc-ai-workspace-dialog-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--sc-ai-text-2);
+}
+
+.sc-ai-workspace-upload {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-items: center;
+}
+
+.sc-ai-workspace-file-input {
+  display: none;
+}
+
+.sc-ai-workspace-upload-btn,
+.sc-ai-workspace-btn {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 12px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--sc-ai-text);
+  cursor: pointer;
+  background: var(--sc-ai-soft);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 8px;
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+
+.sc-ai-workspace-upload-btn:hover:not(:disabled),
+.sc-ai-workspace-btn:hover:not(:disabled) {
+  background: var(--sc-ai-primary-soft);
+  border-color: var(--sc-ai-primary);
+}
+
+.sc-ai-workspace-upload-btn:disabled,
+.sc-ai-workspace-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.sc-ai-workspace-btn.is-primary {
+  color: var(--sc-ai-on-primary);
+  background: var(--sc-ai-primary);
+  border-color: transparent;
+}
+
+.sc-ai-workspace-btn.is-primary:hover:not(:disabled) {
+  background: var(--sc-ai-primary);
+  border-color: transparent;
+  filter: brightness(1.04);
+}
+
+.sc-ai-workspace-upload-note {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-workspace-spinner {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: sc-ai-workspace-spin 0.8s linear infinite;
+}
+
+@keyframes sc-ai-workspace-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.sc-ai-workspace-alert,
+.sc-ai-workspace-inline-error {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-items: center;
+  padding: 7px 10px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--sc-ai-danger-ink);
+  overflow-wrap: anywhere;
+  background: var(--sc-ai-danger-soft);
+  border: 1px solid
+    color-mix(in srgb, var(--sc-ai-danger) 30%, var(--sc-ai-border));
+  border-radius: 8px;
+}
+
+.sc-ai-workspace-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-2);
+}
+
+.sc-ai-workspace-draft-count {
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-workspace-search {
+  box-sizing: border-box;
+  width: 100%;
+  height: 34px;
+  padding: 0 11px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--sc-ai-text);
+  outline: none;
+  background: var(--sc-ai-soft);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 8px;
+  transition:
+    border-color 0.14s ease,
+    box-shadow 0.14s ease,
+    background 0.14s ease;
+}
+
+.sc-ai-workspace-search::placeholder {
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-workspace-search:focus {
+  background: var(--sc-ai-bg);
+  border-color: var(--sc-ai-primary);
+  box-shadow: 0 0 0 3px
+    color-mix(in srgb, var(--sc-ai-primary) 16%, transparent);
+}
+
+.sc-ai-workspace-list-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 140px;
+}
+
+.sc-ai-workspace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.sc-ai-workspace-row {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  padding: 8px 10px;
+  cursor: pointer;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border);
+  border-radius: 10px;
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.sc-ai-workspace-row:hover {
+  background: var(--sc-ai-soft);
+}
+
+.sc-ai-workspace-row.is-selected {
+  background: var(--sc-ai-primary-soft);
+  border-color: color-mix(
+    in srgb,
+    var(--sc-ai-primary) 38%,
+    var(--sc-ai-border)
+  );
+}
+
+.sc-ai-workspace-check {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  margin: 2px 0 0;
+  accent-color: var(--sc-ai-primary);
+  cursor: pointer;
+}
+
+.sc-ai-workspace-row-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sc-ai-workspace-row-path {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--sc-ai-text);
+  overflow-wrap: anywhere;
+}
+
+.sc-ai-workspace-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-workspace-state {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  min-height: 120px;
+  padding: 18px 12px;
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--sc-ai-text-muted);
+  text-align: center;
+}
+
+.sc-ai-workspace-state p {
+  margin: 0;
+}
+
+.sc-ai-workspace-error {
+  color: var(--sc-ai-danger-ink);
+  background: var(--sc-ai-danger-soft);
+  border: 1px solid
+    color-mix(in srgb, var(--sc-ai-danger) 30%, var(--sc-ai-border));
+  border-radius: 10px;
+}
+
+.sc-ai-workspace-status {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-workspace-truncated {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-workspace-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.sc-ai-workspace-footer-count {
+  font-size: 12px;
+  color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-workspace-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-left: auto;
+}
+
+@media (max-width: 760px) {
+  .sc-ai-workspace-bar {
+    padding: 8px 12px 0;
+  }
+
+  .sc-ai-workspace-tip {
+    display: none;
+  }
+}
+
+@media (max-width: 560px) {
+  .sc-ai-workspace-chip-name,
+  .sc-ai-workspace-chip-path {
+    max-width: 160px;
+  }
+
+  .sc-ai-file-modal .el-dialog__header {
+    padding: 14px 16px 10px;
+  }
+
+  .sc-ai-file-modal .el-dialog__body {
+    padding: 12px 16px;
+  }
+
+  .sc-ai-file-modal .el-dialog__footer {
+    padding: 10px 16px;
+  }
+
+  .sc-ai-workspace-footer-actions {
+    width: 100%;
+  }
+
+  .sc-ai-workspace-footer-actions .sc-ai-workspace-btn {
+    flex: 1 1 auto;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sc-ai-fab,
   .sc-ai-steps-chevron,
   .sc-ai-spinner,
+  .sc-ai-workspace-spinner,
   .sc-ai-typing-dots i,
   .sc-ai-fab-busy-dot,
   .sc-ai-head-busy-dot {

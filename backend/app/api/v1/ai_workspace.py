@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
@@ -13,10 +13,38 @@ from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
 from app.models.ai import AiArtifact, AiExpert
 from app.models.user import User
-from app.services import ai_documents, ai_experts
+from app.services import ai_documents, ai_experts, ai_workspace_files
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
+
+
+@router.get("/workspace/files", summary="我的私有工作区文件（仅当前用户）",
+            dependencies=[Depends(require_perm("ai.chat.view"))])
+def list_workspace_files(
+    limit: int = Query(200),
+    current_user: User = Depends(get_current_user),
+):
+    if limit < 1 or limit > 200:
+        return fail_response(message="limit 必须在 1 到 200 之间", code=4000)
+    return success_response(data=ai_workspace_files.list_files(None, current_user, {"limit": limit}))
+
+
+@router.post("/workspace/files", summary="上传文件到我的私有工作区")
+async def upload_workspace_file(
+    file: UploadFile = File(...),
+    directory: str = Form(""),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    """只保存用户自己的文件，不执行、不公开；容量和扩展名由服务层校验。"""
+    raw = await file.read(ai_workspace_files.MAX_UPLOAD_BYTES + 1)
+    try:
+        saved = ai_workspace_files.upload_file(
+            None, current_user, filename=file.filename or "", data=raw, directory=directory
+        )
+    except ValueError as exc:
+        return fail_response(message=str(exc), code=4000)
+    return success_response(data=saved, message="文件已上传到私有工作区")
 
 
 @router.get("/experts", summary="专家列表（内置只读，不含 instructions）",

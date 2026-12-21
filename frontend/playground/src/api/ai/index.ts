@@ -1,6 +1,31 @@
 import type { AiSkillSummary } from '#/api/ai/platform';
 
+import { useAccessStore } from '@vben/stores';
+
+import { useAuthStore } from '#/store';
+
 import { requestClient } from '#/api/request';
+
+const workspaceApiBase =
+  (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
+
+/**
+ * 上传 multipart 请求不能走 requestClient（它会把 FormData 转成 JSON），
+ * 裸 fetch 需自行带 Authorization；token 只在内存中拼接，不输出日志。
+ */
+function workspaceUploadToken(): string {
+  try {
+    const token = (useAccessStore() as any)?.accessToken;
+    if (token) return token;
+  } catch {
+    // ignore
+  }
+  try {
+    return localStorage.getItem('accessToken') || '';
+  } catch {
+    return '';
+  }
+}
 
 export type AiCapabilityState = 'limited' | 'ready' | 'unavailable';
 export interface AiExpertRuntime {
@@ -170,6 +195,30 @@ export interface AiArtifactListResult {
   total: number;
 }
 
+/** 当前用户私有 AI 工作区里的文件（相对路径，如 notes/a.md）。 */
+export interface AiWorkspaceFile {
+  path: string;
+  name: string;
+  bytes: number;
+  updatedAt: string;
+}
+
+export interface AiWorkspaceFileList {
+  items: AiWorkspaceFile[];
+  total: number;
+  usageBytes: number;
+  quotaBytes: number;
+  limit: number;
+  truncated: boolean;
+}
+
+/** 上传成功后返回的 data。 */
+export interface AiWorkspaceFileUploadResult extends AiWorkspaceFile {
+  sha256: string;
+  replaced: boolean;
+  message: string;
+}
+
 export const aiApi = {
   // 服务商 / Key
   listProviders: () => requestClient.get<AiProvider[]>('/ai/providers'),
@@ -275,4 +324,65 @@ export const aiApi = {
       pageSize: number;
       items: Array<Record<string, any>>;
     }>('/ai/usage/logs', { params }),
+
+  // 私有工作区文件（上传 / 选择）
+  listWorkspaceFiles: (params: { limit?: number } = {}) =>
+    requestClient.get<AiWorkspaceFileList>('/v1/ai/workspace/files', {
+      params,
+    }),
+  /**
+   * 上传单个文件到私有工作区（multipart）。
+   * requestClient 会把 FormData 转成 JSON，这里改用带 Authorization 的裸 fetch；
+   * 401 登出并提示，HTTP 200 + code!=0 的业务错误展示后端 message。
+   */
+  uploadWorkspaceFile: async (
+    file: File,
+    directory?: string,
+  ): Promise<AiWorkspaceFileUploadResult> => {
+    const form = new FormData();
+    form.append('file', file);
+    if (directory) form.append('directory', directory);
+
+    let resp: Response;
+    try {
+      resp = await fetch(`${workspaceApiBase}/v1/ai/workspace/files`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${workspaceUploadToken()}` },
+        body: form,
+      });
+    } catch {
+      throw new Error('上传失败，请检查网络连接后重试');
+    }
+
+    if (resp.status === 401) {
+      try {
+        await useAuthStore().logout();
+      } catch {
+        // ignore
+      }
+      throw new Error('登录已过期，请重新登录后再上传');
+    }
+
+    let payload: any = null;
+    try {
+      payload = await resp.json();
+    } catch {
+      // 非 JSON 响应（如 nginx 413 页面）走状态码兜底信息。
+    }
+    if (resp.status === 413) {
+      throw new Error(payload?.message || '文件过大，单个文件最大 10 MiB');
+    }
+    if (!resp.ok) {
+      throw new Error(payload?.message || `上传失败（HTTP ${resp.status}）`);
+    }
+    if (
+      !payload ||
+      payload.code !== 0 ||
+      !payload.data ||
+      typeof payload.data.path !== 'string'
+    ) {
+      throw new Error(payload?.message || '上传失败，请稍后重试');
+    }
+    return payload.data as AiWorkspaceFileUploadResult;
+  },
 };
