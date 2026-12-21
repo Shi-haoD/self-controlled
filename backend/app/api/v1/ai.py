@@ -640,6 +640,7 @@ async def _agent_chat_stream(
 ):
     """mode='agent'：只读工具调用闭环的 SSE 流（循环编排在 app.services.ai_agent）。"""
     from app.services import ai_agent
+    from app.services import ai_runtime
 
     cfg = _get_config(db)
     provider = _pick_provider(db, body.get("providerId"))
@@ -750,8 +751,14 @@ async def _agent_chat_stream(
 
     async def event_generator():
         started = time.time()
+        # Phase B：只有这里按开关/协议选择 Agent 引擎；未启用时保持 legacy 原路径。
+        runner = (
+            ai_runtime.run_runtime_agent_events
+            if ai_runtime.choose_agent_engine(provider_snapshot) == "octop_harness"
+            else ai_agent.run_agent_events
+        )
         try:
-            async for event in ai_agent.run_agent_events(
+            async for event in runner(
                 user_id=user_id,
                 conversation_id=conv_id,
                 provider=provider_snapshot,
@@ -1118,6 +1125,9 @@ def get_conversation(
             run = run_by_message.get(m.id)
             if run is not None:
                 item["runId"] = run.id
+                item["engine"] = run.engine or "legacy"
+                item["engineVersion"] = run.engine_version
+                item["traceId"] = run.trace_id
                 item["context"] = context_by_run.get(run.id)
                 item["steps"] = [
                     {
@@ -1141,6 +1151,9 @@ def get_conversation(
                 item["steps"] = []
                 item["runStatus"] = None
                 item["runError"] = None
+                item["engine"] = None
+                item["engineVersion"] = None
+                item["traceId"] = None
         messages_out.append(item)
     return success_response(
         data={

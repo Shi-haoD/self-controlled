@@ -36,7 +36,7 @@ def list_experts(
         .order_by(AiExpert.sort_order, AiExpert.id)
         .all()
     )
-    items = [ai_experts.expert_public_dict(db, e) for e in rows]
+    items = [ai_experts.expert_public_dict(db, e, current_user) for e in rows]
     return success_response(data={"items": items, "total": len(items)})
 
 

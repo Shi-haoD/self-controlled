@@ -5,11 +5,17 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+import httpx
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models.ai import AiExpert, AiExpertVersion, AiRunContext, AiSkill
+from app.models.ai import AiExpert, AiExpertVersion, AiProvider, AiRunContext, AiSkill
 from app.services.ai_octop_catalog import OCTOP_EXPERTS, OCTOP_EXPERTS_BY_CODE, skill_metadata
+
+# 阶段 A：专家编辑/目录能力真话。当前执行仍是 ai_agent 里的旧版 Python 工具循环；
+# 主线 B/C 接入 octop-harness 并有构造/运行证据前，这里绝不改报新内核或新版本。
+EXPERT_RUNTIME_ENGINE = "legacy"
+EXPERT_RUNTIME_VERSION = "legacy-python-loop"
 
 _EXPERT_MODEL_FIELDS = (
     "code",
@@ -142,7 +148,120 @@ def _expert_public_skill(db: Session, expert: AiExpert, skill: AiSkill) -> Dict[
     return payload
 
 
-def expert_public_dict(db: Session, expert: AiExpert) -> Dict[str, Any]:
+def expert_runtime_status() -> Dict[str, Any]:
+    """当前真正承接专家对话的内核；新引擎仅在内部 runtime 健康探测成功后报 ready。"""
+    try:
+        from app.services import ai_runtime
+
+        if ai_runtime.runtime_engine_enabled():
+            try:
+                response = httpx.get(ai_runtime.runtime_url().rstrip("/") + "/healthz", timeout=1.5)
+                info = response.json() if response.status_code == 200 else {}
+            except Exception:
+                info = {}
+            if info.get("status") == "ok" and info.get("engine") == ai_runtime.RUNTIME_ENGINE:
+                return {
+                    "engine": ai_runtime.RUNTIME_ENGINE,
+                    "version": str(info.get("engineVersion") or ai_runtime.RUNTIME_ENGINE_VERSION),
+                    "ready": True,
+                }
+            return {"engine": ai_runtime.RUNTIME_ENGINE, "version": ai_runtime.RUNTIME_ENGINE_VERSION, "ready": False}
+    except Exception:
+        # 配置/模块异常时回落到当前默认旧引擎，不把专家对话整体变成不可用。
+        pass
+    return {
+        "engine": EXPERT_RUNTIME_ENGINE,
+        "version": EXPERT_RUNTIME_VERSION,
+        "ready": True,
+    }
+
+
+def _provider_ready(db: Session) -> bool:
+    """与 AI 对话取服务商同一条件：至少一个启用中的服务商（并未做在线探测）。"""
+    return db.query(AiProvider.id).filter(AiProvider.enabled == 1).first() is not None
+
+
+def _tools_allowed(db: Session, current_user: Optional[Any]) -> bool:
+    """按本次请求用户判断工具准入；无用户上下文时保守返回 False。"""
+    if current_user is None:
+        return False
+    from app.services import ai_agent
+
+    try:
+        return bool(ai_agent.has_tool_permission(db, current_user))
+    except Exception:
+        return False
+
+
+def _skill_effective_state(
+    skill: Dict[str, Any],
+    *,
+    runtime_ready: bool,
+    provider_ready: bool,
+    tools_allowed: bool,
+) -> tuple[str, str]:
+    """把静态适配器与真实启用/账号/配置合成对当前用户有效的状态与人话原因。
+
+    ready/limited/unavailable 与能力标签共用；绝不把 guidance 或仅历史 enabled=true
+    的外部运行时技能当成可执行。"""
+    adapter = str(skill.get("adapter") or "unknown")
+    enabled = bool(skill.get("enabled"))
+    if not runtime_ready:
+        return "unavailable", "当前执行内核尚未就绪，无法开始专家对话。"
+    if not provider_ready:
+        return "unavailable", "尚未配置可用的模型服务商，请先到 AI 管理添加。"
+    if not enabled:
+        if adapter == "unavailable":
+            return "unavailable", "需要外部运行环境，当前未启用；不会执行代码或实时取数。"
+        return "unavailable", "该配套技能已停用，请到 AI 管理重新启用。"
+    if adapter == "unavailable":
+        return "unavailable", "需要外部运行环境，当前未启用；不会执行代码或实时取数。"
+    if adapter == "guidance":
+        return "limited", "仅提供方法指引，不执行代码或实时取数。"
+    if adapter == "ready":
+        if not tools_allowed:
+            return "limited", "当前账号没有调用只读工具的权限（需要 report.tools.use），仅能获得文字指导。"
+        return "ready", ""
+    return "unavailable", "适配器状态未知，当前不会执行。"
+
+
+def _expert_availability(
+    skills: List[Dict[str, Any]],
+    runtime: Dict[str, Any],
+    *,
+    provider_ready: bool,
+) -> Dict[str, Any]:
+    """只从服务端已算出的有效技能状态汇总，不由前端推断。"""
+    states = [str(skill.get("state") or "unavailable") for skill in skills]
+    reasons: List[str] = []
+    if not runtime.get("ready"):
+        reasons.append("当前执行内核尚未就绪。")
+    if not provider_ready:
+        reasons.append("尚未配置可用的模型服务商，请先到 AI 管理添加。")
+    if any(state == "ready" for state in states):
+        state = "ready"
+    elif any(state == "limited" for state in states):
+        state = "limited"
+    else:
+        state = "unavailable"
+        if not reasons:
+            reasons.append("该专家暂无已启用的配套技能，请到 AI 管理检查技能状态。")
+    if state == "limited":
+        for skill in skills:
+            if skill.get("state") != "limited":
+                continue
+            reason = str(skill.get("stateReason") or "").strip()
+            if reason and reason not in reasons:
+                reasons.append(reason)
+    if state == "ready":
+        # 已有一项真实可执行能力；其余技能的限制仍保留在逐条 capabilities/skills 中。
+        reasons = []
+    return {"state": state, "reasons": reasons}
+
+
+def expert_public_dict(
+    db: Session, expert: AiExpert, current_user: Optional[Any] = None
+) -> Dict[str, Any]:
     """列表/SSE 摘要安全字段，绝不包含 instructions。"""
     skill_id = None
     if expert.default_skill_code:
@@ -160,6 +279,27 @@ def expert_public_dict(db: Session, expert: AiExpert) -> Dict[str, Any]:
             row = by_code.get(code)
             if row is not None:
                 skills.append(_expert_public_skill(db, expert, row))
+    runtime = expert_runtime_status()
+    runtime_ready = bool(runtime.get("ready"))
+    provider_ready = _provider_ready(db)
+    tools_allowed = _tools_allowed(db, current_user)
+    capabilities: List[Dict[str, Any]] = []
+    for skill in skills:
+        state, reason = _skill_effective_state(
+            skill,
+            runtime_ready=runtime_ready,
+            provider_ready=provider_ready,
+            tools_allowed=tools_allowed,
+        )
+        # 旧 adapter/availabilityLabel 原样保留，state 是当前用户本次可见的有效状态。
+        skill["state"] = state
+        skill["stateReason"] = reason
+        capabilities.append({
+            "label": skill.get("title") or skill.get("code") or "",
+            "state": state,
+            "reason": reason,
+            "skillCode": skill.get("code") or "",
+        })
     return {
         "id": expert.id,
         "code": expert.code,
@@ -174,6 +314,9 @@ def expert_public_dict(db: Session, expert: AiExpert) -> Dict[str, Any]:
         "defaultSkillId": skill_id,
         "defaultSkillCode": expert.default_skill_code,
         "skills": skills,
+        "runtime": runtime,
+        "availability": _expert_availability(skills, runtime, provider_ready=provider_ready),
+        "capabilities": capabilities,
         "version": expert.version,
         "source": expert.source or "",
         "sourceVersion": expert.source_version or "",

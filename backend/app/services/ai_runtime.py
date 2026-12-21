@@ -1,0 +1,704 @@
+"""AI 专家 Agent 运行时引擎（Phase B）：octop-harness 经 ai-runtime 服务的对接。
+
+由 api/v1/ai.py::_agent_chat_stream 在 SC_AI_AGENT_ENGINE=octop_harness 且
+provider.protocol == "openai" 时选用；返回与 ai_agent.run_agent_events 相同的事件字典契约。
+
+本模块同时负责 runToken（短时、仅用于 ai-runtime → Self 内部网关）的签发与校验。
+runToken 是独立的 HS256 JWT（typ="ai_runtime"），不复用用户登录 JWT。
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+import time
+import uuid
+from typing import Any, AsyncIterator, Dict, List, Optional
+
+import httpx
+
+from app.core.config import settings
+from app.core.database import SessionLocal
+from app.models.ai import AiRunContext, AiRunStep
+from app.models.user import User
+from app.api.v1 import ai_tools
+from app.services import ai_agent, ai_documents
+
+RUN_TOKEN_TYPE = "ai_runtime"
+RUN_TOKEN_TTL_SECONDS = 600
+RUNTIME_ENGINE = "octop-harness"
+RUNTIME_ENGINE_VERSION = "1.0.15"
+RUNTIME_MODEL_ALIAS = "self-runtime"
+RUNTIME_DEFAULT_URL = "http://ai-runtime:8091"
+RUNTIME_TIMEOUT_SECONDS = 300
+RUNTIME_MAX_MODEL_ROUNDS = 4
+RUNTIME_MAX_TOOL_CALLS = 8
+STEP_POLL_INTERVAL_SECONDS = 0.2
+
+# 测试可 monkeypatch 这个别名注入 fake runtime 客户端。
+AsyncClient = httpx.AsyncClient
+
+
+class RuntimeTokenError(ValueError):
+    """runToken 无效（签名/类型/过期/声明缺失）。"""
+
+
+# --------------------------------------------------------------------------
+# 环境/开关
+# --------------------------------------------------------------------------
+
+
+def runtime_url() -> str:
+    value = (os.getenv("SC_AI_RUNTIME_URL") or "").strip().rstrip("/")
+    return value or RUNTIME_DEFAULT_URL
+
+
+def runtime_service_token() -> str:
+    return (os.getenv("SC_AI_RUNTIME_TOKEN") or "").strip()
+
+
+def runtime_configured() -> bool:
+    return bool(runtime_url() and runtime_service_token())
+
+
+def get_agent_engine_setting() -> str:
+    return ((os.getenv("SC_AI_AGENT_ENGINE") or "legacy").strip().lower().replace("-", "_")) or "legacy"
+
+
+def runtime_engine_enabled() -> bool:
+    return get_agent_engine_setting() == "octop_harness" and runtime_configured()
+
+
+def choose_agent_engine(provider: Any) -> str:
+    """选择 Agent 引擎：只有显式开启、runtime 配置齐全且 provider 为 openai 协议时才用新引擎。"""
+    if not runtime_engine_enabled():
+        return "legacy"
+    protocol = str(getattr(provider, "protocol", "") or "").strip().lower()
+    if protocol != "openai":
+        return "legacy"
+    return "octop_harness"
+
+
+# --------------------------------------------------------------------------
+# runToken：独立的短时 HS256 JWT
+# --------------------------------------------------------------------------
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(value: str) -> bytes:
+    padding = "=" * (-len(value) % 4)
+    return base64.urlsafe_b64decode(value + padding)
+
+
+def _sign(signing_input: bytes) -> bytes:
+    secret = str(getattr(settings, "JWT_SECRET", "") or "dev-secret").encode("utf-8")
+    return hmac.new(secret, signing_input, hashlib.sha256).digest()
+
+
+def create_run_token(
+    *,
+    run_id: int,
+    user_id: int,
+    provider_id: int,
+    model: str,
+    allowed_tools: Optional[List[str]] = None,
+    ttl_seconds: Optional[int] = None,
+    now: Optional[float] = None,
+) -> str:
+    """签发仅限 ai-runtime 内部网关使用的 runToken。"""
+    issued = int(time.time() if now is None else now)
+    ttl = int(RUN_TOKEN_TTL_SECONDS if ttl_seconds is None else ttl_seconds)
+    header = {"alg": "HS256", "typ": "JWT"}
+    claims = {
+        "typ": RUN_TOKEN_TYPE,
+        "run_id": int(run_id),
+        "user_id": int(user_id),
+        "provider_id": int(provider_id),
+        "model": str(model),
+        "allowed_tools": [str(n) for n in (allowed_tools or [])],
+        "iat": issued,
+        "exp": issued + ttl,
+    }
+    head = _b64url_encode(json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    body = _b64url_encode(json.dumps(claims, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    signature = _b64url_encode(_sign((head + "." + body).encode("ascii")))
+    return head + "." + body + "." + signature
+
+
+def _int_claim(claims: Dict[str, Any], key: str) -> int:
+    value = claims.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise RuntimeTokenError("runToken 缺少有效的 " + key)
+    return value
+
+
+def decode_run_token(token: str) -> Dict[str, Any]:
+    """校验 runToken 的签名/typ/exp 并返回 claims；失败抛 RuntimeTokenError。"""
+    if not isinstance(token, str) or not token.strip():
+        raise RuntimeTokenError("缺少 runToken")
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        raise RuntimeTokenError("runToken 格式无效")
+    head_b64, body_b64, sig_b64 = parts
+    try:
+        header = json.loads(_b64url_decode(head_b64))
+        claims = json.loads(_b64url_decode(body_b64))
+        signature = _b64url_decode(sig_b64)
+    except Exception:
+        raise RuntimeTokenError("runToken 格式无效")
+    if not isinstance(header, dict) or header.get("alg") != "HS256":
+        raise RuntimeTokenError("runToken 算法无效")
+    expected = _sign((head_b64 + "." + body_b64).encode("ascii"))
+    if not hmac.compare_digest(signature, expected):
+        raise RuntimeTokenError("runToken 签名无效")
+    if not isinstance(claims, dict) or claims.get("typ") != RUN_TOKEN_TYPE:
+        raise RuntimeTokenError("runToken 类型无效")
+    exp = claims.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or float(exp) <= time.time():
+        raise RuntimeTokenError("runToken 已过期")
+    _int_claim(claims, "run_id")
+    _int_claim(claims, "user_id")
+    _int_claim(claims, "provider_id")
+    model = claims.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise RuntimeTokenError("runToken 缺少有效的 model")
+    tools = claims.get("allowed_tools", [])
+    if not isinstance(tools, list) or any(not isinstance(n, str) for n in tools):
+        raise RuntimeTokenError("runToken 的 allowed_tools 无效")
+    return claims
+
+
+# 别名，便于调用方语义化使用。
+verify_run_token = decode_run_token
+
+
+# --------------------------------------------------------------------------
+# 流式运行时调用
+# --------------------------------------------------------------------------
+
+
+def _prepare_messages(messages: List[Dict[str, Any]], extra_instructions: Optional[str]) -> List[Dict[str, Any]]:
+    copied = [dict(m) for m in messages]
+    if extra_instructions and str(extra_instructions).strip():
+        extra_text = "【补充指令】\n" + str(extra_instructions).strip()
+        for item in copied:
+            if item.get("role") == "system":
+                item["content"] = (str(item.get("content") or "").rstrip() + "\n\n" + extra_text).strip()
+                break
+        else:
+            copied.insert(0, {"role": "system", "content": extra_text})
+    return copied
+
+
+def _split_messages(messages: List[Dict[str, Any]]) -> tuple[str, List[Dict[str, str]]]:
+    """system 拼成 systemPrompt；其余只保留 runtime 接受的 user/assistant 字符串消息。"""
+    system_parts: List[str] = []
+    chat: List[Dict[str, str]] = []
+    for item in messages:
+        role = str(item.get("role") or "")
+        content = item.get("content")
+        if role == "system":
+            if isinstance(content, str) and content.strip():
+                system_parts.append(content)
+            continue
+        if role not in ("user", "assistant"):
+            continue
+        if isinstance(content, list):
+            text = "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+        elif content is None:
+            text = ""
+        else:
+            text = str(content)
+        chat.append({"role": role, "content": text})
+    return "\n\n".join(system_parts), chat
+
+
+def _usage_int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _normalize_runtime_usage(event: Dict[str, Any]) -> Dict[str, Any]:
+    """runtime 的增量 usage（inputTokens/outputTokens/totalTokens）→ ai_agent 累加用的 snake_case。"""
+    nested = event.get("usage") if isinstance(event.get("usage"), dict) else {}
+    source = nested or event
+    prompt = source.get("prompt_tokens")
+    if prompt is None:
+        prompt = source.get("inputTokens", source.get("input_tokens", 0))
+    completion = source.get("completion_tokens")
+    if completion is None:
+        completion = source.get("outputTokens", source.get("output_tokens", 0))
+    total = source.get("total_tokens")
+    if total is None:
+        total = source.get("totalTokens", 0)
+    out = {"prompt_tokens": _usage_int(prompt), "completion_tokens": _usage_int(completion)}
+    total_int = _usage_int(total)
+    out["total_tokens"] = total_int or (out["prompt_tokens"] + out["completion_tokens"])
+    return out
+
+
+def _step_events(run_id: int, seen_started: set, seen_done: set) -> List[Dict[str, Any]]:
+    """短 Session 读取该 run 的步骤：新行 → tool_start；已完成行 → tool_result。"""
+    events: List[Dict[str, Any]] = []
+    db = SessionLocal()
+    try:
+        steps = (
+            db.query(AiRunStep)
+            .filter(AiRunStep.run_id == run_id)
+            .order_by(AiRunStep.seq.asc(), AiRunStep.id.asc())
+            .all()
+        )
+        for step in steps:
+            if step.id not in seen_started:
+                seen_started.add(step.id)
+                events.append({
+                    "type": "tool_start",
+                    "stepId": step.id,
+                    "name": step.name,
+                    "title": step.title or step.name,
+                    "args": step.args if isinstance(step.args, dict) else {},
+                })
+            finished = bool(step.ok) or step.result is not None
+            if finished and step.id not in seen_done:
+                seen_done.add(step.id)
+                item: Dict[str, Any] = {
+                    "type": "tool_result",
+                    "stepId": step.id,
+                    "ok": bool(step.ok),
+                    "result": step.result or "",
+                    "durationMs": int(step.duration_ms or 0),
+                }
+                citations: List[Dict[str, Any]] = []
+                if step.result:
+                    try:
+                        citations = ai_agent.extract_citations(step.result) or []
+                    except Exception:
+                        citations = []
+                if citations:
+                    item["citations"] = citations
+                events.append(item)
+    except Exception:
+        pass
+    finally:
+        db.close()
+    return events
+
+
+async def _read_runtime_stream(
+    queue: "asyncio.Queue[tuple[str, Any]]",
+    *,
+    url: str,
+    service_token: str,
+    payload: Dict[str, Any],
+    secrets: List[Any],
+) -> None:
+    try:
+        timeout = httpx.Timeout(max(float(RUNTIME_TIMEOUT_SECONDS) + 30.0, 30.0), connect=15.0)
+        headers = {"Authorization": "Bearer " + service_token, "Accept": "text/event-stream"}
+        async with AsyncClient(timeout=timeout) as client:
+            async with client.stream("POST", url + "/v1/runs", json=payload, headers=headers) as resp:
+                if resp.status_code >= 400:
+                    raw = await resp.aread()
+                    detail = raw.decode("utf-8", "replace")
+                    detail = ai_agent.hide_secrets(detail, secrets)[:300]
+                    await queue.put(("reader_error", "AI Runtime 返回错误（HTTP %d）：%s" % (resp.status_code, detail)))
+                    return
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    line = line.strip()
+                    if line.startswith("data:"):
+                        data = line[len("data:"):].strip()
+                    elif line.startswith(":"):
+                        continue
+                    else:
+                        continue
+                    if not data or data == "[DONE]":
+                        continue
+                    try:
+                        event = json.loads(data)
+                    except Exception:
+                        continue
+                    if isinstance(event, dict):
+                        await queue.put(("runtime_event", event))
+        await queue.put(("eof", None))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        await queue.put(("reader_error", "AI Runtime 连接失败：" + ai_agent.safe_exception_text(exc, secrets)))
+
+
+async def _poll_steps(queue: "asyncio.Queue[tuple[str, Any]]", run_id: int, seen_started: set, seen_done: set) -> None:
+    try:
+        while True:
+            await asyncio.sleep(max(0.01, float(STEP_POLL_INTERVAL_SECONDS)))
+            for event in _step_events(run_id, seen_started, seen_done):
+                await queue.put(("step_event", event))
+    except asyncio.CancelledError:
+        raise
+
+
+async def _deadline(queue: "asyncio.Queue[tuple[str, Any]]") -> None:
+    await asyncio.sleep(max(0.01, float(RUNTIME_TIMEOUT_SECONDS)))
+    await queue.put(("timeout", None))
+
+
+async def request_runtime_cancel(run_id: int) -> bool:
+    """尽力通知 ai-runtime 取消（不抛异常，短超时）。"""
+    try:
+        url = runtime_url()
+        token = runtime_service_token()
+        timeout = httpx.Timeout(5.0)
+        async with AsyncClient(timeout=timeout) as client:
+            resp = await client.post(
+                url + "/v1/runs/%d/cancel" % int(run_id),
+                json={},
+                headers={"Authorization": "Bearer " + token},
+            )
+            return 200 <= int(resp.status_code) < 300
+    except (asyncio.CancelledError, Exception):
+        return False
+
+
+async def run_runtime_agent_events(
+    *,
+    user_id: int,
+    conversation_id: int,
+    provider: Any,
+    model: str,
+    messages: List[Dict[str, Any]],
+    params: Dict[str, Any],
+    user_content: str,
+    provider_id: Optional[int] = None,
+    provider_name: Optional[str] = None,
+    started: Optional[float] = None,
+    stream_fn: Optional[Any] = None,  # 保留与 legacy 相同参数（新引擎不使用）
+    extra_instructions: Optional[str] = None,
+    allowed_tool_names: Optional[List[str]] = None,
+    skill_meta: Optional[Dict[str, Any]] = None,
+    run_lease_token: Optional[str] = None,
+    expert_meta: Optional[Dict[str, Any]] = None,
+    expert_hash: str = "",
+) -> AsyncIterator[Dict[str, Any]]:
+    """octop-harness 引擎的一次 Agent run；事件契约与 ai_agent.run_agent_events 一致。"""
+    started_at = time.time() if started is None else started
+    messages = _prepare_messages(messages, extra_instructions)
+    secrets = [getattr(provider, "api_key", None)]
+    assistant_parts: List[str] = []
+    usage_total: Dict[str, Any] = {}
+    status = "error"
+    error_msg = ""
+
+    def elapsed_ms() -> int:
+        return int((time.time() - started_at) * 1000)
+
+    if provider_id is None:
+        provider_id = getattr(provider, "id", None)
+    if provider_id is None:
+        yield {"type": "error", "error": "启动 Agent 失败：缺少模型服务配置", "conversationId": conversation_id}
+        yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": {}}
+        return
+    if not runtime_service_token():
+        yield {"type": "error", "error": "AI Runtime 未配置（缺少 SC_AI_RUNTIME_TOKEN）", "conversationId": conversation_id}
+        yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": {}}
+        return
+
+    trace_id = uuid.uuid4().hex
+    engine_version = RUNTIME_ENGINE_VERSION
+    try:
+        run_id = ai_agent.claim_run(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            model=model,
+            lease_token=run_lease_token,
+            engine=RUNTIME_ENGINE,
+            engine_version=engine_version,
+            trace_id=trace_id,
+        )
+    except ai_agent.AgentRunBusy as exc:
+        yield {"type": "error", "error": str(exc), "conversationId": conversation_id}
+        yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": {}}
+        return
+    except Exception as exc:
+        msg = "启动 Agent 失败：" + ai_agent.safe_exception_text(exc, secrets)
+        yield {"type": "error", "error": msg, "conversationId": conversation_id}
+        yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": {}}
+        return
+
+    document_context_token = None
+    reader_task: Optional[asyncio.Task] = None
+    poll_task: Optional[asyncio.Task] = None
+    deadline_task: Optional[asyncio.Task] = None
+    need_cancel = False
+    run_start_emitted = False
+    error_event_emitted = False
+    buffered: List[Dict[str, Any]] = []
+    seen_started: set = set()
+    seen_done: set = set()
+    queue: "asyncio.Queue[tuple[str, Any]]" = asyncio.Queue()
+
+    def make_run_start() -> Dict[str, Any]:
+        event: Dict[str, Any] = {
+            "type": "run_start",
+            "runId": run_id,
+            "mode": "agent",
+            "conversationId": conversation_id,
+            "engine": RUNTIME_ENGINE,
+            "engineVersion": engine_version,
+            "traceId": trace_id,
+        }
+        if skill_meta:
+            event["skill"] = skill_meta
+        if expert_meta:
+            event["expert"] = {
+                "id": expert_meta.get("id"),
+                "name": expert_meta.get("name"),
+                "emoji": expert_meta.get("emoji"),
+                "code": expert_meta.get("code"),
+                "version": expert_meta.get("version"),
+            }
+        return event
+
+    try:
+        db = SessionLocal()
+        try:
+            user_row = db.get(User, user_id)
+            allowed_names = ai_agent.agent_tool_names(db, user_row) if user_row is not None else []
+        finally:
+            db.close()
+        if allowed_tool_names is not None:
+            wanted = set(allowed_tool_names)
+            allowed_names = [n for n in allowed_names if n in wanted]
+        blocked = set(ai_agent.GATED_TOOL_NAMES) | set(ai_agent.DISABLED_TOOL_NAMES) | set(ai_tools.WRITE_TOOL_NAMES)
+        allowed_names = list(dict.fromkeys(
+            n for n in allowed_names if n in ai_agent.READONLY_TOOL_NAMES and n not in blocked
+        ))
+
+        try:
+            ctx_db = SessionLocal()
+            try:
+                ctx_skill = skill_meta or {}
+                ctx_expert = expert_meta or {}
+                ctx = AiRunContext(
+                    run_id=run_id,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                    expert_code=ctx_expert.get("code"),
+                    expert_name=ctx_expert.get("name"),
+                    expert_version=str(ctx_expert.get("version")) if ctx_expert.get("version") is not None else None,
+                    expert_hash=expert_hash or "",
+                    skill_id=(int(ctx_skill["id"]) if ctx_skill.get("id") is not None else None),
+                    skill_code=ctx_skill.get("code"),
+                    skill_name=ctx_skill.get("name") or ctx_skill.get("title"),
+                    skill_version=(str(ctx_skill.get("version")) if ctx_skill.get("version") is not None else None),
+                    allowed_tools=list(allowed_names),
+                )
+                ctx_db.add(ctx)
+                ctx_db.commit()
+            finally:
+                ctx_db.close()
+        except Exception as exc:
+            print("Agent run context 保存失败: %s" % exc)
+
+        document_context_token = ai_documents.bind_run_context(run_id, conversation_id, user_id)
+        system_prompt, chat_messages = _split_messages(messages)
+        token_ttl = max(RUN_TOKEN_TTL_SECONDS, int(RUNTIME_TIMEOUT_SECONDS) + 60)
+        run_token = create_run_token(
+            run_id=run_id,
+            user_id=user_id,
+            provider_id=int(provider_id),
+            model=model,
+            allowed_tools=list(allowed_names),
+            ttl_seconds=token_ttl,
+        )
+        payload: Dict[str, Any] = {
+            "runToken": run_token,
+            "runId": run_id,
+            "userId": user_id,
+            "traceId": trace_id,
+            "modelAlias": RUNTIME_MODEL_ALIAS,
+            "systemPrompt": system_prompt,
+            "messages": chat_messages,
+            "allowedTools": list(allowed_names),
+            "maxModelRounds": int(RUNTIME_MAX_MODEL_ROUNDS),
+            "maxToolCalls": int(RUNTIME_MAX_TOOL_CALLS),
+            "timeoutSeconds": int(RUNTIME_TIMEOUT_SECONDS),
+        }
+
+        reader_task = asyncio.create_task(
+            _read_runtime_stream(
+                queue, url=runtime_url(), service_token=runtime_service_token(),
+                payload=payload, secrets=secrets,
+            )
+        )
+        poll_task = asyncio.create_task(_poll_steps(queue, run_id, seen_started, seen_done))
+        deadline_task = asyncio.create_task(_deadline(queue))
+
+        while True:
+            kind, data = await queue.get()
+            if kind == "step_event":
+                if run_start_emitted:
+                    yield data
+                else:
+                    buffered.append(data)
+                continue
+            if kind == "reader_error":
+                error_msg = str(data)
+                status = "error"
+                need_cancel = True
+                if not error_event_emitted:
+                    error_event_emitted = True
+                    yield {"type": "error", "error": error_msg, "conversationId": conversation_id}
+                break
+            if kind == "timeout":
+                error_msg = "AI Runtime 调用超时（超过 %g 秒）" % float(RUNTIME_TIMEOUT_SECONDS)
+                status = "error"
+                need_cancel = True
+                if not error_event_emitted:
+                    error_event_emitted = True
+                    yield {"type": "error", "error": error_msg, "conversationId": conversation_id}
+                break
+            if kind == "eof":
+                error_msg = "AI Runtime 流意外结束，未返回 done 事件"
+                status = "error"
+                need_cancel = True
+                if not error_event_emitted:
+                    error_event_emitted = True
+                    yield {"type": "error", "error": error_msg, "conversationId": conversation_id}
+                break
+            if kind != "runtime_event":
+                continue
+            event = data if isinstance(data, dict) else {}
+            etype = str(event.get("type") or "")
+
+            if etype == "started":
+                if not run_start_emitted:
+                    engine_version = str(event.get("engineVersion") or engine_version)
+                    trace_id = str(event.get("traceId") or trace_id)
+                    run_start_emitted = True
+                    yield make_run_start()
+                    for pending in buffered:
+                        yield pending
+                    buffered = []
+                continue
+            if etype not in ("delta", "usage", "error", "done"):
+                continue
+            if not run_start_emitted:
+                # runtime 契约应当先发 started；缺失时仍保证 run_start 先于其它事件。
+                engine_version = str(event.get("engineVersion") or engine_version)
+                trace_id = str(event.get("traceId") or trace_id)
+                run_start_emitted = True
+                yield make_run_start()
+                for pending in buffered:
+                    yield pending
+                buffered = []
+            if etype == "delta":
+                piece = event.get("delta")
+                if piece is None:
+                    piece = event.get("content")
+                if isinstance(piece, str) and piece:
+                    assistant_parts.append(piece)
+                    yield {"type": "delta", "delta": piece}
+            elif etype == "usage":
+                normalized = _normalize_runtime_usage(event)
+                ai_agent._accumulate_usage(usage_total, normalized)
+            elif etype == "error":
+                message = str(event.get("message") or event.get("error") or "AI Runtime 执行失败")
+                error_msg = "AI Runtime 执行失败：" + message
+                status = "error"
+                if not error_event_emitted:
+                    error_event_emitted = True
+                    yield {"type": "error", "error": error_msg, "conversationId": conversation_id}
+            elif etype == "done":
+                done_status = str(event.get("status") or "error")
+                finish_reason = str(event.get("finishReason") or "")
+                if done_status == "success":
+                    if "".join(assistant_parts).strip():
+                        status = "success"
+                        error_msg = ""
+                    else:
+                        status = "error"
+                        error_msg = error_msg or "模型没有返回可展示的内容"
+                else:
+                    status = "error"
+                    if not error_msg:
+                        error_msg = "AI Runtime 执行失败（finishReason=%s）" % (finish_reason or "error")
+                if status != "success" and not error_event_emitted:
+                    error_event_emitted = True
+                    yield {"type": "error", "error": error_msg, "conversationId": conversation_id}
+                break
+    except asyncio.CancelledError:
+        status = "cancelled"
+        error_msg = "客户端已断开连接"
+        need_cancel = True
+        raise
+    except GeneratorExit:
+        status = "cancelled"
+        error_msg = "客户端已断开连接"
+        need_cancel = True
+        raise
+    except Exception as exc:
+        status = "error"
+        error_msg = "Agent 执行失败：" + ai_agent.safe_exception_text(exc, secrets)
+        need_cancel = True
+        if not error_event_emitted:
+            error_event_emitted = True
+            yield {"type": "error", "error": error_msg, "conversationId": conversation_id}
+    finally:
+        for task in (reader_task, poll_task, deadline_task):
+            if task is not None and not task.done():
+                task.cancel()
+        for task in (reader_task, poll_task, deadline_task):
+            if task is not None:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        if need_cancel:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await request_runtime_cancel(run_id)
+        if document_context_token is not None:
+            ai_documents.reset_run_context(document_context_token)
+        reply = "".join(assistant_parts)
+        if not usage_total and reply:
+            usage_total = {
+                "prompt_tokens": len(user_content or ""),
+                "completion_tokens": len(reply),
+                "total_tokens": len(user_content or "") + len(reply),
+                "estimated": True,
+            }
+        elif usage_total:
+            usage_total.setdefault("prompt_tokens", 0)
+            usage_total.setdefault("completion_tokens", 0)
+            if not usage_total.get("total_tokens"):
+                usage_total["total_tokens"] = int(usage_total.get("prompt_tokens") or 0) + int(usage_total.get("completion_tokens") or 0)
+        latency_ms = elapsed_ms()
+        try:
+            ai_agent._finalize_run(
+                run_id=run_id,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                provider_id=provider_id,
+                provider_name=provider_name,
+                model=model,
+                user_content=user_content,
+                assistant_content=reply,
+                usage=usage_total,
+                latency_ms=latency_ms,
+                status=status,
+                error_msg=error_msg,
+                engine=RUNTIME_ENGINE,
+                engine_version=engine_version,
+                trace_id=trace_id,
+            )
+        except Exception as exc:
+            print("Agent run finalize 失败: %s" % exc)
+
+    yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": usage_total}

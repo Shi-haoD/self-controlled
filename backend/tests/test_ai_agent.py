@@ -391,7 +391,11 @@ def test_agent_success_stream_contract_context_and_persistence(env, monkeypatch)
         "delta",
         "done",
     ]
-    assert set(events[0]) == {"type", "runId", "mode", "conversationId"}
+    assert set(events[0]) == {
+        "type", "runId", "mode", "conversationId", "engine", "engineVersion", "traceId",
+    }
+    assert events[0]["engine"] == "legacy" and events[0]["engineVersion"] is None
+    assert events[0]["traceId"] is None
     assert events[0]["mode"] == "agent"
     assert events[0]["conversationId"] == env.conversation_id
     assert events[1] == {"type": "delta", "delta": "我先查一下。"}

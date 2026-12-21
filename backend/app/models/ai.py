@@ -208,6 +208,9 @@ class AiRun(Base):
         comment="running/success/error/cancelled",
     )
     model = Column(String(100), comment="使用的模型")
+    engine = Column(String(30), nullable=True, default="legacy", comment="Agent 内核：legacy|octop-harness")
+    engine_version = Column(String(40), nullable=True, comment="Agent 内核版本（octop-harness 锁定版本）")
+    trace_id = Column(String(64), nullable=True, comment="运行 traceId（内核链路追踪）")
     create_time = Column(DateTime, default=datetime.now)
     finish_time = Column(DateTime, nullable=True)
     error = Column(Text, comment="失败/取消原因")

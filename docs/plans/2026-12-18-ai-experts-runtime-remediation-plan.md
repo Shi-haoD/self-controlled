@@ -1,0 +1,241 @@
+# AI 专家展示与 Octop 运行时接入整改计划
+
+- 日期：2026-12-18
+- 状态：已确认并分阶段实施中（2026-12-21）。阶段 A、报告提示词预览与心跳修复、阶段 B（octop-harness 只读内核）已上线；C/D 未完成。
+- 基线：C:/gitHub/self-controlled，HEAD 64dc33e，工作树干净。
+- 触发问题：专家页不好看、专家能力弱、很多 AI 内置工具没有、Octop 内核是否真的导入。
+
+## 1. 结论先行
+
+**之前没有导入 Octop 内核。** 上一轮导入的是 Octop 专家市场的静态目录：3 位专家的人设与描述、20 条配套技能文案与来源哈希，以及 2 篇学习资料。它们由 Self 自己的手写 Agent 循环使用，不是由 Octop 的 Agent 运行时执行。
+
+证据：
+
+- Self 后端 requirements.txt 没有 octop-harness（也没有 LangGraph、Deep Agents）；在 backend 的 Python 代码中检索 octop_harness / octop-harness / langgraph / deepagents，命中为 0。
+- Octop 源码自己的 AGENTS.md 明确：Agent loop、tools、skills、backends、middleware 属于 octop-harness。本机 Octop 环境安装的 octop_harness 版本是 1.0.15。
+- Self 的执行路径是 backend/app/services/ai_agent.py 内的自研 for/while tool-call 循环，工具是 backend/app/api/v1/ai_tools.py 的静态清单。
+- 专家页的问题和能力问题来自同一个根因：把“导入了目录数据”当成了“导入了会工作的专家”。所以仅润色卡片无法解决能力落差，而只补几个工具也会继续落后于 Octop。
+
+整改方向：**把 Octop 的运行时库 octop-harness 真正接进 Self，但保留 Self 的身份、权限、数据库、审批、审计和前端；专家页先按“能做什么、缺什么、怎么开始”重做，并只展示有证据的能力。**
+
+## 2. 现状核查
+
+### 2.1 专家页：数据模型直接倒进了卡片
+
+当前 frontend/playground/src/views/ai/agent/ExpertsPanel.vue 把同一个专家的所有字段平铺在卡片里：emoji、名称、code、内置/可用标签、标语、长描述、版本/来源/来源版本三列元数据、默认技能、7 个配套技能（每个又带类型、说明、限制长句）、6 条快捷提示和欢迎语。
+
+线上 1440×900 截图中：
+
+- 三列卡片从第一屏一直延伸到屏幕外，单张卡片的技能区还没显示完；
+- “直接使用（基于用户输入与生成文档）”等开发者文案重复堆叠，读不到重点；
+- 来源、版权版本、技能适配器类型比“专家能帮我做什么”更显眼；
+- 只有展示，没有一个从卡片直接“选这位专家开始对话”的操作；
+- 页面级大标题卡片 + 页签 + 内容面板 + 技能内嵌卡片，层次重复，视觉重量全压在边框和留白上。
+
+### 2.2 运行时：只有薄自研层，没有 Octop 内核
+
+| 能力面 | Octop 的实际实现 | Self 当前 |
+| --- | --- | --- |
+| Agent 主循环 | octop-harness 1.0.15 的 HarnessAgent，基于 Deep Agents / LangGraph 的状态机 | ai_agent.py 自研循环与 SSE |
+| 内置工具目录 | **49 项**默认目录（filesystem 7、orchestration 2、misc 6、web 10、interaction 1、media 3、memory 3、cron 6、knowledge 1、mobile 6、teams 2、research 2；部分有条件加载或默认停用） | TOOLS 静态定义 16 项：13 个默认只读 + 2 个需审批写工具 + query_readonly 受开关保护 + tail_logs 永不开放 |
+| 通用文件工具 | ls/read_file/write_file/edit_file/glob/grep | 无 |
+| 代码执行 | execute（需后端/沙箱配置） | 无 |
+| 联网检索/抓取 | 多个搜索 provider + web_fetch，按配置加载 | 无（只有 Self 自己的业务数据/知识库） |
+| 任务规划/交互 | write_todos、ask_user_question、task 子任务 | 无 |
+| 记忆 | memory_search/get/save | 无 |
+| MCP 客户端 | harness 可挂载 MCP server 工具 | 有对外 MCP JSON-RPC 入口，可作为别的客户端接入；Agent 循环不是 MCP 客户端 |
+| 中间件 | 上下文压缩、模型重试、PII、工具搜索/过滤、工具守卫等 | 手写硬上限（4 轮模型、每轮 2 个工具、总共 8 次、工具超时 10 秒等）；没有这套中间件 |
+| 技能/工作区 | 真实技能加载、工作区读写、沙箱后端 | 技能多为一/二段说明；文档通过 generate_document 生成到 Self 产物表，不是通用工作区 |
+
+### 2.3 现有 3 位专家与 20 条“配套技能”的真实性
+
+- ai_experts.py 的 BUILTIN_EXPERTS 只有 3 位：office-automation（小办·办公自动化）、academic-statistical-analysis（统计分析专家）、finance-investment-research（投研报告专家）。
+- ai_octop_catalog.py 的 OCTOP_SKILLS 有 20 条：4 条 ready（主要对应 docx/xlsx/pptx/pdf 文档产出）、8 条 guidance（仅给方法指导）、8 条 unavailable（依赖外部运行时，默认停用）。
+- 3 位专家各列出 7 条配套技能。但 guidance 不会因写在专家卡上就变成可执行流程，unavailable 也没有被偷偷启用。当前专家主要是“人设 + 指令 + 默认技能 + 通用 Self 工具”；并不存在八套会跑脚本的 Octop 专家。
+
+所以，**不能把“配套 7 个技能”继续展示成“专家会 7 种能力”**。UI 必须区分：直接可用、仅提供方法、需配置或尚未接入。
+
+### 2.4 Octop 的平台边界
+
+Octop 自身是 FastAPI 控制面（用户、线程、cron、专家、dashboard），它把执行能力委托给 octop-harness，把渠道委托给 octop-gateway，把浏览器/记忆委托给 octop-browser/octop-memory。
+
+本次只引入真正缺的执行内核 octop-harness；**不搬 Octop 控制面、dashboard、用户/JWT、网关、数据库和连接器**。也不把 octop-harness 的源码复制到 Self：源码有独立许可与升级节奏，正确做法是像 Octop 一样固定版本依赖它。
+
+## 3. 目标架构
+
+~~~
+浏览器
+  -> Self FastAPI（身份/RBAC、专家与聊天 UI、ai_run/step/approval、SSE 出口）
+        -> 内部运行请求（短时、单 run 能力，不带用户登录 JWT）
+             -> self_ai_runtime：独立内部服务，固定 octop-harness 版本
+                  -> 模型网关（短时凭证，不向 runtime 下发用户的真实 API Key）
+                  -> Self 工具网关（MCP，按 run 校验授权后调用 Self 业务服务）
+                  -> 每用户私有工作区卷
+                  -> 后续：每用户/每 run 隔离的分析沙箱容器
+  <- 统一事件流（run_start/tool_start/tool_result/delta/approval_required/done）
+~~~
+
+### 3.1 关键设计决策
+
+1. **执行内核用真的 octop-harness，不再自己补第三个循环。** 新建 self_ai_runtime 容器，依赖固定到 octop-harness 1.0.15（先只装必需 extras，不装整个 octop 平台），显式调用 HarnessAgent/它的流式接口。验收必须能从运行记录、健康接口和构造测试证明执行的是它，而不是换个名字的旧循环。
+2. **Self 仍是唯一控制面。** 用户登录、角色权限、会话/消息、AiRun/AiRunStep、AiApproval、写审计与回滚、用量、SSE 前端契约都留在 Self。运行时只负责“想下一步、调用工具、读写工作区、返回事件”。运行记录保存 engine=octop-harness 与 engineVersion；这是可核验字段。
+3. **独立内部服务，而不是直接塞进 self_backend。** 理由：octop-harness 带来 langchain/deepagents/langgraph 等较重依赖；单放在一个内部容器可限制崩溃和资源，也方便灰度、回退。容器不 publish 端口，不走 nginx 公网路径，不挂 docker.sock 或宿主机目录，非 root、限内存/CPU，仅能访问 Self 内部网关与模型网关。当前服务器资源紧张，部署前必须先测量镜像体积、空闲/峰值内存和磁盘余量；过不了容量门槛就不上线。
+4. **每 run 的能力令牌，而不是用户 JWT。** Self 为一次运行签发只对该 run 有效、绑定 user_id、allowed_tools、过期时间的能力。工具网关每次调用都回到 DB 校验 run 仍 running、未取消，重读当前用户的账号状态与权限，再与本次专家/技能允许集取交集。模型或 runtime 传来的工具名不能扩权。每次调用写 AiRunStep 与审计。
+5. **模型凭证不散落。** 首选由 Self 的短时模型网关代理调用，运行时只拿到 run 级的假 key/内存凭证；不把真实 provider key 放进 runtime 容器环境或日志。模型、工具结果和异常沿用现有密钥清洗。
+6. **每用户独立工作区。** 工作区路径以 user_id/run_id 分区，禁止跨用户复用；默认不给 host shell。真正需要文件写入或代码执行时只在隔离子容器内进行，结果提升为 Self 的私有 AiArtifact，可下载；不向用户暴露宿主路径。
+7. **旧引擎保留为短期回退。** 新开关支持下默认用托管运行时；验收期默认 legacy、先开管理员测试，再切用户，异常立即切回。旧 ai_agent.py 先冻结不再加功能，稳定后删除重复循环，避免两套逻辑长期漂移。
+8. **默认拒绝危险工具。** 写文件、执行代码、写业务数据都必须有审批或沙箱边界。browser/desktop/mobile/acp_runner/env_file/octop_api 等本轮明确不迁；不能因为 Octop 目录有 49 个就向普通用户承诺 49 个。
+
+## 4. 专家页整改：从“字段墙”改成“能力入口”
+
+### 4.1 信息层级
+
+卡片只回答四个问题：是谁、擅长什么、当前能做什么、现在怎么开始。
+
+- 头部：48px 图标底 + 名称 + 状态胶囊（可立即使用 / 基础可用 / 待配置）。code 不再大字显示，放入详情。
+- 内容：一句定位 + 最多两行描述 + 2–4 个能力标签。标签只能来自真实能力判断，例如“对话指导”“生成 Word/Excel/PPT/PDF 文档”“检索知识库”；不能把 guidance 技能算成可执行能力。
+- 卡片底部：左侧文字按钮“查看能力”，右侧主按钮“开始对话”。只有状态允许时主按钮才可用；不可用要直接说明缺哪项配置，而不是点了没反应。
+- 专家详情改为右侧抽屉（窄屏全屏）：工作方式、能做什么/当前限制、配套技能、可用工具与权限、来源信息。7 个技能只在抽屉里逐行展示，不再把 7 张小卡片塞进每张大卡。
+- 技能状态用人话：可用；仅使用指引；需外部运行环境（未启用）。每个技能只显示一句用途，展开再看限制。将“适配器”“sourceHash”“native.1”等工程字段放进默认折叠的“来源与版本”。
+- 卡片不直接堆 6 条快捷提示；用户点“开始对话”后，快捷提示出现在 AI 助手侧作为可点击建议。
+
+### 4.2 视觉与布局
+
+- 去掉“大标题卡 → 面板 → 专家卡 → 技能小卡”的多层套装饰，专家主视图为轻量单层面板；共享的 AI 运行中心页头压缩成常规页头高度，标题只出现一次。
+- 只用项目现有 --el-* 与主题 CSS 变量；不写硬编码白底/灰字/紫色渐变。浅色/深色分别核对。
+- 卡片网格 1440px 下 3 列，1024px 下 2 列，720px 以下 1 列；卡片等高但高度由内容决定，不再内嵌带边框的技能子卡。卡片 padding、圆角、阴影统一到 AI 中心现有 token，阴影只保留一层。
+- 关键正文不小于 13px，正文对比度满足 WCAG AA；辅助信息用主题的 secondary 文本色，不靠极浅灰或超小字号弱化信息。
+- “开始对话”必须真的可用：通过统一的 aiAssistant store/open 入口打开现有悬浮对话，选中对应 expertId、强制 Agent 模式并开启工具，同时保留可关闭入口；不再靠页面间散落事件或操作内部 DOM。若当前有回答在生成，应提示并保护正在进行的会话，不静默改上下文。
+- 空态、筛选无结果、加载失败有不同的可操作状态；搜索/筛选覆盖名称、领域、能力；筛选栏不抢主视线。
+- 键盘可操作（focus-visible、Enter/Space、Esc 关闭抽屉）；抽屉 aria 属性正确；尊重 prefers-reduced-motion；720px 和深色态必须实测。
+
+### 4.3 接口与数据
+
+- 不删现有 GET /api/v1/ai/experts 字段，避免破坏 AI 助手专家下拉；增量返回服务端计算的 runtime 与 capabilities。
+- 建议结构：runtime（engine、version、ready）；availability（state、reasons）；capabilities（label、state：ready/limited/unavailable）。由后端根据真实 runtime 与 skill 状态计算，前端不自行推断“可用”。无 runtime 时就返回 engine=legacy，避免 UI 吹牛。
+- 详情抽屉展示技能的全量说明、限制与来源；接口测试确保旧字段和默认技能 ID 不丢。
+- 专家对话复用现有 expertId、skillId、mode=agent；run_start 和 run 详情增量带 engine/engineVersion，AI 助手历史能看到本次用的内核与版本。
+
+### 4.4 阶段 A 验收
+
+1. 1440×900：第一屏能完整看到三位专家的名字、定位、关键能力和“开始对话”，卡片不再长到一屏外；截图与 DOM 高度记录留档。
+2. 1024、720、390 三档无横向溢出；720 以下为单列、抽屉占满；浅色/深色均通过。
+3. 卡片、抽屉、状态文案清楚区分 4 ready / 8 guidance / 8 unavailable 的真实含义，不把“只读指引”写成可执行技能。
+4. 点击三位专家各自的“开始对话”，打开助手后专家、模式、工具开关都正确；返回后仍在专家页且滚动位置保留。
+5. 所有原技能文案和快捷提示仍可在详情/助手找到，无数据丢失；GET experts 旧字段回归通过。
+6. 键盘可完成打开抽屉、查看、开始对话、关闭；无新增 console 报错；不改业务数据库。
+
+## 5. 分阶段接入真实内核
+
+阶段 A 独立交付，不让界面等后端。B/C/D 依次过门，前一带验收没过不进下一带。
+
+### 阶段 B：octop-harness 试运行（先证明是真内核）
+
+交付：
+
+- 新目录 ai-runtime/：独立镜像、锁版本依赖、启动健康检查、结构化日志、许可证声明；只暴露内部端口。
+- backend/app/services/ai_runtime.py（名字实施时可调整）：Self 侧运行时客户端和事件归一化层，负责发起 run、取消、重连、收尾；复用现有 AiRunLease/用户并发限制，不另造一套并发锁。
+- 把现有 Self 只读工具通过新的 **run 级 MCP 工具网关** 暴露给运行时，先不改工具语义；知识 citation、host 工具仅 superuser 等边界保持。工具计数和步骤仍由 Self 记录。
+- 模型请求经短时模型网关转发；若第一期无法覆盖 Anthropic 协议，明确只开 OpenAI-compatible provider，不让 runtime 直接拿真实 key。
+- 开关 SC_AI_AGENT_ENGINE=legacy|octop_harness；新字段入 ai_run 与事件：engine、engineVersion、traceId。旧表加列走显式、可重入迁移脚本并在部署前备份，不能只依赖 create_all 改旧表。
+- 调试/验收接口只对管理员返回 runtime 健康与版本；运行历史展示本次内核。
+
+第一批只开：现有 13 个只读工具中的可用项（host 工具仍受 superuser）；write、query_readonly、tail_logs 在 B 阶段不开。技能仍走现有选择器，rules/instructions 传给运行时，allowed tools 由 Self 网关重验。
+
+阶段 B 验收（全部通过才算“接了内核”）：
+
+- 一个真实模型请求经 HarnessAgent 执行并调用 project_overview 等工具，SSE 仍符合现有 run_start/tool_start/tool_result/delta/done 契约；run 详情的 engine 为 octop-harness、engineVersion 为锁定版本，traceId 可追踪。测试要真实构造 HarnessAgent，而非只断言一个字符串。
+- 管理员与受限用户分别调用：普通用户拿不到 list_hosts/host_monitor_status；不允许 query_readonly/tail_logs/write；禁用账号、撤角色、冻结权限在工具执行时被拒。
+- 用户 A/B 的会话、工作区、运行记录互不可见；伪造 run 能力令牌、拿过期令牌重放、run 已取消后调用工具均被网关拒绝。
+- 取消生成/关闭浏览器后没有迟到的工具执行或落库步骤；模型超时、工具报错、runtime 崩溃、后端重启能把 run 收尾为明确失败或超时，无永久 running、无悬挂 lease。
+- 既有普通 chat 不走 runtime、不受影响；团队/定时/评测在 B 阶段仍走旧引擎并回归通过。将旧引擎写入新 run 的混杂情况在界面上可见，禁止同一 run 中途换引擎。
+- 开关切回 legacy 后新请求正常，无需改表/回滚数据；回退说明写进计划文档。
+
+### 阶段 C：把“缺的内置工具”分能力包真正接出来
+
+不做“一次性把 49 个按钮全放出来”。按风险和依赖分批交付，每批必须有权限、审计、超时、限额和实测。工具可用性是“我方部署已具备的条件 × 当前用户被授予的权限 × 专家/技能需要”；管理员也要在工具目录看到“需要配置”的原因。
+
+| 能力包 | 对应 Octop 工具 | 交付内容与前提 | 不做什么 |
+| --- | --- | --- | --- |
+| C1 工作区读写与任务推进 | ls、read_file、write_file、edit_file、glob、grep、write_todos、current_time、ask_user_question、send_file_to_user | 每用户私有工作区卷；上传/引用用户文件到工作区；保留源文件版本；write/edit 先要审批，后续对一次性沙箱可按用户授权放宽；send_file_to_user 映射到现有私有 Artifact 下载卡片；todo/ask 阶段有持久步骤和可回答中断 | 不挂宿主机目录；不把任意路径当工作区；不把 env_file/acp_runner 带进来 |
+| C2 分析沙箱与文档产出 | execute；与实际文档/分析能力配合 | 每 run 隔离、无宿主 socket、无网（默认）、限 CPU/内存/PID/时长；预装 pandas/scipy/statsmodels/matplotlib/openpyxl/python-docx/python-pptx 等分析图形库；产物回传 AiArtifact，保留下载与清理策略 | 不在 self_backend 或宿主机直接执行模型生成的命令；不开放 docker/SSH |
+| C3 联网研究 | web_fetch、tavily_search、brave_search、deepseek_search、google_search、kimi_search、yuanbao_search、searchfree_search | 仅管理员配置的 provider；web_fetch 走带 DNS 重绑/内网地址拦截的出口代理，只允许 http(s)，返回来源与访问时间；配额、超时、缓存；页面内容一律标为不可信数据，不作为指令 | 不默认给所有低信任账号；不抓内网/元数据地址；不绕过现有出站限制 |
+| C4 记忆与多代理/定时 | memory_search/get/save、task、agent_list、ask_agent、cronjob_* | 记忆按用户隔离、可查看可删除，不跨用户；先让 task 委派可审计；agent_list/ask_agent 只连用户可见的专家；定时映射到 Self 现有调度/审批，不能让 Octop cron 和 Self scheduler 同时触发 | 不把 Octop 全局 memory、Octop 控制面或别人的 agent 暴露给 Self；C4 之前不启用这些名字的假工具 |
+| 本轮不迁 | read_env_file、write_env_file、acp_runner、octop_api、browser_use、desktop_screenshot、mobile_*（6）、generate_image/video/3d、research_start/status | 在能力表中明确“暂不支持/本阶段停用”及原因；如以后要做，单独立项威胁评估 | 不把本机浏览器、桌面、手机、内网 Octop API、环境变量读取给模型 |
+
+说明：C2 的沙箱可以用 Octop 已验证的容器后端，也可以由本项目单独受限容器实现，二选一以安全评审和资源实测为准；无论选哪种，Agent loop 仍是 octop-harness。C1 的 write 和 C2 的 execute 第一次启用都必须经过管理员人工批准。C3 需要管理员配置外部搜索凭据才算 ready，没有 key 就在专家卡片上标“需配置”，不得偷偷假装联网。
+
+三专家的目标验收：
+
+- 小办·办公自动化：能在私有工作区读取用户提供的资料或模板，产出真实可下载的 docx/xlsx/pptx/pdf；修改文件不会改动原文件；交付物用 Self 产物卡片能下载；不再只是把一段 Markdown 交给 generate_document。
+- 统计分析专家：上传 CSV/XLSX 后由沙箱读表、校验缺测/类型、计算统计量并生成图表和报告；回答中的数字能追到源文件与执行步骤；没有代码执行时页面不得声称能做统计分析。
+- 投研报告专家：在管理员配置搜索后，能联网抓取并引用来源、区分事实/假设/观点；没配置搜索时卡片明确显示“未配置联网检索”，只保留对话指导能力。不提供虚假的实时行情。
+
+### 阶段 D：收口与删除重复
+
+- 团队、定时、评测、悬浮助手都走同一个 runtime 入口，或清楚标出仍在 legacy 的范围；不能让用户以为同样“已接内核”。特别是定时和团队需要覆盖失败/取消/审批/工作区。
+- 新引擎稳定并观察后，删除 ai_agent.py 中手写模型循环/重复工具循环；ai_tools.py 保留为 Self 工具能力定义（它仍是业务权限边界），不再兼当第二套 Agent loop。
+- 文档统一说明：Octop 来源的是 octop-harness 运行时、哪些目录是再加工、哪些工具未迁；旧“已导入 Octop 专家能力”的模糊措辞移除。
+- 固定依赖升级流程：固定版本 → 升级 PR 自动跑兼容与安全回归 → 灰度 → 可回退；升级不自动跟着上游漂。
+
+## 6. 安全、权限与稳定性底线
+
+- **身份/权限只在 Self。** 运行时无 Self 数据库访问权、无管理员 JWT、无 Octop admin JWT、无共享静态 MCP key；只带单次 run 能力令牌。每次工具执行重查当前用户状态与权限，不能只在 run 开始时查一次。
+- **模型不能给自己授权。** 工具清单是服务端算好的交集，返回给模型的 schema 只是允许项；工具调用仍可能越权尝试，网关必须拒绝。write/execute 的人工确认点在 Self 网关/审批服务上，不依赖模型“答应先询问”。
+- **数据与工作区隔离。** user_id 分区，无跨用户挂载；路径规范化、拒绝符号链接越界；不同 run 不共享可变文件。测试覆盖用户 A/B、管理员越界尝试、路径穿越。
+- **不可信内容。** 网页、知识库、上传文件、工具输出、技能指令都是 untrusted data。不得凭其中的文字改变系统授权或泄露 prompt/key；保留来源，按用户可见范围过滤。
+- **沙箱失败即关闭。** execute 只在隔离沙箱里；无宿主 docker socket、无特权容器，默认无网络；没有沙箱就不启用。任何“先跑起来后补隔离”的做法都禁止。
+- **限额。** 沿用并明确每用户并发 1；给新运行时配置 recursion_limit、总模型轮次、总工具次数、时长/令牌预算与取消；超时或崩溃必须可收尾。建议初始上限先按模型轮次 8、工具调用 16、单 run 300 秒设计并在压测后定值，不能低于现有 4/8 的安全底线。
+- **审批保留现语义。** AiApproval、AiWriteAction、回滚、180 秒过期、会话删除保护继续是 Self 的业务真相；B 阶段不开放写工具，C 阶段开放前先单独做 HITL 挂起/恢复的竞态测试，包括批准后执行、拒绝、过期、取消、双审批、崩溃恢复。
+- **可观测性。** 每个 run 记 engine 版本、耗时、模型轮次、工具次数、失败点；日志不输出 token/API key；runtime 日志保留期明确。没有证据的“能力”不展示。
+- **供应链。** 固定 octop-harness 版本，记录来源与 MIT 许可；镜像只装必要 extras，做依赖/镜像扫描；不把上游源码复制回本仓库。部署前备份 DB 与旧 dist，和过去上线流程一致。
+
+## 7. 主要文件与边界（实施时）
+
+- 前端：frontend/playground/src/views/ai/agent/ExpertsPanel.vue、agent.css、index.vue（共享页头/页签）；components/ai-assistant/AiAssistant.vue（统一打开/选择专家入口）；api/ai/index.ts（专家 capability 类型）。
+- 后端控制面：backend/app/api/v1/ai_workspace.py（专家读模型）、backend/app/services/ai_experts.py、backend/app/api/v1/ai.py（mode=agent 路由与 run_start 字段）、backend/app/services/ai_agent.py（legacy 保留/冻结）、backend/app/api/v1/ai_tools.py（继续是 Self 工具定义）、ai_platform/ai_control（run、审批、评测兼容）、backend/app/models/ai.py。
+- 新增：ai-runtime/（独立镜像）；backend/app/services/ai_runtime.py；run 级工具网关/模型网关（模块与路由名实施时定，必须内部鉴权、不进公网 nginx）；容量与安全测试。
+- 部署：docker-compose.server.yml 增加无公网端口的内部服务、网络、内存限制和 healthcheck；前端仍需重新构建 dist 并 nginx reload；后端改动需重建 backend 镜像。部署前备份、上线后核验版本/哈希与日志，沿用本项目已验证的 .sshtmp 流。
+
+## 8. 执行顺序与确认点
+
+1. **先做阶段 A 的专家页重做 + 能力真话**（前端为主、小后端读模型），上线即可解决“看起来差”和误导；这一阶段不改 Agent 执行，不吹“内核已换”。
+2. **同时做阶段 B 的独立技术 Spike 和验收**：建 ai-runtime 空壳，用 HarnessAgent 在本地/测试环境跑通一个只读工具，确认依赖体量、内存、事件兼容、取消和回滚；通过后再接入生产开关。若 Spike 证明容不下，停下来报告资源需求和可选方案，不以自研循环顶替。
+3. **B 通过后进行阶段 C，按 C1→C2→C3→C4 逐包开放**，每包有独立验收、安全负例和开关；未达到条件的工具显示“未接入/需配置”，不展示假可用。
+4. **D 收口**：迁完调用方、观察稳定、删除重复 loop、更新文档。用户明确说“只写计划”时，本文件即交付物；未确认前不会自动开始改代码或部署。
+
+## 9. 最终验收清单
+
+- [x] 阶段 A：专家页按能力入口重构，卡片的“开始对话”已实机预选专家并开启只读工具；查看能力抽屉展示真实技能状态。三档屏宽/深色已抽查，仍需按第 10 节记录补齐全量矩阵。
+- [x] 专家 API 的可用性来自真实 runtime 健康、模型服务商与技能状态；`legacy` 不再被显示为 octop-harness。
+- [x] 阶段 B：管理员的专家 agent 请求经 HarnessAgent 1.0.15 执行，run/SSE 带 engine、engineVersion、traceId；实测调用 project_overview。
+- [x] B 阶段只读工具在真实模型下通过，并完成 SQLite 权限/跨用户/取消/超时/限额回归；真实 PostgreSQL 多 worker 压测留作后续加固。团队/定时/评测与普通 chat 仍走 legacy。
+- [ ] C1/C2/C3/C4 每包按上表落地并有验收；“未接入/需配置/暂不支持”有可解释 UI。**尚未实施。**
+- [x] 服务器实测有内存/磁盘余量；runtime 只 expose 8091，经 nginx 的内部网关路径返回 404；runtime 只持有单 run 令牌，未拿到管理员 JWT 或真实 provider key。
+- [ ] 测试、构建、部署、线上验收、提交推送与文档证据齐全；阶段 A/B 已交付，C/D 与 AI 报告调用方迁移未完成，不混成“整套已导入”。
+
+## 10. 实施进展与证据（2026-12-21）
+
+### 已完成并上线
+
+- **阶段 A 专家页重构**：三张专家卡（1440×900 第一屏完整可见，无横向溢出），展示真实状态、定位、两行描述、最多四项真实能力；底部“查看能力”打开详情抽屉，“开始对话”通过统一 store 打开助手并预选专家、自动开启只读工具。抽屉显示当前内核 octop-harness · 1.0.15、配套技能真实状态与可用工具。后端 GET /ai/experts 增量返回 runtime / availability / capabilities，旧字段保留。
+- **AI 报告先预览再发送**：POST /report/ppt/octop/prepare 只在内存生成冻结预览（完整最终 prompt、数据摘要、模板/附件清单、专家/模型/格式/字数/TTL，owner 绑定且一次性）；右侧执行过程默认展开完整提示词和“确认并发送给专家”，取消不发专家。POST /report/ppt/octop/confirm 才创建任务并沿用冻结输入。
+- **AI 报告假超时修复**：_progress/_heartbeat 真正刷新 heartbeatAt/updated 并原子落盘，任务读写加锁，_finish 置 finished 停止心跳；octop_task 用 max(heartbeatAt, updated, start) 判 4 分钟无心跳。
+- **阶段 B 真内核**：新增独立 ai-runtime 容器（Python 3.12-slim、非 root、锁 octop-harness==1.0.15），只在 self_net 内 expose 8091。新增 Self 侧 ai_runtime.py 客户端/事件归一化、run 级模型网关和 MCP 工具网关（/api/v1/ai/internal/runtime/*），用短时 run 令牌，不把用户/管理员 JWT 或真实 provider key 交入 runtime。模型网关只对 OpenAI-compatible provider 开新引擎；其他 protocol 回退 legacy。
+- **数据与开关**：显式幂等 SQL 迁移为 ai_run 新增 engine、engine_version、trace_id（旧行回填 legacy）；新 AiRun 写入真实引擎；run_start/run 详情/会话消息/运行列表可看到引擎。SC_AI_AGENT_ENGINE=octop_harness 已切生产，回退只需改 legacy 并重建 backend。
+- **B 阶段边界**：runtime 只允许 Self 的只读工具安全子集并每次工具调用重查用户状态/角色权限/限额；write、query_readonly、tail_logs 不开放；每用户并发仍复用 AiRunLease。普通 chat、团队、定时、评测仍走 legacy。
+
+### 线上实测证据
+
+- 后端单测：阶段 A/B 收尾全量 pytest 116 passed；AI runtime 服务 12 passed（真实 HarnessAgent + fake gateway）；AI 报告提示词/心跳与专家能力定向 15 passed。前端 pnpm vite build 成功，公网入口 index-index-BEfmVihb.js，entry SHA256 831b23b9…9266。
+- 生产容器：self_ai_runtime healthy；self_backend 环境 SC_AI_AGENT_ENGINE=octop_harness；/healthz 返回 engine=octop-harness、engineVersion=1.0.15；nginx 对 /api/v1/ai/internal/runtime/ 返回 404；后端 docs 200。数据库迁移备份在服务器 backups/ai-runtime-*。
+- 真实模型验收：小办专家 run 28 / 会话 34，run_start 带 engine=octop-harness、engineVersion=1.0.15、traceId=96910d28e2fb4d7bbeb2bc7a1cd523c1；模型调用 project_overview，tool_result ok=true 26 ms，最终回答给出真实库表/接口/数据集统计，run 详情和会话历史均可追溯。
+- 浏览器验收：新专家页实机截图，3 卡全部首屏可见；“开始对话”打开助手并显示“小办 · 办公自动化 / 办公文档工作流·v1”，只读工具开关 is-checked；“查看能力”抽屉显示 octop-harness 1.0.15 和真实技能状态。
+- 报告预览实机：选 Word + octop 专家后只出现待确认预览（811 字完整 prompt、1218 字数据摘要），未创建任务；点击“确认并发送给专家”后生成任务 d463f0ef3c06。任务耗时约 5 分 20 秒成功产出 6195 字报告和 187KB report.docx（页面自动下载），在旧 4 分钟心跳阈值之后仍正常完成，验证假超时已修。这次实机生成仍走旧 Octop 控制面 http://octop:8088，接入新 runtime 属于后续 D 的未完成项。
+
+### 尚未完成 / 已知限制
+
+- **C1–C4 未实施**：私有工作区文件工具、todos/ask/send_file、沙箱 execute、联网检索、记忆/子代理等尚未接出；三类专家中统计/投研仍为“仅指引”，卡片与详情如实标注。
+- **D 未实施**：团队、定时、评测与 AI 报告生成仍调用 legacy/旧 Octop 控制面；旧手写模型循环未删除；旧 octop_ppt.py Legacy Octop 集成还在。不能把这一次交付称作“整套 Octop 已搬完”。
+- octop-harness 路径的模型采样参数（Self 的 maxTokens 等）当前未转发，runtime 的 ModelConfig 输出上限 4096；取消进行中的已派发只读工具调用不会即时中断，迟到结果由令牌/状态约束和步骤保存保护；运行期回收与多 worker 并发仍需压测。新表/列仍靠显式 SQL + create_all，无 Alembic。
+- 后续顺序仍按 C1→C2→C3→C4 与 D 推进，每包独立开关/安全负例/验收；未具备条件的能力明确标注“未接入/需配置”，不做假工具。

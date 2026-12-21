@@ -57,26 +57,32 @@ AGENTS_DIR = os.getenv("OCTOP_AGENTS_DIR", "/octop-agents")
 OCTOP_DB = os.getenv("OCTOP_DB", "/octop-data/octop.db")
 DEFAULT_EXPERT = os.getenv("OCTOP_EXPERT", "drcnet-report")
 TASKS: Dict[str, Dict[str, Any]] = {}
+# 任务字典会被多个线程同时改：worker、进度 ticker、心跳回调、以及查询接口的 stale 检测
+_TASKS_LOCK = threading.RLock()
 
 
 TASK_DIR = os.environ.get("OCTOP_TASK_DIR") or "/app/uploads/ppt-tasks"
 
 
 def _save_task(tid: str) -> None:
-    """任务落盘：后端重启后历史步骤仍然可看"""
-    t = TASKS.get(tid)
-    if not t:
-        return
-    t["updated"] = time.time()
-    try:
-        os.makedirs(TASK_DIR, exist_ok=True)
-        path = os.path.join(TASK_DIR, f"{tid}.json")
-        tmp = path + ".tmp"
-        with io.open(tmp, "w", encoding="utf-8") as fp:
-            json.dump(t, fp, ensure_ascii=False, default=str)
-        os.replace(tmp, path)
-    except Exception:  # noqa: BLE001
-        pass
+    """任务落盘：后端重启后历史步骤仍然可看；同时刷新真实心跳时间。"""
+    with _TASKS_LOCK:
+        t = TASKS.get(tid)
+        if not t:
+            return
+        now = time.time()
+        t["updated"] = now
+        t["heartbeatAt"] = now
+        try:
+            os.makedirs(TASK_DIR, exist_ok=True)
+            path = os.path.join(TASK_DIR, f"{tid}.json")
+            # 不同线程同时保存时不能共用同一个 .tmp，否则可能把半成品换上去
+            tmp = f"{path}.{threading.get_ident()}.tmp"
+            with io.open(tmp, "w", encoding="utf-8") as fp:
+                json.dump(t, fp, ensure_ascii=False, default=str)
+            os.replace(tmp, path)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _load_task(tid: str) -> Optional[Dict[str, Any]]:
@@ -145,18 +151,23 @@ def _mcp_audit_steps(tid: str) -> None:
 
 def _finish(tid: str, ok: bool = True, error: Optional[str] = None) -> None:
     """收尾：状态置 done/failed，供前端轮询"""
-    t = TASKS.get(tid)
-    if not t:
-        return
     try:
         _mcp_audit_steps(tid)
     except Exception:  # noqa: BLE001
         pass
-    t["status"] = "done" if ok else "failed"
-    t["error"] = error
-    t["end"] = time.time()
-    t["cost"] = round(t["end"] - t.get("start", t["end"]), 1)
-    _save_task(tid)
+    with _TASKS_LOCK:
+        t = TASKS.get(tid)
+        if not t:
+            return
+        now = time.time()
+        t["status"] = "done" if ok else "failed"
+        t["error"] = error
+        t["end"] = now
+        t["cost"] = round(now - float(t.get("start") or now), 1)
+        # 之前这里漏了 finished → 报告任务 done 后 ticker 仍无限循环，还可能补进度步骤
+        t["finished"] = True
+        t["finishedAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        _save_task(tid)
 
 
 def _b64u(raw: bytes) -> bytes:
@@ -234,20 +245,21 @@ def octop_post(path: str, body: Dict[str, Any], timeout: float = 60.0) -> Any:
 
 
 def _step(tid: str, title: str, status: str = "ok", detail: str = "") -> None:
-    t = TASKS.get(tid)
-    if not t:
-        return
-    t["steps"].append(
-        {
-            "key": f"s{len(t['steps'])}",
-            "title": title,
-            "status": status,
-            "detail": detail,
-            "at": time.strftime("%H:%M:%S"),
-        }
-    )
-    t["updated"] = time.strftime("%H:%M:%S")
-    _save_task(tid)
+    with _TASKS_LOCK:
+        t = TASKS.get(tid)
+        if not t:
+            return
+        t["steps"].append(
+            {
+                "key": f"s{len(t['steps'])}",
+                "title": title,
+                "status": status,
+                "detail": detail,
+                "at": time.strftime("%H:%M:%S"),
+            }
+        )
+        # 注意：updated 只能是 epoch 数字，之前先写 "%H:%M:%S" 字符串再被 _save_task 覆盖很脆弱
+        _save_task(tid)
 
 
 def _agent_mode(agent: Dict[str, Any]) -> str:
@@ -459,30 +471,43 @@ async def _chat(agent_id: str, text: str, tid: str, on_frame=None, model: str = 
 
 
 def _progress(tid: str, note: str = "") -> None:
-    """每 20 秒刷新一次「进度」步骤：已用时长 + 帧数 + outbox 状态，保证界面一直有正向反馈"""
-    t = TASKS.get(tid)
-    if not t or t.get("finished"):
-        return
-    started = float(t.get("start") or time.time())
-    el = int(time.time() - started)
-    frames = int(t.get("frames") or 0)
-    steps = t["steps"]
-    box = t.get("outbox") or ""
-    files = 0
-    if box and os.path.isdir(box):
-        files = len([x for x in os.listdir(box) if x.lower().endswith((".pptx", ".ppt"))])
-    title = f"进度 · 已 {el // 60} 分 {el % 60:02d} 秒"
-    detail = f"收到 {frames} 帧 · outbox {files} 个文件" + (f" · {note}" if note else "")
-    if steps and steps[-1]["title"].startswith("进度"):
-        steps[-1].update(title=title, at=time.strftime("%H:%M:%S"), detail=detail, status="ok")
-    else:
-        _step(tid, title, "ok", detail)
+    """每 20 秒刷新一次「进度」步骤：已用时长 + 帧数 + outbox 状态，保证界面一直有正向反馈。
+
+    这个函数同时是长任务的心跳：即使步骤标题没变（原地更新），也必须刷新
+    updated / heartbeatAt 并落盘 —— 否则 /ppt/octop/task/{tid} 的 4 分钟 stale 检测
+    会把仍在正常工作的任务误判为中断。
+    """
+    with _TASKS_LOCK:
+        t = TASKS.get(tid)
+        if not t or t.get("finished"):
+            return
+        started = float(t.get("start") or time.time())
+        el = int(time.time() - started)
+        frames = int(t.get("frames") or 0)
+        steps = t["steps"]
+        box = t.get("outbox") or ""
+        files = 0
+        if box and os.path.isdir(box):
+            files = len([x for x in os.listdir(box) if x.lower().endswith((".pptx", ".ppt"))])
+        title = f"进度 · 已 {el // 60} 分 {el % 60:02d} 秒"
+        detail = f"收到 {frames} 帧 · outbox {files} 个文件" + (f" · {note}" if note else "")
+        if steps and steps[-1]["title"].startswith("进度"):
+            steps[-1].update(title=title, at=time.strftime("%H:%M:%S"), detail=detail, status="ok")
+        else:
+            steps.append(
+                {
+                    "key": f"s{len(steps)}",
+                    "title": title,
+                    "status": "ok",
+                    "detail": detail,
+                    "at": time.strftime("%H:%M:%S"),
+                }
+            )
+        _save_task(tid)  # 原地更新也要落盘并刷新心跳
     try:
         _mcp_audit_steps(tid)
     except Exception:  # noqa: BLE001
         pass
-    else_note = None
-    _ = else_note
 
 
 def _start_ticker(tid: str) -> None:
@@ -504,20 +529,24 @@ def _start_ticker(tid: str) -> None:
 
 
 def _heartbeat(tid: str, frames: int) -> None:
-    """长任务给个「还在跑」的活口：同一条步骤原地更新，不刷屏"""
-    t = TASKS.get(tid)
-    if not t:
-        return
-    t["frames"] = int(frames)
-    started = float(t.get("start") or time.time())
-    mins = max(1, int((time.time() - started) / 60))
-    title = f"octop 处理中 · 已 {mins} 分钟 · {frames} 帧"
-    steps = t["steps"]
-    detail = "专家在逐页分析模板并改写内容，页数越多越久（20 页约 10-20 分钟）"
-    if steps and steps[-1]["title"].startswith("octop 处理中"):
-        steps[-1].update(title=title, at=time.strftime("%H:%M:%S"), detail=detail)
-    else:
-        _step(tid, title, "ok", detail)
+    """长任务给个「还在跑」的活口：同一条步骤原地更新，不刷屏；同时刷新真实心跳。"""
+    with _TASKS_LOCK:
+        t = TASKS.get(tid)
+        if not t or t.get("finished"):
+            return
+        t["frames"] = int(frames)
+        started = float(t.get("start") or time.time())
+        mins = max(1, int((time.time() - started) / 60))
+        title = f"octop 处理中 · 已 {mins} 分钟 · {frames} 帧"
+        steps = t["steps"]
+        detail = "专家在逐页分析模板并改写内容，页数越多越久（20 页约 10-20 分钟）"
+        at = time.strftime("%H:%M:%S")
+        if steps and steps[-1]["title"].startswith("octop 处理中"):
+            steps[-1].update(title=title, at=at, detail=detail)
+        else:
+            steps.append({"key": f"s{len(steps)}", "title": title, "status": "ok", "detail": detail, "at": at})
+        # 原地更新步骤后必须落盘：updated / heartbeatAt 是 stale 检测的依据
+        _save_task(tid)
 
 
 def _frame_step(d: Dict[str, Any]) -> Optional[str]:
@@ -981,6 +1010,144 @@ def _deck_check(path: str, pages: int, want: int, fixes: List[str] | None = None
     return bad[:12]
 
 
+_PPT_DEFAULT_DATASETS = ["daily_by_project", "daily_by_month", "ledger"]
+# prepare 阶段还不能创建 agent（不能知道 aid）。prompt 里的 inbox/outbox 本来就是相对工作目录的，
+# 所以 {work} 统一用这段相对描述，避免在给用户确认的提示词里写一个尚不存在的绝对路径。
+_PPT_WORK_LABEL = "当前专家 agent 的工作目录（以下路径均相对于它）"
+
+
+def _norm_codes(raw: Any, default: Optional[List[str]] = None) -> List[str]:
+    """把数据集编码统一成去空列表；字符串按单个编码处理（旧写法会逐字符拆分）。"""
+    if isinstance(raw, str):
+        vals: List[Any] = [raw]
+    elif isinstance(raw, (list, tuple, set)):
+        vals = list(raw)
+    else:
+        vals = []
+    codes = [str(c).strip() for c in vals if str(c).strip()]
+    if not codes and default:
+        return list(default)
+    return codes
+
+
+def _ppt_dims_text(codes: List[str]) -> str:
+    try:
+        from app.api.v1.dataset import DATASETS
+
+        names = []
+        for c in codes:
+            for d in DATASETS:
+                if d.get("code") == c:
+                    names.append(f"{d.get('name')}（{d.get('desc')}）")
+                    break
+        return "；".join(names)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _compose_ppt_prompt(extra: str, codes: List[str], template_file: str = "") -> str:
+    """PPT 的最终提示词；prepare 与确认后的 worker 必须使用同一份。"""
+    _lib = _prompt_lib("ppt_octop")
+    _tpl_desc = f"inbox/{template_file}" if template_file else "无模板（自行设计版式）"
+    parts: List[str] = []
+    if _lib:
+        parts.append(
+            _lib.replace("{work}", _PPT_WORK_LABEL)
+            .replace("{template}", _tpl_desc)
+            .replace("{data_hint}", "inbox/data.md（摘要）+ 可调 MCP 工具查真实数据库")
+            .replace("{pages}", "按模板页数；没有模板就 15-22 页")
+            .replace("{extra}", extra or "无")
+        )
+    else:
+        if extra:
+            parts.append(extra)
+        parts.append("数据：inbox/data.md —— 真实工作记录，数字必须原样使用，不许编造。")
+        dims = _ppt_dims_text(codes)
+        if dims:
+            parts.append("数据维度：" + dims)
+        if template_file:
+            parts.append(f"模板：inbox/{template_file} —— 沿用它的版式与配色。")
+    if extra and "{extra}" not in (_lib or ""):
+        parts.append("补充要求：" + extra)
+    if template_file and "{template}" not in (_lib or ""):
+        parts.append(f"模板：inbox/{template_file} —— 沿用它的版式与配色。")
+    parts.append(
+        "你已接入 self-controlled MCP 服务（工具：project_overview / list_tables / describe_table / "
+        "list_datasets / preview_dataset / report_history / query_readonly / api_routes）。"
+        "需要核对明细数据时请直接调用 MCP 工具查真实数据库，不要只依赖 data.md，也不要编造数字。"
+    )
+    prompt = "\n\n".join(parts)
+    if "outbox/result.pptx" not in prompt:
+        prompt += "\n\n产物：outbox/result.pptx（位于当前专家 agent 的工作目录；写完只回一行 DONE）。"
+    return prompt
+
+
+def _report_template_note(template_file: str) -> str:
+    if not template_file:
+        return ""
+    return f"\n模板：inbox/{template_file} —— 参考它的章节结构、标题风格与用词，但不要照抄内容。"
+
+
+def _compose_report_prompt(
+    *, expert: str, pkind: str, year: int, period: str, extra: str, fmt: str, template_file: str = ""
+) -> str:
+    """文字报告的最终提示词；prepare 与确认后的 worker 必须使用同一份。"""
+    _period_txt = period or (str(year) + " 年")
+    _tpl_note = _report_template_note(template_file)
+    _lib = _prompt_lib(pkind)
+    _tpl_name = template_file or "无"
+    if _lib:
+        prompt = _lib
+        if extra:
+            prompt += "\n\n补充要求：" + extra
+        prompt += (
+            "\n\n数据：inbox/data.md —— 真实工作记录，数字必须原样使用，不许编造。"
+            "\n你已接入 self-controlled MCP 服务（工具：project_overview / list_tables / describe_table / "
+            "list_datasets / preview_dataset / report_history / query_readonly / api_routes），"
+            "需要明细数据请直接调用 MCP 工具查询真实数据库。"
+            "\n交付：把报告正文写入 outbox/report.md（Markdown，供系统预览）。"
+        )
+    else:
+        prompt = (
+            f"请以「{expert}」的专业身份，基于 inbox/data.md 里的真实工作数据，"
+            f"写一份 {_period_txt} 的{PROMPT_KIND_CN.get(pkind, '工作总结报告')}。\n"
+            "要求：Markdown 输出；所有数字必须来自 data.md 或 MCP 查询，不要编造；"
+            "每段先用一句话给结论再给依据。"
+            + _tpl_note + "\n"
+            f"写完后把全文保存到 outbox/report.md。{('补充要求：' + extra) if extra else ''}"
+        )
+    if _tpl_note and _tpl_note not in prompt:
+        prompt += _tpl_note
+    prompt = prompt.replace("{period}", _period_txt).replace("{template}", _tpl_name)
+    # 运行时格式约束：覆盖提示词库里的「输出纯 Markdown」等冲突要求
+    prompt += format_instruction(fmt, "octop")
+    return prompt
+
+
+def _resolve_template_info(raw_id: Any) -> Optional[Dict[str, Any]]:
+    """本地查模板行与文件（不访问 octop）。找不到返回 None，由调用方决定降级或报错。"""
+    if raw_id in (None, "", 0, "0"):
+        return None
+    try:
+        tid = int(raw_id)
+    except (TypeError, ValueError):
+        return None
+    db = SessionLocal()
+    try:
+        row = db.query(BizPptTemplate).filter(BizPptTemplate.id == tid).first()
+        if not row or not getattr(row, "file_url", None):
+            return None
+        name = str(getattr(row, "name", "") or "模板")
+        file_url = str(row.file_url)
+    finally:
+        db.close()
+    src = os.path.join("/app", file_url.lstrip("/"))
+    if not os.path.exists(src):
+        return None
+    ext = os.path.splitext(src)[1].lower() or ".pptx"
+    return {"id": tid, "name": name, "fileName": "template" + ext, "src": src}
+
+
 def _rebind(aid: str, tid: str, label: str = "新开会话") -> bool:
     """开一个全新 thread；用于 octop 断线/会话异常后重问"""
     try:
@@ -1026,100 +1193,57 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
             except OSError:
                 pass
 
+        prep = body.get("_prepared") if isinstance(body.get("_prepared"), dict) else None
+        tpl_id = body.get("templateId") or ((prep or {}).get("template") or {}).get("id")
         tpl_path = ""
-        tpl_id = body.get("templateId")
-        if tpl_id:
-            db = SessionLocal()
-            try:
-                tpl = db.query(BizPptTemplate).filter(BizPptTemplate.id == int(tpl_id)).first()
-                if tpl and tpl.file_url:
-                    src = os.path.join("/app", tpl.file_url.lstrip("/"))
-                    if os.path.exists(src):
-                        _ext = os.path.splitext(src)[1].lower() or ".pptx"
-                        tpl_path = os.path.join(inbox, "template" + _ext)
-                        shutil.copyfile(src, tpl_path)
-                db.close()
-            finally:
-                db.close()
-            _step(tid, "投放模板", "ok" if tpl_path else "warn", os.path.basename(tpl_path) if tpl_path else "无模板，按纯文本生成")
+        if prep is not None:
+            # 确认后的任务完全使用 prepare 时冻结的 prompt / 数据 / 模板，保证与用户看到的一致
+            _tpl = prep.get("template") or {}
+            if _tpl.get("src"):
+                _tname = str(_tpl.get("fileName") or ("template" + (os.path.splitext(str(_tpl["src"]))[1].lower() or ".pptx")))
+                tpl_path = os.path.join(inbox, _tname)
+                shutil.copyfile(str(_tpl["src"]), tpl_path)
+                _step(tid, "投放模板", "ok", os.path.basename(tpl_path))
+            else:
+                _step(tid, "不传模板", "ok", "未选模板，inbox 里不会放任何模板文件（专家自行设计版式）")
+            digest = str(prep.get("dataMd") or "")
+            with open(inbox + "/data.md", "w", encoding="utf-8") as _df:
+                _df.write(digest)
+            _step(tid, "投放数据", "ok" if digest else "warn", f"{len(digest)} 字 → data.md")
+            codes = _norm_codes(body.get("datasets") or (prep.get("meta") or {}).get("datasets"), _PPT_DEFAULT_DATASETS)
+            extra = str(body.get("extra") or "").strip()
+            prompt = str(prep.get("prompt") or "")
         else:
-            _step(tid, "不传模板", "ok", "未选模板，inbox 里不会放任何模板文件（专家自行设计版式）")
+            if tpl_id:
+                _tpl = _resolve_template_info(tpl_id)
+                if _tpl:
+                    tpl_path = os.path.join(inbox, str(_tpl["fileName"]))
+                    shutil.copyfile(str(_tpl["src"]), tpl_path)
+                _step(tid, "投放模板", "ok" if tpl_path else "warn", os.path.basename(tpl_path) if tpl_path else "无模板，按纯文本生成")
+            else:
+                _step(tid, "不传模板", "ok", "未选模板，inbox 里不会放任何模板文件（专家自行设计版式）")
 
-        data_md = inbox + "/data.md"
-        digest = str(body.get("digest") or "")
-        if not digest:
-            try:
-                db2 = SessionLocal()
+            digest = str(body.get("digest") or "")
+            if not digest:
                 try:
-                    user2 = db2.query(User).filter(User.id == int(body.get("userId") or 1)).first()
-                    codes = body.get("datasets") or ["daily_by_project", "daily_by_month", "ledger"]
-                    if isinstance(codes, str):
-                        codes = [codes]
-                    year = int(body.get("year") or time.localtime().tm_year)
-                    digest = _build_digest(db2, user2, list(codes), year)
-                finally:
-                    db2.close()
-            except Exception as exc:  # noqa: BLE001
-                digest = ""
-                _step(tid, "组装数据失败", "warn", str(exc)[:200])
-        with open(data_md, "w", encoding="utf-8") as f:
-            f.write(digest)
-        _step(tid, "投放数据", "ok" if digest else "warn", f"{len(digest)} 字 → data.md")
+                    db2 = SessionLocal()
+                    try:
+                        user2 = db2.query(User).filter(User.id == int(body.get("userId") or 1)).first()
+                        codes = _norm_codes(body.get("datasets"), _PPT_DEFAULT_DATASETS)
+                        year = int(body.get("year") or time.localtime().tm_year)
+                        digest = _build_digest(db2, user2, codes, year)
+                    finally:
+                        db2.close()
+                except Exception as exc:  # noqa: BLE001
+                    digest = ""
+                    _step(tid, "组装数据失败", "warn", str(exc)[:200])
+            with open(inbox + "/data.md", "w", encoding="utf-8") as _df:
+                _df.write(digest)
+            _step(tid, "投放数据", "ok" if digest else "warn", f"{len(digest)} 字 → data.md")
 
-        work = f"/data/.octop/agents/{aid}"
-        extra = str(body.get("extra") or "").strip()
-        codes = body.get("datasets") or []
-        if isinstance(codes, str):
-            codes = [codes]
-        dims = ""
-        if codes:
-            try:
-                from app.api.v1.dataset import DATASETS
-
-                names = []
-                for c in codes:
-                    for d in DATASETS:
-                        if d.get("code") == c:
-                            names.append(f"{d.get('name')}（{d.get('desc')}）")
-                            break
-                if names:
-                    dims = "；".join(names)
-            except Exception:  # noqa: BLE001
-                dims = ""
-
-        # 提示词：优先读「提示词管理 → 述职 PPT（octop 专家）」（用户改过就用用户的），
-        # 再拼上本次的 数据 / 模板 / 产物位置 / MCP 说明
-        parts: List[str] = []
-        _lib = _prompt_lib("ppt_octop")
-        _tpl_desc = f"inbox/{os.path.basename(tpl_path)}" if tpl_path else "无模板（自行设计版式）"
-        if _lib:
-            parts.append(
-                _lib.replace("{work}", str(work))
-                .replace("{template}", _tpl_desc)
-                .replace("{data_hint}", "inbox/data.md（摘要）+ 可调 MCP 工具查真实数据库")
-                .replace("{pages}", "按模板页数；没有模板就 15-22 页")
-                .replace("{extra}", extra or "无")
-            )
-        else:
-            if extra:
-                parts.append(extra)
-            parts.append("数据：inbox/data.md —— 真实工作记录，数字必须原样使用，不许编造。")
-            if dims:
-                parts.append("数据维度：" + dims)
-            if tpl_path:
-                parts.append(f"模板：inbox/{os.path.basename(tpl_path)} —— 沿用它的版式与配色。")
-        if extra and "{extra}" not in (_lib or ""):
-            parts.append("补充要求：" + extra)
-        if tpl_path and "{template}" not in (_lib or ""):
-            parts.append(f"模板：inbox/{os.path.basename(tpl_path)} —— 沿用它的版式与配色。")
-        parts.append(
-            "你已接入 self-controlled MCP 服务（工具：project_overview / list_tables / describe_table / "
-            "list_datasets / preview_dataset / report_history / query_readonly / api_routes）。"
-            "需要核对明细数据时请直接调用 MCP 工具查真实数据库，不要只依赖 data.md，也不要编造数字。"
-        )
-        prompt = "\n\n".join(parts)
-        if "outbox/result.pptx" not in prompt:
-            prompt += f"\n\n产物：{work}/outbox/result.pptx（写完只回一行 DONE）。"
+            extra = str(body.get("extra") or "").strip()
+            codes = _norm_codes(body.get("datasets"))
+            prompt = _compose_ppt_prompt(extra, codes, os.path.basename(tpl_path) if tpl_path else "")
         t["prompt"] = prompt
 
         year = int(body.get("year") or time.localtime().tm_year)
@@ -1243,7 +1367,10 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
                 "fail",
                 f"已追问 {_rounds} 轮 + 换新会话再问，outbox 仍为空：{outbox} · 已在 agent 目录 /tmp 全量搜索（要求 ≥3KB 的 pptx）",
             )
-            t.update(status="failed", error=f"octop 未产出 pptx（已追问 {_rounds} 轮并重连重问）", finished=True)
+            with _TASKS_LOCK:
+                t.update(status="failed", error=f"octop 未产出 pptx（已追问 {_rounds} 轮并重连重问）", finished=True)
+                t["finishedAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                _save_task(tid)
             return
 
         # —— 自检 + 自动返工一次（最多 1 轮，任何异常都保留当前产物）——
@@ -1337,19 +1464,22 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
         except Exception as exc:  # noqa: BLE001
             _step(tid, "预览图失败", "warn", str(exc)[:120])
 
-        t.update(
-            status="done",
-            docId=doc_id,
-            pageCount=pages,
-            fileUrl=f"/uploads/ppt-out/{dest_name}",
-            previews=previews,
-            title=str(body.get("title") or "")[:120],
-            finishedAt=time.strftime("%Y-%m-%d %H:%M:%S"),
-            finished=True,
-            username=t.get("username") or "",
-        )
+        with _TASKS_LOCK:
+            t.update(
+                status="done",
+                docId=doc_id,
+                pageCount=pages,
+                fileUrl=f"/uploads/ppt-out/{dest_name}",
+                previews=previews,
+                title=str(body.get("title") or "")[:120],
+                finishedAt=time.strftime("%Y-%m-%d %H:%M:%S"),
+                finished=True,
+                username=t.get("username") or "",
+            )
+            _save_task(tid)
         qc = _deck_check(dest, pages, int(body.get("pages") or 0))
-        t["qc"] = qc
+        with _TASKS_LOCK:
+            t["qc"] = qc
         if qc:
             _step(tid, "成品自检", "warn", "；".join(qc[:4]))
         else:
@@ -1357,7 +1487,10 @@ def _run(tid: str, body: Dict[str, Any]) -> None:
 
         _step(tid, "完成", "ok", f"{pages} 页")
     except Exception as exc:  # noqa: BLE001
-        t.update(status="failed", error=str(exc)[:300], finished=True)
+        with _TASKS_LOCK:
+            t.update(status="failed", error=str(exc)[:300], finished=True)
+            t["finishedAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            _save_task(tid)
         _step(tid, "失败", "fail", str(exc)[:200])
 
 
@@ -1396,6 +1529,8 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
         fmt = (body.get("format") or "md").lower()
         t["format"] = fmt
         t["start"] = time.time()
+        # 从任务一开始就用心跳刷新进度，不等 agent/模板/提示词组装完（否则长耗时会被误判 stale）
+        _start_ticker(tid)
         _step(tid, "连接 octop", "ok", OCTOP_URL)
         agent = ensure_agent(expert)
         aid = agent.get("agent_id")
@@ -1418,15 +1553,21 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
                 except OSError:
                     pass
 
-        year = int(body.get("year") or time.localtime().tm_year)
-        codes = [str(c) for c in (body.get("datasets") or ["daily_by_project", "daily_by_month", "ledger"])]
-        from app.core.database import SessionLocal
+        prep = body.get("_prepared") if isinstance(body.get("_prepared"), dict) else None
+        year = int(body.get("year") or (time.localtime().tm_year if prep is None else (prep.get("meta") or {}).get("year") or time.localtime().tm_year))
+        if prep is not None:
+            # 确认后的任务使用 prepare 时冻结的数据与最终提示词，保证与用户看到的逐字一致
+            data_md = str(prep.get("dataMd") or "")
+            codes = _norm_codes(body.get("datasets") or (prep.get("meta") or {}).get("datasets"), _PPT_DEFAULT_DATASETS)
+        else:
+            codes = _norm_codes(body.get("datasets"), _PPT_DEFAULT_DATASETS)
+            from app.core.database import SessionLocal
 
-        db = SessionLocal()
-        try:
-            data_md = _build_digest(db, None, codes, year)
-        finally:
-            db.close()
+            db = SessionLocal()
+            try:
+                data_md = _build_digest(db, None, codes, year)
+            finally:
+                db.close()
         io.open(os.path.join(inbox, "data.md"), "w", encoding="utf-8").write(data_md)
         _step(tid, "投放数据", "ok", f"{len(data_md)} 字 · {len(codes)} 个数据集")
 
@@ -1439,60 +1580,42 @@ def _run_report(tid: str, body: Dict[str, Any]) -> None:
             _step(tid, "新开会话", "ok", str((_th or {}).get("thread_id"))[:16])
         except Exception as _te:  # noqa: BLE001
             _step(tid, "新开会话", "warn", str(_te)[:100])
-        _start_ticker(tid)
         # 模板（可选）：任何格式的报告都可以带一个模板做风格/结构参考
-        _tpl_note2 = ""
+        template_file = ""
         _tpl2 = body.get("templateId")
-        if _tpl2:
+        if prep is not None:
+            _tpl = prep.get("template") or {}
+            if _tpl.get("src"):
+                template_file = str(_tpl.get("fileName") or ("template" + (os.path.splitext(str(_tpl["src"]))[1].lower() or ".pptx")))
+                _dst2 = os.path.join(inbox, template_file)
+                shutil.copyfile(str(_tpl["src"]), _dst2)
+                _step(tid, "投放模板", "ok", str(_tpl.get("name") or template_file)[:20])
+        elif _tpl2:
             try:
-                _dbx2 = SessionLocal()
-                try:
-                    _row2 = _dbx2.query(BizPptTemplate).filter(BizPptTemplate.id == int(_tpl2)).first()
-                    if _row2 and _row2.file_url:
-                        _src2 = os.path.join("/app", _row2.file_url.lstrip("/"))
-                        if os.path.exists(_src2):
-                            _ext2 = os.path.splitext(_src2)[1].lower() or ".pptx"
-                            _dst2 = os.path.join(inbox, "template" + _ext2)
-                            shutil.copyfile(_src2, _dst2)
-                            _tpl_note2 = f"\n模板：inbox/{os.path.basename(_dst2)} —— 参考它的章节结构、标题风格与用词，但不要照抄内容。"
-                            _step(tid, "投放模板", "ok", (_row2.name or "模板")[:20])
-                finally:
-                    _dbx2.close()
+                _tpl_info = _resolve_template_info(_tpl2)
+                if _tpl_info:
+                    template_file = str(_tpl_info["fileName"])
+                    _dst2 = os.path.join(inbox, template_file)
+                    shutil.copyfile(str(_tpl_info["src"]), _dst2)
+                    _step(tid, "投放模板", "ok", str(_tpl_info.get("name") or "模板")[:20])
+                else:
+                    _step(tid, "投放模板", "warn", "模板不存在或文件缺失，按无模板生成")
             except Exception as _te2:  # noqa: BLE001
                 _step(tid, "投放模板", "warn", str(_te2)[:100])
 
         _pkind = str(body.get("reportKind") or body.get("kind") or "monthly")
-        _period_txt = period or (str(year) + " 年")
-        _lib2 = _prompt_lib(_pkind)
-        try:
-            _tpl_name2 = os.path.basename(_dst2) if _tpl_note2 else "无"
-        except Exception:  # noqa: BLE001
-            _tpl_name2 = "无"
-        if _lib2:
-            prompt = _lib2
-            if extra:
-                prompt += "\n\n补充要求：" + extra
-            prompt += (
-                "\n\n数据：inbox/data.md —— 真实工作记录，数字必须原样使用，不许编造。"
-                "\n你已接入 self-controlled MCP 服务（工具：project_overview / list_tables / describe_table / "
-                "list_datasets / preview_dataset / report_history / query_readonly / api_routes），"
-                "需要明细数据请直接调用 MCP 工具查询真实数据库。"
-                "\n交付：把报告正文写入 outbox/report.md（Markdown，供系统预览）。"
-            )
+        if prep is not None:
+            prompt = str(prep.get("prompt") or "")
         else:
-            prompt = (
-                f"请以「{expert}」的专业身份，基于 inbox/data.md 里的真实工作数据，"
-                f"写一份 {_period_txt} 的{PROMPT_KIND_CN.get(_pkind, '工作总结报告')}。\n"
-                "要求：Markdown 输出；所有数字必须来自 data.md 或 MCP 查询，不要编造；"
-                "每段先用一句话给结论再给依据。"
-                + _tpl_note2 + "\n"
-                f"写完后把全文保存到 outbox/report.md。{('补充要求：' + extra) if extra else ''}"
+            prompt = _compose_report_prompt(
+                expert=expert,
+                pkind=_pkind,
+                year=year,
+                period=period,
+                extra=extra,
+                fmt=fmt,
+                template_file=template_file,
             )
-        if _tpl_note2 and _tpl_note2 not in prompt:
-            prompt += _tpl_note2
-        prompt = prompt.replace("{period}", _period_txt).replace("{template}", _tpl_name2)
-        # 运行时格式约束：覆盖提示词库里的「输出纯 Markdown」等冲突要求
-        prompt += format_instruction(fmt, "octop")
         t["prompt"] = prompt
         io.open(os.path.join(inbox, "task.md"), "w", encoding="utf-8").write(prompt)
 
@@ -1667,6 +1790,323 @@ def _wait_text_sync(outbox: str) -> Optional[str]:
     return io.open(os.path.join(outbox, files[0]), encoding="utf-8", errors="replace").read()
 
 
+# ---------------------------------------------------------------------------
+# 两阶段 octop 生成：prepare 只组装并预览最终提示词/数据（不访问 octop、不建任务、不起线程）；
+# confirm 由本人一次性确认后，才创建原任务并用 prepare 冻结的 prompt/data 启动。
+# ---------------------------------------------------------------------------
+_PREVIEWS: Dict[str, Dict[str, Any]] = {}
+_PREVIEW_LOCK = threading.RLock()
+
+
+def _preview_ttl_seconds() -> int:
+    try:
+        v = int(os.environ.get("OCTOP_PREVIEW_TTL", "1800"))
+    except (TypeError, ValueError):
+        v = 1800
+    return max(30, min(v, 86400))
+
+
+def _preview_max_items() -> int:
+    try:
+        v = int(os.environ.get("OCTOP_PREVIEW_MAX", "200"))
+    except (TypeError, ValueError):
+        v = 200
+    return max(10, min(v, 5000))
+
+
+def _preview_sweep(now: float) -> int:
+    """调用方必须持有 _PREVIEW_LOCK。清掉已过期的预览（含已使用的）。"""
+    expired = [k for k, v in _PREVIEWS.items() if float(v.get("expiresAt") or 0) <= now]
+    for k in expired:
+        _PREVIEWS.pop(k, None)
+    return len(expired)
+
+
+def _preview_owner_id(user: Any) -> int:
+    try:
+        return int(getattr(user, "id", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _public_preview(entry: Dict[str, Any]) -> Dict[str, Any]:
+    art = entry.get("artifact") or {}
+    meta = art.get("meta") or {}
+    data_md = str(art.get("dataMd") or "")
+    tpl = art.get("template") or None
+    template_public = None
+    attachments: List[Dict[str, Any]] = [
+        {
+            "type": "data",
+            "name": "inbox/data.md",
+            "label": "工作数据摘要 · inbox/data.md",
+            "chars": len(data_md),
+            "note": "确认后与提示词一并投放到专家工作目录，作为报告/PPT 的数据来源。",
+        }
+    ]
+    if tpl:
+        template_public = {"id": tpl.get("id"), "name": tpl.get("name") or "模板", "fileName": tpl.get("fileName") or ""}
+        attachments.append(
+            {
+                "type": "template",
+                "name": "inbox/" + str(tpl.get("fileName") or ""),
+                "label": "参考模板 · " + str(tpl.get("name") or "模板"),
+                "note": "确认后复制到专家工作目录的 inbox 下；报告参考章节结构/标题风格，PPT 参考版式与配色。",
+            }
+        )
+    out = {
+        "previewId": entry["previewId"],
+        "kind": entry["kind"],
+        "prompt": str(art.get("prompt") or ""),
+        "promptChars": len(str(art.get("prompt") or "")),
+        "dataDigest": data_md,
+        "dataDigestChars": len(data_md),
+        "expertId": meta.get("expertId") or "",
+        "model": meta.get("model") or "",
+        "title": meta.get("title") or "",
+        "format": meta.get("format") or "",
+        "reportKind": meta.get("reportKind") or "",
+        "period": meta.get("period") or "",
+        "year": meta.get("year") or 0,
+        "datasets": list(meta.get("datasets") or []),
+        "template": template_public,
+        "attachments": attachments,
+        "createdAt": int(float(entry.get("createdAt") or 0)),
+        "expiresAt": int(float(entry.get("expiresAt") or 0)),
+        "ttlSeconds": int(float(entry.get("expiresAt") or 0) - float(entry.get("createdAt") or 0)),
+    }
+    if entry["kind"] == "ppt":
+        out["workHint"] = _PPT_WORK_LABEL
+    return out
+
+
+def _build_octop_preview(body: Dict[str, Any], user: Any) -> Dict[str, Any]:
+    """只在本地组装最终提示词 + 数据摘要 + 模板信息；绝不调用 Octop。"""
+    kind = str(body.get("kind") or "").strip().lower()
+    if kind not in ("report", "ppt"):
+        raise ValueError("kind 仅支持 report 或 ppt")
+    uname = str(getattr(user, "username", "") or "")
+    uid = _preview_owner_id(user)
+    expert = str(body.get("expertId") or DEFAULT_EXPERT).strip() or DEFAULT_EXPERT
+    model = str(body.get("model") or "").strip()
+    extra = str(body.get("extra") or "").strip()
+    try:
+        year = int(body.get("year") or time.localtime().tm_year)
+    except (TypeError, ValueError):
+        raise ValueError("年份格式不正确")
+    if year < 2000 or year > 2100:
+        raise ValueError("年份超出范围（2000-2100）")
+    tpl_raw = body.get("templateId")
+    tpl = None
+    if tpl_raw not in (None, "", 0, "0"):
+        tpl = _resolve_template_info(tpl_raw)
+        if not tpl:
+            raise ValueError("所选模板不存在或文件缺失，请重新选择模板")
+    template_file = str((tpl or {}).get("fileName") or "")
+    codes = _norm_codes(body.get("datasets"), _PPT_DEFAULT_DATASETS)
+    now = time.time()
+    ttl = _preview_ttl_seconds()
+
+    if kind == "report":
+        fmt = str(body.get("format") or "md").strip().lower()
+        if fmt not in ("md", "docx", "pdf"):
+            raise ValueError("文字报告仅支持 md / docx / pdf")
+        pkind = str(body.get("reportKind") or "monthly").strip() or "monthly"
+        period = str(body.get("period") or "").strip()
+        title = str(body.get("title") or "octop 生成报告")
+        db = SessionLocal()
+        try:
+            data_md = _build_digest(db, None, codes, year)
+        finally:
+            db.close()
+        prompt = _compose_report_prompt(
+            expert=expert,
+            pkind=pkind,
+            year=year,
+            period=period,
+            extra=extra,
+            fmt=fmt,
+            template_file=template_file,
+        )
+        payload: Dict[str, Any] = {
+            "expertId": expert,
+            "model": model,
+            "title": title,
+            "templateId": int(tpl["id"]) if tpl else None,
+            "datasets": codes,
+            "year": year,
+            "extra": extra,
+            "reportKind": pkind,
+            "period": period,
+            "format": fmt,
+            "username": uname or "admin",
+            "userId": uid,
+        }
+        meta = {
+            "expertId": expert,
+            "model": model,
+            "title": title,
+            "format": fmt,
+            "reportKind": pkind,
+            "period": period,
+            "year": year,
+            "datasets": codes,
+            "extra": extra,
+        }
+    else:
+        pages = 0
+        try:
+            pages = int(body.get("pages") or 0)
+        except (TypeError, ValueError):
+            pages = 0
+        author = str(body.get("author") or "").strip()
+        title = str(body.get("title") or "octop 生成 PPT")
+        digest_in = str(body.get("digest") or "")
+        if digest_in:
+            data_md = digest_in
+        else:
+            db = SessionLocal()
+            try:
+                owner_row = db.query(User).filter(User.id == uid).first() if uid else None
+                data_md = _build_digest(db, owner_row, codes, year)
+            finally:
+                db.close()
+        prompt = _compose_ppt_prompt(extra, codes, template_file)
+        payload = {
+            "expertId": expert,
+            "model": model,
+            "title": title,
+            "templateId": int(tpl["id"]) if tpl else None,
+            "datasets": codes,
+            "year": year,
+            "extra": extra,
+            "author": author,
+            "pages": pages,
+            "username": uname or "",
+            "userId": uid,
+        }
+        meta = {
+            "expertId": expert,
+            "model": model,
+            "title": title,
+            "format": "pptx",
+            "year": year,
+            "datasets": codes,
+            "extra": extra,
+            "pages": pages,
+            "author": author,
+        }
+
+    entry = {
+        "previewId": uuid.uuid4().hex[:24],
+        "ownerId": uid,
+        "ownerName": uname,
+        "kind": kind,
+        "createdAt": now,
+        "expiresAt": now + ttl,
+        "used": False,
+        "payload": payload,
+        "artifact": {"prompt": prompt, "dataMd": data_md, "template": tpl, "meta": meta},
+    }
+    with _PREVIEW_LOCK:
+        sweep_now = time.time()
+        _preview_sweep(sweep_now)
+        max_items = _preview_max_items()
+        while len(_PREVIEWS) >= max_items:
+            oldest = min(_PREVIEWS.items(), key=lambda kv: float(kv[1].get("createdAt") or 0))[0]
+            _PREVIEWS.pop(oldest, None)
+        _PREVIEWS[entry["previewId"]] = entry
+    return entry
+
+
+@router.post("/ppt/octop/prepare", summary="生成 octop 提示词预览（不发送给专家）", dependencies=[Depends(require_perm("report.ai.view"))])
+async def octop_prepare(body: Dict[str, Any] = Body(default_factory=dict), user=Depends(get_current_user)):
+    try:
+        entry = _build_octop_preview(body, user)
+    except ValueError as exc:
+        return fail_response(message=str(exc), code=4001)
+    except Exception as exc:  # noqa: BLE001
+        return fail_response(message=f"生成提示词预览失败：{str(exc)[:160]}", code=4002)
+    return success_response(_public_preview(entry))
+
+
+@router.post("/ppt/octop/confirm", summary="确认发送已预览的 octop 提示词并启动任务", dependencies=[Depends(require_perm("report.ai.view"))])
+async def octop_confirm(body: Dict[str, Any] = Body(default_factory=dict), user=Depends(get_current_user)):
+    pid = str(body.get("previewId") or "").strip()
+    if not pid:
+        return fail_response(message="缺少 previewId，请重新点「生成报告」查看提示词", code=4000)
+    uid = _preview_owner_id(user)
+    uname = str(getattr(user, "username", "") or "")
+    now = time.time()
+    with _PREVIEW_LOCK:
+        _preview_sweep(now)
+        entry = _PREVIEWS.get(pid)
+        if not entry:
+            return fail_response(message="提示词预览已过期或不存在，请重新点「生成报告」", code=4004)
+        if entry.get("ownerId") != uid or (not uid and entry.get("ownerName") != uname):
+            return fail_response(message="无权确认他人的提示词预览", code=4030)
+        if entry.get("used"):
+            return fail_response(message="这份提示词已确认发送过，请勿重复提交；如需再次生成请重新点「生成报告」", code=4009)
+        if float(entry.get("expiresAt") or 0) <= now:
+            _PREVIEWS.pop(pid, None)
+            return fail_response(message="提示词预览已过期或不存在，请重新点「生成报告」", code=4004)
+        entry["used"] = True
+        entry["usedAt"] = now
+        artifact = entry["artifact"]
+        meta = artifact.get("meta") or {}
+        payload = dict(entry["payload"])
+        payload["_prepared"] = artifact
+        payload["username"] = uname or ("admin" if entry["kind"] == "report" else "")
+        payload["userId"] = uid
+        tid = uuid.uuid4().hex[:12]
+        if entry["kind"] == "report":
+            TASKS[tid] = {
+                "id": tid,
+                "status": "running",
+                "steps": [],
+                "output": None,
+                "error": None,
+                "start": now,
+                "updated": now,
+                "heartbeatAt": now,
+                "createdAt": int(now),
+                "title": meta.get("title") or "octop 生成报告",
+                "kind": "report",
+                "format": meta.get("format") or "md",
+                "expertId": meta.get("expertId") or DEFAULT_EXPERT,
+                "username": payload["username"],
+                "userId": uid,
+                "previewId": pid,
+                "prompt": artifact.get("prompt") or "",
+                "finished": False,
+            }
+            worker = _run_report
+        else:
+            TASKS[tid] = {
+                "id": tid,
+                "status": "running",
+                "steps": [],
+                "engine": "octop",
+                "kind": "ppt",
+                "username": payload["username"],
+                "finished": False,
+                "startedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "start": now,
+                "updated": now,
+                "heartbeatAt": now,
+                "createdAt": int(now),
+                "title": meta.get("title") or "octop 生成 PPT",
+                "expertId": meta.get("expertId") or DEFAULT_EXPERT,
+                "userId": uid,
+                "previewId": pid,
+                "prompt": artifact.get("prompt") or "",
+            }
+            worker = _run
+        entry["taskId"] = tid
+    threading.Thread(target=worker, args=(tid, payload), daemon=True).start()
+    return success_response({"taskId": tid, "id": tid})
+
+
 @router.post("/ppt/octop/report", summary="用 octop 专家写文字报告", dependencies=[Depends(require_perm("report.ai.view"))])
 async def octop_report(body: Dict[str, Any] = Body(default_factory=dict), user=Depends(get_current_user)):
     tid = hashlib.md5(f"{time.time()}{body.get('title','')}".encode()).hexdigest()[:12]
@@ -1816,26 +2256,34 @@ async def octop_start(body: Dict[str, Any] = Body(...), user=Depends(get_current
 
 @router.get("/ppt/octop/task/{tid}", summary="查询 octop 生成进度", dependencies=[Depends(require_perm("report.ai.view"))])
 async def octop_task(tid: str):
-    t = TASKS.get(tid) or _load_task(tid)
-    if not t:
-        return fail_response(message="任务不存在或已过期", code=4004)
-    TASKS.setdefault(tid, t)
-    # 后端重启/线程挂掉后，磁盘上的任务会一直是 running：超过 4 分钟没有任何心跳就判为中断
-    try:
-        if str(t.get("status")) == "running" and not t.get("finished"):
-            touched = float(t.get("updated") or t.get("start") or 0)
-            if touched and time.time() - touched > 240:
-                _step(tid, "任务中断", "fail", "超过 4 分钟没有进度（后端重启或线程退出）")
-                t.update(
-                    status="failed",
-                    error="任务已中断（后端重启或超时），请重新生成",
-                    finished=True,
-                    end=time.time(),
+    with _TASKS_LOCK:
+        t = TASKS.get(tid) or _load_task(tid)
+        if not t:
+            return fail_response(message="任务不存在或已过期", code=4004)
+        TASKS.setdefault(tid, t)
+        t = TASKS[tid]
+        # 后端重启/线程挂掉后，磁盘上的任务会一直是 running：超过 4 分钟没有任何心跳就判为中断。
+        # 心跳在 _progress / _heartbeat 中持续落盘，不能只依赖 _step（之前原地更新不落盘导致假超时）。
+        try:
+            if str(t.get("status")) == "running" and not t.get("finished"):
+                touched = max(
+                    float(t.get("heartbeatAt") or 0),
+                    float(t.get("updated") or 0),
+                    float(t.get("start") or 0),
                 )
-                _save_task(tid)
-    except Exception:  # noqa: BLE001
-        pass
-    data = dict(t)
+                if touched and time.time() - touched > 240:
+                    _step(tid, "任务中断", "fail", "超过 4 分钟没有任何新心跳（后端重启或线程退出）")
+                    t.update(
+                        status="failed",
+                        error="任务已中断（后端重启或超时），请重新生成",
+                        finished=True,
+                        finishedAt=time.strftime("%Y-%m-%d %H:%M:%S"),
+                        end=time.time(),
+                    )
+                    _save_task(tid)
+        except Exception:  # noqa: BLE001
+            pass
+        data = dict(t)
     data["startedAt"] = int(float(t.get("start") or 0))
     data["frames"] = int(t.get("frames") or 0)
     data["finished"] = bool(t.get("finished"))

@@ -1,7 +1,11 @@
 <script lang="ts" setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
+import { storeToRefs } from 'pinia';
+
 import { useAccessStore } from '@vben/stores';
+
+import { useAiAssistantStore } from '#/store';
 
 import { ElMessage, ElMessageBox } from 'element-plus';
 
@@ -75,7 +79,9 @@ const EXPERT_OFF_NOTE =
 const EXPERT_MISMATCH_NOTE =
   '专家仅支持 Agent 模式。已取消专家选择，当前为普通对话。';
 
-const open = ref(false);
+const assistantStore = useAiAssistantStore();
+const { open, pendingExpertRequest } = storeToRefs(assistantStore);
+const { openAssistant } = assistantStore;
 const loaded = ref(false);
 const sidebarOpen = ref(true);
 const mobileHistoryOpen = ref(false);
@@ -221,6 +227,8 @@ function saveToolsPreference(value: boolean) {
     /* localStorage 不可用时仍保留本次会话内的选择 */
   }
 }
+
+watch(sending, (value) => assistantStore.setGenerating(value), { flush: 'sync' });
 
 watch(toolsEnabled, (value) => {
   saveToolsPreference(value);
@@ -882,33 +890,38 @@ function attachHistoryApprovals(
   }
 }
 
-async function loadSkills() {
-  if (skillsLoading.value) return;
+let skillsRequest: Promise<void> | null = null;
+function loadSkills(): Promise<void> {
+  if (skillsRequest) return skillsRequest;
   skillsLoading.value = true;
   skillsError.value = '';
-  try {
-    const response = await aiPlatformApi.listSkills({ includeDisabled: 0 });
-    const rows: AiSkill[] = Array.isArray(response)
-      ? response
-      : Array.isArray((response as { items?: AiSkill[] }).items)
-        ? (response as { items: AiSkill[] }).items
-        : [];
-    const usable = rows.filter((skill) => isSkillUsable(skill));
-    skills.value = usable;
-    if (
-      skillId.value !== null &&
-      !skillOptions.value.some((skill) => skill.id === skillId.value)
-    ) {
-      skillId.value = null;
-      // 已选专家的默认技能若刚被管理员停用，刷新后同步到新的可用配套技能，
-      // 而不是只留下“选择技能”占位。用户主动清空（skillId 原为 null）不覆盖。
-      if (selectedExpert.value) syncSkillForExpert(selectedExpert.value);
+  skillsRequest = (async () => {
+    try {
+      const response = await aiPlatformApi.listSkills({ includeDisabled: 0 });
+      const rows: AiSkill[] = Array.isArray(response)
+        ? response
+        : Array.isArray((response as { items?: AiSkill[] }).items)
+          ? (response as { items: AiSkill[] }).items
+          : [];
+      const usable = rows.filter((skill) => isSkillUsable(skill));
+      skills.value = usable;
+      if (
+        skillId.value !== null &&
+        !skillOptions.value.some((skill) => skill.id === skillId.value)
+      ) {
+        skillId.value = null;
+        // 已选专家的默认技能若刚被管理员停用，刷新后同步到新的可用配套技能，
+        // 而不是只留下“选择技能”占位。用户主动清空（skillId 原为 null）不覆盖。
+        if (selectedExpert.value) syncSkillForExpert(selectedExpert.value);
+      }
+    } catch (error) {
+      skillsError.value = errorMessage(error, '加载技能失败');
+    } finally {
+      skillsLoading.value = false;
+      skillsRequest = null;
     }
-  } catch (error) {
-    skillsError.value = errorMessage(error, '加载技能失败');
-  } finally {
-    skillsLoading.value = false;
-  }
+  })();
+  return skillsRequest;
 }
 
 function skillLabel(skill: SkillOption) {
@@ -1043,32 +1056,37 @@ function expertOptionLabel(expert: AiExpert) {
   return emoji + name + (expert.tagline ? ' · ' + expert.tagline : '');
 }
 
-async function loadExperts() {
-  if (expertsLoading.value) return;
+let expertsRequest: Promise<void> | null = null;
+function loadExperts(): Promise<void> {
+  if (expertsRequest) return expertsRequest;
   expertsLoading.value = true;
   expertsError.value = '';
-  try {
-    const response = await aiApi.listExperts();
-    const rows: AiExpert[] = Array.isArray(response)
-      ? (response as unknown as AiExpert[])
-      : Array.isArray((response as { items?: AiExpert[] }).items)
-        ? (response as { items: AiExpert[] }).items
-        : [];
-    const usable = rows.filter(
-      (expert) => expert.enabled !== false && expert.enabled !== 0,
-    );
-    experts.value = usable;
-    if (
-      expertId.value !== null &&
-      !usable.some((expert) => expert.id === expertId.value)
-    ) {
-      expertId.value = null;
+  expertsRequest = (async () => {
+    try {
+      const response = await aiApi.listExperts();
+      const rows: AiExpert[] = Array.isArray(response)
+        ? (response as unknown as AiExpert[])
+        : Array.isArray((response as { items?: AiExpert[] }).items)
+          ? (response as { items: AiExpert[] }).items
+          : [];
+      const usable = rows.filter(
+        (expert) => expert.enabled !== false && expert.enabled !== 0,
+      );
+      experts.value = usable;
+      if (
+        expertId.value !== null &&
+        !usable.some((expert) => expert.id === expertId.value)
+      ) {
+        expertId.value = null;
+      }
+    } catch (error) {
+      expertsError.value = errorMessage(error, '加载专家失败');
+    } finally {
+      expertsLoading.value = false;
+      expertsRequest = null;
     }
-  } catch (error) {
-    expertsError.value = errorMessage(error, '加载专家失败');
-  } finally {
-    expertsLoading.value = false;
-  }
+  })();
+  return expertsRequest;
 }
 
 
@@ -1875,20 +1893,96 @@ function handleMobileQueryChange(event: MediaQueryList | MediaQueryListEvent) {
   mobileHistoryOpen.value = false;
 }
 
+let notifiedExpertErrorToken: null | number = null;
+
+/** 打开对话框或收到专家入口请求时，等专家与技能清单都加载后再同步选择。 */
+async function loadDialogData() {
+  await ensureLoaded();
+  if (!open.value) return;
+  await Promise.all([
+    loadExperts(),
+    toolsEnabled.value || pendingExpertRequest.value
+      ? loadSkills()
+      : Promise.resolve(),
+  ]);
+}
+
+/**
+ * 应用 ExpertsPanel 通过 store 发来的专家选择：工具先开、专家只配 Agent 模式，
+ * 并沿用现有默认技能同步逻辑。加载中/生成中不静默修改当前上下文。
+ */
+function applyPendingExpertRequest() {
+  const request = pendingExpertRequest.value;
+  if (!request || !open.value) return;
+  if (sending.value || loadingConv.value) {
+    assistantStore.clearExpertRequest(request.token);
+    ElMessage.warning(
+      sending.value
+        ? '正在生成回复，已保留当前专家与对话；请先停止生成，再重新开始对话。'
+        : '会话正在加载，已保留当前专家；请稍后再开始对话。',
+    );
+    return;
+  }
+  if (expertsError.value) {
+    if (notifiedExpertErrorToken !== request.token) {
+      notifiedExpertErrorToken = request.token;
+      ElMessage.error('专家列表加载失败，暂时无法带入专家；请重试。');
+    }
+    return;
+  }
+  const target = experts.value.find((expert) => expert.id === request.expertId);
+  if (!target || target.availability?.state === 'unavailable') {
+    assistantStore.clearExpertRequest(request.token);
+    ElMessage.warning(
+      target?.availability?.reasons?.[0] ||
+        '该专家当前不可用或已停用，未能开始对话。',
+    );
+    return;
+  }
+  // 先开启工具（保留用户后续可关闭的开关），再选中专家，绝不发出 expert + chat。
+  if (!toolsEnabled.value) toolsEnabled.value = true;
+  expertModeNotice.value = '';
+  expertId.value = target.id;
+  syncSkillForExpert(target);
+  if (request.prompt) {
+    // 快捷提示只填入输入框，不自动发送；已有草稿保留，由用户决定何时发送。
+    const draft = input.value.trimEnd();
+    input.value = draft ? draft + '\n' + request.prompt : request.prompt;
+    nextTick(() => {
+      resizeInput();
+      inputRef.value?.focus();
+    });
+  }
+  assistantStore.clearExpertRequest(request.token);
+  notifiedExpertErrorToken = null;
+}
+
+async function handlePendingExpertRequest() {
+  await loadDialogData();
+  if (!open.value) return;
+  applyPendingExpertRequest();
+}
+
 watch(open, async (visible) => {
   if (!visible) {
     mobileHistoryOpen.value = false;
     return;
   }
-  await ensureLoaded();
+  await loadDialogData();
   if (!open.value) return;
-  void loadExperts();
-  if (toolsEnabled.value) void loadSkills();
+  applyPendingExpertRequest();
   await nextTick();
   autoFollow.value = true;
   scrollToBottom(true);
   inputRef.value?.focus();
 });
+
+watch(
+  () => pendingExpertRequest.value?.token,
+  (token) => {
+    if (token !== undefined) void handlePendingExpertRequest();
+  },
+);
 
 function onDialogOpened() {
   scrollToBottom(true);
@@ -1907,6 +2001,10 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  // 单实例助手卸载后不留下“生成中”或待应用选择，避免下次挂载误判。
+  assistantStore.setGenerating(false);
+  assistantStore.clearExpertRequest();
+  open.value = false;
   abortCtrl.value?.abort();
   stopOverlayObserver();
   mobileQuery?.removeEventListener('change', handleMobileQueryChange);
@@ -1923,7 +2021,7 @@ onBeforeUnmount(() => {
         type="button"
         :title="sending ? '打开 AI 助手（正在生成）' : '打开 AI 助手'"
         :aria-label="fabAriaLabel"
-        @click="open = true"
+        @click="openAssistant"
       >
         <span class="sc-ai-fab-mark" aria-hidden="true">AI</span>
         <span class="sc-ai-fab-text">AI 助手</span>

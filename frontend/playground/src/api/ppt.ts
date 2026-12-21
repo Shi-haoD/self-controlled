@@ -55,6 +55,38 @@ export interface PptTemplate {
   create_time?: string;
 }
 
+/** octop 专家两阶段确认：prepare 只生成可审查的提示词预览，不触网、不创建任务 */
+export interface OctopPreviewAttachment {
+  type: 'data' | 'template';
+  name: string;
+  label: string;
+  chars?: number;
+  note?: string;
+}
+
+export interface OctopPromptPreview {
+  previewId: string;
+  kind: 'ppt' | 'report';
+  prompt: string;
+  promptChars: number;
+  dataDigest: string;
+  dataDigestChars: number;
+  expertId: string;
+  model?: string;
+  title: string;
+  format: string;
+  reportKind?: string;
+  period?: string;
+  year?: number;
+  datasets?: string[];
+  template?: { id: number; name: string; fileName: string } | null;
+  attachments?: OctopPreviewAttachment[];
+  createdAt: number;
+  expiresAt: number;
+  ttlSeconds: number;
+  workHint?: string;
+}
+
 export const pptApi = {
   list: () => requestClient.get<PptTemplate[]>('/biz/pptTemplates'),
 
@@ -133,6 +165,18 @@ export const pptApi = {
   /** octop 专家：专家列表 */
   octopExperts: () =>
     requestClient.get<any>('/report/ppt/octop/experts', { timeout: 30_000 }),
+
+  /** octop 专家：第一步——只生成完整提示词预览，不发送、不建任务 */
+  octopPrepare: (body: any) =>
+    requestClient.post<OctopPromptPreview>('/report/ppt/octop/prepare', body, { timeout: 120_000 }),
+
+  /** octop 专家：第二步——用户确认后按预览内容创建任务 */
+  octopConfirm: (previewId: string) =>
+    requestClient.post<{ taskId: string; id: string }>(
+      '/report/ppt/octop/confirm',
+      { previewId },
+      { timeout: 60_000 },
+    ),
 
   /** octop 专家：启动生成（异步任务） */
   octopStart: (body: any) =>

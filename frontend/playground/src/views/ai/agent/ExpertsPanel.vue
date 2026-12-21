@@ -1,131 +1,387 @@
 <script lang="ts" setup>
-import { computed, onMounted, ref } from 'vue';
+import type { AiCapabilityState, AiExpert } from '#/api/ai';
+import type { AiAgentTool, AiSkillSummary } from '#/api/ai/platform';
 
-import { aiApi, type AiExpert } from '#/api/ai';
-import {
-  aiPlatformApi,
-  type AiSkill,
-  type AiSkillSummary,
-} from '#/api/ai/platform';
+import { computed, nextTick, onMounted, ref } from 'vue';
+
+import { ElMessage } from 'element-plus';
+
+import { aiApi } from '#/api/ai';
+import { aiPlatformApi } from '#/api/ai/platform';
+import { useAiAssistantStore } from '#/store';
 
 import {
-  asItems,
   errText,
   isSkillEnabled,
-  isSkillUsable,
   quickPromptsOf,
   skillAdapterKind,
-  skillAdapterLabel,
-  skillAdapterTagType,
   skillLimitations,
-  skillOriginLabel,
-  sourceBriefLabel,
-  type AiSkillAdapterKind,
-  type TagType,
 } from './utils';
 
 defineOptions({ name: 'AiAgentExpertsPanel' });
 
 interface ExpertSkillView {
-  key: string;
+  allowedTools: string[];
   code: string;
-  title: string;
   description: string;
-  isDefault: boolean;
   enabled: boolean;
-  usable: boolean;
-  adapterKind: AiSkillAdapterKind;
-  adapterLabel: string;
-  adapterType: TagType;
+  isDefault: boolean;
+  key: string;
   limitations: string[];
+  reason: string;
+  state: AiCapabilityState;
+  stateLabel: string;
+  title: string;
+}
+
+interface CapabilityTag {
+  label: string;
+  reason: string;
+  state: AiCapabilityState;
 }
 
 interface ExpertCardView {
+  capTags: CapabilityTag[];
+  code: string;
+  description: string;
+  emoji: string;
   expert: AiExpert;
+  id: number;
+  index: number;
+  name: string;
+  prompts: string[];
+  reasons: string[];
   skills: ExpertSkillView[];
-  hasSkillData: boolean;
-  usableCount: number;
-  readyCount: number;
-  guidanceCount: number;
-  disabledCount: number;
-  unavailableCount: number;
-  originLabels: string[];
-  accentStyle?: Record<string, string>;
+  state: AiCapabilityState;
+  statusLabel: string;
+  statusSummary: string;
+  tagline: string;
+  tone: number;
 }
 
+interface ToolView {
+  code: string;
+  description: string;
+  requiresSuperuser: boolean;
+  title: string;
+  write: boolean;
+}
+
+const STATE_LABELS: Record<AiCapabilityState, string> = {
+  ready: '可用',
+  limited: '仅指引',
+  unavailable: '暂不可用',
+};
+
+function isCapabilityState(value: unknown): value is AiCapabilityState {
+  return value === 'ready' || value === 'limited' || value === 'unavailable';
+}
+
+const assistantStore = useAiAssistantStore();
 const loading = ref(false);
 const error = ref('');
 const rows = ref<AiExpert[]>([]);
 const total = ref(0);
-const skills = ref<AiSkill[]>([]);
+const query = ref('');
+const detailId = ref<null | number>(null);
+const tools = ref<AiAgentTool[]>([]);
+const toolsLoading = ref(false);
+const toolsError = ref('');
 
-const skillTitleById = computed(() => {
-  const map = new Map<number, string>();
-  for (const skill of skills.value) {
-    map.set(skill.id, skill.title || '技能 #' + skill.id);
-  }
-  return map;
-});
-
-function accentStyleOf(color?: null | string): Record<string, string> | undefined {
-  const raw = typeof color === 'string' ? color.trim() : '';
-  if (!raw) return undefined;
-  const safe =
-    /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(raw) ||
-    /^(?:rgb|hsl)a?\([\d\s.,%/-]+\)$/i.test(raw) ||
-    /^var\(--[a-z0-9-]+\)$/i.test(raw) ||
-    /^[a-z]{3,20}$/i.test(raw);
-  return safe ? { '--aiexpert-accent': raw } : undefined;
-}
+let lastTrigger: HTMLElement | null = null;
+let skipFocusRestore = false;
 
 function toSkillView(skill: AiSkillSummary, index: number): ExpertSkillView {
   const enabled = isSkillEnabled(skill);
+  const adapter = skillAdapterKind(skill);
+  let state: AiCapabilityState;
+  let reason = '';
+  if (isCapabilityState(skill.state)) {
+    state = skill.state;
+    reason = (skill.stateReason || '').trim();
+  } else if (enabled) {
+    switch (adapter) {
+      case 'guidance': {
+        state = 'limited';
+        reason = '仅提供方法指引，不执行代码或实时取数。';
+
+        break;
+      }
+      case 'ready': {
+        state = 'ready';
+
+        break;
+      }
+      case 'unavailable': {
+        state = 'unavailable';
+        reason = '需要外部运行环境，当前未启用；不会执行代码或实时取数。';
+
+        break;
+      }
+      default: {
+        state = 'unavailable';
+        reason = '尚未确认该技能的执行能力。';
+      }
+    }
+  } else {
+    state = 'unavailable';
+    reason = '该配套技能当前未启用。';
+  }
+
+  let stateLabel: string = STATE_LABELS[state];
+  if (state === 'unavailable') {
+    if (
+      /外部运行|外部环境/.test(reason) ||
+      (adapter === 'unavailable' && !enabled)
+    ) {
+      stateLabel = '需外部运行时 · 未启用';
+    } else if (!enabled || /未启用|已停用/.test(reason)) {
+      stateLabel = '未启用';
+    }
+  }
+
   return {
     key: String(skill.id ?? skill.code ?? index),
     code: skill.code || '',
-    title: skill.title || skill.code || '技能 #' + (skill.id ?? '—'),
+    title: skill.title || skill.code || `技能 #${skill.id ?? '—'}`,
     description: skill.description || '',
     isDefault: skill.isDefault === true,
     enabled,
-    usable: isSkillUsable(skill),
-    adapterKind: skillAdapterKind(skill),
-    adapterLabel: skillAdapterLabel(skill),
-    adapterType: skillAdapterTagType(skill),
+    state,
+    stateLabel,
+    reason,
     limitations: skillLimitations(skill),
+    allowedTools: Array.isArray(skill.allowedTools)
+      ? skill.allowedTools.filter(
+          (code): code is string => typeof code === 'string' && !!code,
+        )
+      : [],
   };
 }
 
-function toCard(expert: AiExpert): ExpertCardView {
-  const isList = Array.isArray(expert.skills);
-  const list: AiSkillSummary[] = expert.skills ?? [];
-  const skillViews = list.map((skill, index) => toSkillView(skill, index));
-  const usable = skillViews.filter((skill) => skill.usable);
-
-  const originLabels: string[] = [];
-  for (const skill of list) {
-    const label = skillOriginLabel(skill.origin);
-    if (label && !originLabels.includes(label)) originLabels.push(label);
+/** 旧后端没有 availability 时的保守回退；不会凭空标成可执行。 */
+function resolveAvailability(
+  expert: AiExpert,
+  skills: ExpertSkillView[],
+): { reasons: string[]; state: AiCapabilityState } {
+  const server = expert.availability;
+  if (server && isCapabilityState(server.state)) {
+    return {
+      state: server.state,
+      reasons: Array.isArray(server.reasons)
+        ? server.reasons.filter(
+            (item): item is string => typeof item === 'string' && !!item.trim(),
+          )
+        : [],
+    };
   }
-  if (!originLabels.length) {
-    const brief = sourceBriefLabel(expert.source);
-    if (brief) originLabels.push(brief);
+  if (expert.enabled === false || expert.enabled === 0) {
+    return { state: 'unavailable', reasons: ['该专家当前未启用。'] };
+  }
+  if (skills.some((skill) => skill.state === 'ready')) {
+    return {
+      state: 'ready',
+      reasons: ['后端未提供实时权限核验，这里仅按技能配置档位显示。'],
+    };
+  }
+  if (skills.some((skill) => skill.state === 'limited')) {
+    return {
+      state: 'limited',
+      reasons: ['当前仅能提供方法或文字指引；后端未提供实时权限核验。'],
+    };
+  }
+  return {
+    state: 'unavailable',
+    reasons: ['该专家暂无已启用的配套技能，请到 AI 管理检查配置。'],
+  };
+}
+
+function statusSummaryOf(state: AiCapabilityState): string {
+  if (state === 'ready') return '至少一项配套能力当前可用，可以开始专家对话。';
+  if (state === 'limited')
+    return '当前仅能提供文字或方法指引，不会执行代码或实时取数。';
+  return '当前无法开始该专家的对话，请先处理下面的原因。';
+}
+
+function toCard(expert: AiExpert, index: number): ExpertCardView {
+  const rawSkills = Array.isArray(expert.skills) ? expert.skills : [];
+  const skills = rawSkills.map((skill, i) => toSkillView(skill, i));
+  const availability = resolveAvailability(expert, skills);
+
+  const serverCaps = Array.isArray(expert.capabilities)
+    ? expert.capabilities
+    : [];
+  let capTags: CapabilityTag[];
+  if (serverCaps.length > 0) {
+    const seen = new Set<string>();
+    capTags = serverCaps
+      .filter(
+        (cap) => isCapabilityState(cap.state) && cap.state !== 'unavailable',
+      )
+      .filter((cap) => {
+        const key = cap.skillCode || cap.label;
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .slice(0, 4)
+      .map((cap) => ({
+        label: cap.label,
+        state: cap.state,
+        reason: cap.reason || '',
+      }));
+  } else {
+    // 旧后端：只能从技能适配元数据推导可展示的能力标签。
+    capTags = skills
+      .filter((skill) => skill.state !== 'unavailable')
+      .slice(0, 4)
+      .map((skill) => ({
+        label: skill.title,
+        state: skill.state,
+        reason: skill.reason,
+      }));
   }
 
   return {
     expert,
-    skills: skillViews,
-    hasSkillData: isList,
-    usableCount: usable.length,
-    readyCount: skillViews.filter((skill) => skill.adapterKind === 'ready').length,
-    guidanceCount: skillViews.filter((skill) => skill.adapterKind === 'guidance').length,
-    disabledCount: skillViews.filter((skill) => !skill.enabled).length,
-    unavailableCount: skillViews.filter((skill) => skill.adapterKind === 'unavailable').length,
-    originLabels,
-    accentStyle: accentStyleOf(expert.color),
+    index,
+    id: expert.id,
+    name: expert.name || expert.code || '未命名专家',
+    emoji: expert.emoji || '🤖',
+    code: expert.code || '',
+    tagline: (expert.tagline || '').trim(),
+    description: (expert.description || '').trim(),
+    state: availability.state,
+    statusLabel: STATE_LABELS[availability.state],
+    statusSummary: statusSummaryOf(availability.state),
+    reasons: availability.reasons,
+    skills,
+    capTags,
+    prompts: quickPromptsOf(expert.quickPrompts),
+    tone: index % 3,
   };
 }
 
-const cards = computed<ExpertCardView[]>(() => rows.value.map((expert) => toCard(expert)));
+const cards = computed<ExpertCardView[]>(() =>
+  rows.value.map((expert, index) => toCard(expert, index)),
+);
+
+const filtered = computed<ExpertCardView[]>(() => {
+  const needle = query.value.trim().toLowerCase();
+  if (!needle) return cards.value;
+  return cards.value.filter((card) => {
+    const haystack = [
+      card.name,
+      card.code,
+      card.tagline,
+      card.description,
+      ...card.capTags.map((cap) => cap.label),
+      ...card.prompts,
+    ]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(needle);
+  });
+});
+
+const detail = computed<ExpertCardView | null>(
+  () => cards.value.find((card) => card.id === detailId.value) ?? null,
+);
+
+const drawerOpen = computed<boolean>({
+  get: () => detail.value !== null,
+  set: (value) => {
+    if (!value) detailId.value = null;
+  },
+});
+
+const defaultSkillName = computed(() => {
+  const expert = detail.value?.expert;
+  if (!expert) return '未指定';
+  if (expert.defaultSkillId !== null && expert.defaultSkillId !== undefined) {
+    const matched = expert.skills?.find(
+      (skill) => skill.id === expert.defaultSkillId,
+    );
+    if (matched?.title) return matched.title;
+  }
+  const flagged = expert.skills?.find((skill) => skill.isDefault);
+  if (flagged?.title) return flagged.title;
+  if (expert.defaultSkillCode) return String(expert.defaultSkillCode);
+  return '未指定';
+});
+
+const runtimeSummary = computed(() => {
+  const runtime = detail.value?.expert.runtime;
+  if (!runtime) {
+    return {
+      known: false,
+      label: '未提供',
+      engine: '',
+      version: '',
+      ready: false,
+    };
+  }
+  return {
+    known: true,
+    label:
+      runtime.engine === 'legacy'
+        ? '旧版专家循环'
+        : runtime.engine || '未知内核',
+    engine: runtime.engine || '',
+    version: runtime.version || '',
+    ready: runtime.ready === true,
+  };
+});
+
+const detailLimitations = computed<string[]>(() => {
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const skill of detail.value?.skills ?? []) {
+    for (const item of skill.limitations) {
+      if (item && !seen.has(item)) {
+        seen.add(item);
+        list.push(item);
+      }
+    }
+  }
+  return list;
+});
+
+const toolMap = computed(() => {
+  const map = new Map<string, AiAgentTool>();
+  for (const tool of tools.value) {
+    if (tool?.name) map.set(tool.name, tool);
+  }
+  return map;
+});
+
+const detailTools = computed<ToolView[]>(() => {
+  const seen = new Set<string>();
+  const list: ToolView[] = [];
+  for (const skill of detail.value?.skills ?? []) {
+    for (const code of skill.allowedTools) {
+      if (seen.has(code)) continue;
+      seen.add(code);
+      const meta = toolMap.value.get(code);
+      list.push({
+        code,
+        title: meta?.title || code,
+        description: meta?.description || '',
+        write: meta?.write === true,
+        requiresSuperuser: meta?.requiresSuperuser === true,
+      });
+    }
+  }
+  return list;
+});
+
+const sourceHashes = computed<string[]>(() => {
+  const hashes = detail.value?.expert.sourceHashes;
+  if (!Array.isArray(hashes)) return [];
+  return hashes.filter(
+    (item): item is string => typeof item === 'string' && !!item,
+  );
+});
 
 async function load() {
   if (loading.value) return;
@@ -133,10 +389,17 @@ async function load() {
   error.value = '';
   try {
     const res = await aiApi.listExperts();
-    rows.value = asItems(res);
-    total.value = typeof res?.total === 'number' ? res.total : rows.value.length;
-  } catch (e: unknown) {
-    error.value = errText(e, '加载专家列表失败');
+    const items = Array.isArray(res?.items) ? res.items : [];
+    rows.value = items;
+    total.value = typeof res?.total === 'number' ? res.total : items.length;
+    if (
+      detailId.value !== null &&
+      !items.some((expert) => expert.id === detailId.value)
+    ) {
+      detailId.value = null;
+    }
+  } catch (error_: unknown) {
+    error.value = errText(error_, '加载专家列表失败');
     rows.value = [];
     total.value = 0;
   } finally {
@@ -144,502 +407,1554 @@ async function load() {
   }
 }
 
-async function loadSkills() {
+async function loadTools() {
+  if (toolsLoading.value) return;
+  toolsLoading.value = true;
+  toolsError.value = '';
   try {
-    const res = await aiPlatformApi.listSkills({ includeDisabled: 1 });
-    skills.value = asItems(res);
-  } catch {
-    // 默认技能名称仅用于展示，失败时仍显示技能编号。
-    skills.value = [];
+    const res = await aiPlatformApi.getAgentTools();
+    tools.value = Array.isArray(res) ? res : [];
+  } catch (error_: unknown) {
+    tools.value = [];
+    toolsError.value = errText(error_, '工具说明暂时无法读取');
+  } finally {
+    toolsLoading.value = false;
   }
 }
 
-function defaultSkillLabel(expert: AiExpert): string {
-  const id = expert.defaultSkillId;
-  if (id !== null && id !== undefined && Number.isFinite(Number(id))) {
-    const matched = expert.skills?.find((skill) => skill.id === Number(id));
-    return matched?.title || skillTitleById.value.get(Number(id)) || '技能 #' + id;
-  }
-  const flagged = expert.skills?.find((skill) => skill.isDefault === true);
-  if (flagged) return flagged.title || flagged.code || '技能 #' + flagged.id;
-  if (expert.defaultSkillCode) return String(expert.defaultSkillCode);
-  return '未设置默认技能';
+function canStart(card: ExpertCardView): boolean {
+  return card.state !== 'unavailable';
 }
 
-function promptsOf(expert: AiExpert): string[] {
-  return quickPromptsOf(expert.quickPrompts);
+function startTitle(card: ExpertCardView): string | undefined {
+  if (!canStart(card)) return card.reasons[0] || '当前暂不可用，不能开始对话。';
+  if (assistantStore.generating) {
+    return 'AI 助手正在生成回复；点击后会提示，并保留当前专家与对话。';
+  }
+  return undefined;
+}
+
+function startChat(card: ExpertCardView, prompt?: string) {
+  if (!canStart(card)) {
+    ElMessage.warning(card.reasons[0] || '该专家当前不可用，未能开始对话。');
+    return;
+  }
+  const result = assistantStore.startExpertChat(card.id, prompt);
+  if (result === 'busy') {
+    ElMessage.warning(
+      'AI 助手正在生成回复，已保留当前专家与对话；请先停止生成，再开始专家对话。',
+    );
+    return;
+  }
+  if (result === 'invalid') {
+    ElMessage.error('专家标识无效，无法开始对话。');
+    return;
+  }
+  if (detailId.value === card.id) {
+    skipFocusRestore = true;
+    detailId.value = null;
+  }
+}
+
+function openDetail(card: ExpertCardView) {
+  lastTrigger =
+    document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  skipFocusRestore = false;
+  detailId.value = card.id;
+}
+
+function onDrawerClosed() {
+  if (skipFocusRestore) {
+    skipFocusRestore = false;
+    lastTrigger = null;
+    return;
+  }
+  const target = lastTrigger;
+  lastTrigger = null;
+  if (target && document.contains(target)) {
+    void nextTick(() => target.focus());
+  }
 }
 
 onMounted(() => {
   void load();
-  void loadSkills();
+  void loadTools();
 });
 </script>
 
 <template>
-  <section class="aia-panel" aria-label="专家">
-    <div class="aia-panel-head">
-      <div>
-        <h2 class="aia-panel-title">专家</h2>
-        <p class="aia-panel-sub">
-          当前可用的 AI 专家（只读）。在 AI 助手中可查看专家定位、配套技能、快捷提示和默认技能；显式选择的技能优先。
-        </p>
+  <section class="aiexpert-panel" aria-labelledby="aiexpert-heading">
+    <header class="aiexpert-head">
+      <div class="aiexpert-head__copy">
+        <h2 id="aiexpert-heading">专家</h2>
+        <p>按任务定位和真实能力状态，选择一位专家开始有边界的对话。</p>
       </div>
-      <div class="aia-panel-actions">
-        <el-button size="small" :loading="loading" @click="load">刷新</el-button>
+      <label class="aiexpert-search">
+        <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+          <path
+            d="M8.7 3.2a5.5 5.5 0 1 0 3.45 9.79l3.28 3.28a.8.8 0 0 0 1.13-1.13l-3.28-3.28A5.5 5.5 0 0 0 8.7 3.2Zm0 1.6a3.9 3.9 0 1 1 0 7.8 3.9 3.9 0 0 1 0-7.8Z"
+            fill="currentColor"
+          />
+        </svg>
+        <span class="aiexpert-sr">搜索专家</span>
+        <input
+          v-model="query"
+          class="aiexpert-search__input"
+          type="search"
+          autocomplete="off"
+          placeholder="搜索专家名称或能力"
+        />
+      </label>
+    </header>
+
+    <div class="aiexpert-subbar">
+      <p class="aiexpert-count" role="status" aria-live="polite">
+        <template v-if="query.trim()">
+          匹配 {{ filtered.length }} / {{ cards.length }} 位专家
+        </template>
+        <template v-else>共 {{ total }} 位专家</template>
+        <span v-if="assistantStore.generating" class="aiexpert-busy">
+          · AI 助手正在生成回复
+        </span>
+      </p>
+      <button
+        type="button"
+        class="aiexpert-ghost-btn"
+        :disabled="loading"
+        @click="load"
+      >
+        {{ loading ? '刷新中…' : '刷新' }}
+      </button>
+    </div>
+
+    <div
+      v-if="loading && cards.length === 0"
+      class="aiexpert-skeletons"
+      role="status"
+      aria-live="polite"
+    >
+      <span class="aiexpert-sr">正在加载专家列表…</span>
+      <div v-for="n in 3" :key="n" class="aiexpert-skeleton" aria-hidden="true">
+        <div class="aiexpert-skeleton__row">
+          <span
+            class="aiexpert-skeleton__line aiexpert-skeleton__line--icon"
+          ></span>
+          <span
+            class="aiexpert-skeleton__line aiexpert-skeleton__line--title"
+          ></span>
+        </div>
+        <span class="aiexpert-skeleton__line"></span>
+        <span
+          class="aiexpert-skeleton__line aiexpert-skeleton__line--short"
+        ></span>
+        <div class="aiexpert-skeleton__row">
+          <span
+            class="aiexpert-skeleton__line aiexpert-skeleton__line--chip"
+          ></span>
+          <span
+            class="aiexpert-skeleton__line aiexpert-skeleton__line--chip"
+          ></span>
+        </div>
       </div>
     </div>
 
-    <div v-if="error" class="aia-error" role="alert">
-      <span>{{ error }}</span>
-      <el-button size="small" @click="load">重试</el-button>
+    <div v-else-if="error" class="aiexpert-state" role="alert">
+      <div class="aiexpert-state__mark" aria-hidden="true">!</div>
+      <h3>专家列表加载失败</h3>
+      <p>{{ error }}</p>
+      <button type="button" class="aiexpert-primary" @click="load">
+        重新加载
+      </button>
     </div>
 
-    <div v-loading="loading" class="aiexpert-wrap">
-      <div v-if="!loading && !error && rows.length === 0" class="aia-empty">
-        <div class="aia-empty-title">暂无可用专家</div>
-        <div class="aia-small">管理员启用专家后，会显示在这里。</div>
-      </div>
+    <div v-else-if="cards.length === 0" class="aiexpert-state" role="status">
+      <div class="aiexpert-state__mark" aria-hidden="true">∅</div>
+      <h3>还没有可展示的专家</h3>
+      <p>管理员启用专家后，会出现在这里。</p>
+      <button type="button" class="aiexpert-ghost-btn" @click="load">
+        刷新列表
+      </button>
+    </div>
 
-      <div v-else class="aiexpert-grid">
+    <div v-else-if="filtered.length === 0" class="aiexpert-state" role="status">
+      <div class="aiexpert-state__mark" aria-hidden="true">⌕</div>
+      <h3>没有匹配这位专家的结果</h3>
+      <p>试试更短的名称、领域或能力关键词。</p>
+      <button type="button" class="aiexpert-ghost-btn" @click="query = ''">
+        清空搜索
+      </button>
+    </div>
+
+    <ul
+      v-else
+      class="aiexpert-grid"
+      aria-label="专家列表"
+      :aria-busy="loading ? 'true' : undefined"
+    >
+      <li v-for="card in filtered" :key="card.id" class="aiexpert-grid__item">
         <article
-          v-for="card in cards"
-          :key="card.expert.id"
           class="aiexpert-card"
-          :class="{ 'aiexpert-card--accent': !!card.accentStyle }"
-          :style="card.accentStyle"
-          :data-icon="card.expert.iconName || undefined"
+          :class="`aiexpert-tone-${card.tone}`"
+          :aria-labelledby="`aiexpert-name-${card.id}`"
         >
-          <header class="aiexpert-head">
-            <span class="aiexpert-emoji" aria-hidden="true">{{ card.expert.emoji || '🤖' }}</span>
-            <div class="aiexpert-title-wrap">
-              <h3 class="aiexpert-title">{{ card.expert.name || card.expert.code || '未命名专家' }}</h3>
-              <div class="aiexpert-code aia-mono">{{ card.expert.code || '#' + card.expert.id }}</div>
-            </div>
-            <div class="aiexpert-tags">
-              <el-tag v-if="card.expert.builtin" size="small" type="info" effect="plain">内置</el-tag>
-              <el-tag v-if="card.expert.enabled === false || card.expert.enabled === 0" size="small" type="info">未启用</el-tag>
-              <el-tag v-else size="small" type="success" effect="plain">可用</el-tag>
-            </div>
-          </header>
-
-          <p v-if="card.expert.tagline" class="aiexpert-tagline">{{ card.expert.tagline }}</p>
-          <p v-if="card.expert.description" class="aiexpert-desc">{{ card.expert.description }}</p>
-
-          <dl class="aiexpert-meta">
-            <div>
-              <dt>版本</dt>
-              <dd>v{{ card.expert.version ?? 1 }}</dd>
-            </div>
-            <div>
-              <dt>来源</dt>
-              <dd>{{ card.expert.source || '—' }}</dd>
-            </div>
-            <div>
-              <dt>来源版本</dt>
-              <dd>{{ card.expert.sourceVersion || '—' }}</dd>
-            </div>
-          </dl>
-
-          <div class="aiexpert-field">
-            <span class="aiexpert-label">默认技能</span>
-            <el-tag size="small" effect="plain" type="primary">{{ defaultSkillLabel(card.expert) }}</el-tag>
+          <div class="aiexpert-card__top">
+            <span class="aiexpert-icon" aria-hidden="true">{{
+              card.emoji
+            }}</span>
+            <h3 :id="`aiexpert-name-${card.id}`" class="aiexpert-card__name">
+              {{ card.name }}
+            </h3>
+            <span
+              class="aiexpert-status"
+              :class="`is-${card.state}`"
+              :title="card.reasons[0] || undefined"
+            >
+              <span class="aiexpert-status__dot" aria-hidden="true"></span>
+              <span>{{ card.statusLabel }}</span>
+            </span>
           </div>
 
-          <section class="aiexpert-skills" aria-label="配套技能">
-            <div class="aiexpert-skills-head">
-              <span class="aiexpert-label">配套技能</span>
-              <span v-if="card.skills.length" class="aiexpert-skills-count">
-                共 {{ card.skills.length }} 个 · 可用 {{ card.usableCount }} 个
+          <p v-if="card.tagline" class="aiexpert-card__tagline">
+            {{ card.tagline }}
+          </p>
+          <p v-if="card.description" class="aiexpert-card__desc">
+            {{ card.description }}
+          </p>
+
+          <ul
+            v-if="card.capTags.length > 0"
+            class="aiexpert-card__caps"
+            aria-label="能力标签"
+          >
+            <li
+              v-for="(cap, ci) in card.capTags"
+              :key="ci"
+              class="aiexpert-cap"
+              :title="cap.reason || undefined"
+            >
+              <span
+                class="aiexpert-cap__dot"
+                :class="`is-${cap.state}`"
+                aria-hidden="true"
+              ></span>
+              {{ cap.label }}
+            </li>
+          </ul>
+          <p v-else class="aiexpert-card__nocaps">当前没有已启用的能力</p>
+
+          <footer class="aiexpert-card__footer">
+            <button
+              type="button"
+              class="aiexpert-link"
+              aria-haspopup="dialog"
+              :aria-label="`查看 ${card.name} 的完整能力`"
+              :aria-expanded="detailId === card.id ? 'true' : 'false'"
+              @click="openDetail(card)"
+            >
+              查看能力<span aria-hidden="true"> →</span>
+            </button>
+            <button
+              type="button"
+              class="aiexpert-primary"
+              :disabled="!canStart(card)"
+              :title="startTitle(card)"
+              :aria-label="`开始与 ${card.name} 对话`"
+              @click="startChat(card)"
+            >
+              开始对话
+            </button>
+          </footer>
+        </article>
+      </li>
+    </ul>
+
+    <el-drawer
+      v-model="drawerOpen"
+      class="aiexpert-drawer"
+      modal-class="aia-drawer-overlay aiexpert-drawer-overlay"
+      size="620px"
+      :title="detail ? `${detail.name} · 专家详情` : '专家详情'"
+      :close-on-press-escape="true"
+      @closed="onDrawerClosed"
+    >
+      <div v-if="detail" class="aiexpert-detail">
+        <header
+          class="aiexpert-detail__hero"
+          :class="`aiexpert-tone-${detail.tone}`"
+        >
+          <span class="aiexpert-icon aiexpert-icon--lg" aria-hidden="true">{{
+            detail.emoji
+          }}</span>
+          <div class="aiexpert-detail__identity">
+            <h2>{{ detail.name }}</h2>
+            <p>{{ detail.tagline || detail.code || '专家详情' }}</p>
+          </div>
+        </header>
+
+        <div class="aiexpert-detail__body">
+          <div
+            class="aiexpert-availability"
+            :class="`is-${detail.state}`"
+            role="status"
+          >
+            <div class="aiexpert-availability__head">
+              <span class="aiexpert-status" :class="`is-${detail.state}`">
+                <span class="aiexpert-status__dot" aria-hidden="true"></span>
+                <span>{{ detail.statusLabel }}</span>
               </span>
-              <span v-else-if="card.hasSkillData" class="aiexpert-skills-count">暂无配套技能</span>
-              <span v-else class="aiexpert-skills-count">配套技能清单暂未返回</span>
+              <span>{{ detail.statusSummary }}</span>
             </div>
-
-            <div v-if="card.skills.length" class="aiexpert-skills-summary">
-              <span v-if="card.readyCount">原生适配 {{ card.readyCount }}</span>
-              <span v-if="card.guidanceCount">方法指导 {{ card.guidanceCount }}</span>
-              <span v-if="card.disabledCount">未启用 {{ card.disabledCount }}</span>
-              <span v-if="card.unavailableCount">需外部运行时 {{ card.unavailableCount }}</span>
-              <span v-if="card.originLabels.length">来源：{{ card.originLabels.join(' · ') }}</span>
-            </div>
-
-            <ul v-if="card.skills.length" class="aiexpert-skill-list">
-              <li
-                v-for="skill in card.skills"
-                :key="skill.key"
-                class="aiexpert-skill"
-                :class="{ 'is-not-usable': !skill.usable }"
-              >
-                <div class="aiexpert-skill-head">
-                  <span class="aiexpert-skill-name" :title="skill.code || undefined">{{ skill.title }}</span>
-                  <span class="aiexpert-skill-tags">
-                    <el-tag v-if="skill.isDefault" size="small" effect="plain" type="primary">默认</el-tag>
-                    <el-tag v-if="!skill.enabled" size="small" effect="plain" type="info">未启用</el-tag>
-                    <el-tag
-                      v-if="skill.adapterLabel"
-                      size="small"
-                      effect="plain"
-                      :type="skill.adapterType"
-                      :title="skill.limitations.length ? skill.limitations.join('；') : undefined"
-                    >
-                      {{ skill.adapterLabel }}
-                    </el-tag>
-                  </span>
-                </div>
-                <p v-if="skill.description" class="aiexpert-skill-desc">{{ skill.description }}</p>
-                <p v-if="skill.limitations.length" class="aiexpert-skill-limit">
-                  <span class="aiexpert-skill-limit-label">限制</span>
-                  <span>{{ skill.limitations.join('；') }}</span>
-                </p>
-                <p v-else-if="!skill.enabled" class="aiexpert-skill-limit">
-                  <span class="aiexpert-skill-limit-label">限制</span>
-                  <span>该技能当前未启用，不可选择或运行。</span>
-                </p>
+            <ul v-if="detail.reasons.length > 0" class="aiexpert-reasons">
+              <li v-for="(reason, i) in detail.reasons" :key="i">
+                {{ reason }}
               </li>
             </ul>
-            <p v-else class="aiexpert-skill-empty">
+          </div>
+
+          <section
+            class="aiexpert-section"
+            aria-labelledby="aiexpert-work-title"
+          >
+            <h3 id="aiexpert-work-title">工作方式</h3>
+            <p class="aiexpert-lead">
               {{
-                card.hasSkillData
-                  ? '该专家暂未配置配套技能。'
-                  : '当前后端尚未返回配套技能清单，仅显示默认技能。'
+                detail.description ||
+                detail.tagline ||
+                '还没有填写专家的工作说明。'
               }}
+            </p>
+            <blockquote v-if="detail.expert.welcome" class="aiexpert-welcome">
+              {{ detail.expert.welcome }}
+            </blockquote>
+            <dl class="aiexpert-facts">
+              <div>
+                <dt>默认技能</dt>
+                <dd>{{ defaultSkillName }}</dd>
+              </div>
+              <div>
+                <dt>当前内核</dt>
+                <dd>
+                  {{ runtimeSummary.label
+                  }}<template v-if="runtimeSummary.version">
+                    · {{ runtimeSummary.version }}
+                  </template>
+                </dd>
+              </div>
+            </dl>
+            <p v-if="detail.expert.runtime" class="aiexpert-runtime-note">
+              运行内核状态：{{
+                runtimeSummary.ready ? '已就绪' : '未就绪'
+              }}。引擎信息来自服务端； legacy 表示仍使用旧版专家循环，不代表
+              octop-harness 已接入。
+            </p>
+            <p v-else class="aiexpert-runtime-note">
+              服务端未返回运行内核信息，无法确认当前执行引擎。
             </p>
           </section>
 
-          <template v-if="promptsOf(card.expert).length">
-            <div class="aiexpert-label">快捷提示</div>
-            <ul class="aiexpert-prompts">
-              <li v-for="(prompt, idx) in promptsOf(card.expert)" :key="idx" class="aiexpert-prompt">
-                {{ prompt }}
+          <section
+            class="aiexpert-section"
+            aria-labelledby="aiexpert-limits-title"
+          >
+            <h3 id="aiexpert-limits-title">能力与限制</h3>
+            <ul class="aiexpert-limits">
+              <li>
+                只有“可用”的技能才会执行；标为“仅指引”的技能只给方法，不执行代码或实时取数。
+              </li>
+              <li>在助手里关闭工具开关后，即使技能可用，也不会调用工具。</li>
+              <li v-for="(limit, i) in detailLimitations" :key="i">
+                {{ limit }}
               </li>
             </ul>
-          </template>
+          </section>
 
-          <blockquote v-if="card.expert.welcome" class="aiexpert-welcome">
-            {{ card.expert.welcome }}
-          </blockquote>
-        </article>
+          <section
+            class="aiexpert-section"
+            aria-labelledby="aiexpert-skills-title"
+          >
+            <h3 id="aiexpert-skills-title">配套技能</h3>
+            <p class="aiexpert-section-note">
+              状态按当前账号、模型服务商与执行环境实时计算。
+            </p>
+            <ul v-if="detail.skills.length > 0" class="aiexpert-skills">
+              <li v-for="skill in detail.skills" :key="skill.key">
+                <div class="aiexpert-skills__top">
+                  <span class="aiexpert-skills__title">{{ skill.title }}</span>
+                  <span v-if="skill.isDefault" class="aiexpert-mini">默认</span>
+                  <span
+                    class="aiexpert-status is-small"
+                    :class="`is-${skill.state}`"
+                  >
+                    <span
+                      class="aiexpert-status__dot"
+                      aria-hidden="true"
+                    ></span>
+                    <span>{{ skill.stateLabel }}</span>
+                  </span>
+                </div>
+                <p v-if="skill.description" class="aiexpert-skills__desc">
+                  {{ skill.description }}
+                </p>
+                <p v-if="skill.reason" class="aiexpert-reason">
+                  {{ skill.reason }}
+                </p>
+              </li>
+            </ul>
+            <p v-else class="aiexpert-section-note">该专家没有配套技能记录。</p>
+          </section>
+
+          <section
+            class="aiexpert-section"
+            aria-labelledby="aiexpert-tools-title"
+          >
+            <h3 id="aiexpert-tools-title">可用工具与权限</h3>
+            <p class="aiexpert-section-note">
+              这里列出配套技能声明的工具范围。只有在技能为“可用”、账号有权限且助手工具开关开启时才会调用；
+              “仅指引”不会调用工具。
+            </p>
+            <p v-if="toolsError" class="aiexpert-tools-error">
+              工具说明暂时无法读取，以下只显示技能声明的工具标识。
+            </p>
+            <ul v-if="detailTools.length > 0" class="aiexpert-tools">
+              <li v-for="tool in detailTools" :key="tool.code">
+                <div class="aiexpert-tools__top">
+                  <strong>{{ tool.title }}</strong>
+                  <code>{{ tool.code }}</code>
+                </div>
+                <p v-if="tool.description" class="aiexpert-tools__desc">
+                  {{ tool.description }}
+                </p>
+                <div class="aiexpert-tool-badges">
+                  <span
+                    class="aiexpert-tool-badge"
+                    :class="{ 'is-write': tool.write }"
+                  >
+                    {{ tool.write ? '写操作' : '只读' }}
+                  </span>
+                  <span
+                    v-if="tool.requiresSuperuser"
+                    class="aiexpert-tool-badge is-write"
+                  >
+                    需超级管理员
+                  </span>
+                </div>
+              </li>
+            </ul>
+            <p v-else-if="toolsLoading" class="aiexpert-section-note">
+              正在读取工具说明…
+            </p>
+            <p v-else class="aiexpert-section-note">
+              该专家配套技能未声明工具。
+            </p>
+          </section>
+
+          <section
+            v-if="detail.prompts.length > 0"
+            class="aiexpert-section"
+            aria-labelledby="aiexpert-prompts-title"
+          >
+            <h3 id="aiexpert-prompts-title">快捷提示</h3>
+            <p class="aiexpert-section-note">
+              点击会把提示填入助手输入框，不覆盖已有草稿，也不会自动发送。
+            </p>
+            <ul class="aiexpert-prompts">
+              <li v-for="(prompt, pi) in detail.prompts" :key="pi">
+                <button
+                  type="button"
+                  class="aiexpert-prompt"
+                  :disabled="!canStart(detail)"
+                  :aria-label="`用这条快捷提示开始：${prompt}`"
+                  @click="startChat(detail, prompt)"
+                >
+                  <span>{{ prompt }}</span>
+                  <span aria-hidden="true">↗</span>
+                </button>
+              </li>
+            </ul>
+          </section>
+
+          <details class="aiexpert-source">
+            <summary>来源与版本</summary>
+            <dl class="aiexpert-source__list">
+              <div>
+                <dt>专家版本</dt>
+                <dd>{{ detail.expert.version || '—' }}</dd>
+              </div>
+              <div>
+                <dt>来源</dt>
+                <dd>{{ detail.expert.source || '—' }}</dd>
+              </div>
+              <div>
+                <dt>来源版本</dt>
+                <dd>{{ detail.expert.sourceVersion || '—' }}</dd>
+              </div>
+              <div>
+                <dt>运行内核</dt>
+                <dd>
+                  <template v-if="runtimeSummary.known">
+                    {{ runtimeSummary.engine || '—'
+                    }}<template v-if="runtimeSummary.version">
+                      / {{ runtimeSummary.version }}
+                    </template>
+                    （{{ runtimeSummary.ready ? '已就绪' : '未就绪' }}）
+                  </template>
+                  <template v-else>后端未提供</template>
+                </dd>
+              </div>
+              <div v-if="detail.expert.code">
+                <dt>专家代码</dt>
+                <dd>
+                  <code>{{ detail.expert.code }}</code>
+                </dd>
+              </div>
+              <div v-if="detail.expert.builtin !== undefined">
+                <dt>专家类型</dt>
+                <dd>{{ detail.expert.builtin ? '内置专家' : '自定义专家' }}</dd>
+              </div>
+              <div v-if="detail.expert.sourceHash">
+                <dt>内容哈希</dt>
+                <dd>
+                  <code>{{ detail.expert.sourceHash }}</code>
+                </dd>
+              </div>
+              <div v-if="sourceHashes.length > 0">
+                <dt>来源哈希</dt>
+                <dd>
+                  <code v-for="(hash, hi) in sourceHashes" :key="hi">{{
+                    hash
+                  }}</code>
+                </dd>
+              </div>
+            </dl>
+          </details>
+        </div>
+
+        <footer class="aiexpert-detail__footer">
+          <button
+            type="button"
+            class="aiexpert-ghost-btn"
+            @click="detailId = null"
+          >
+            返回专家列表
+          </button>
+          <button
+            type="button"
+            class="aiexpert-primary"
+            :disabled="!canStart(detail)"
+            :title="startTitle(detail)"
+            @click="startChat(detail)"
+          >
+            开始对话
+          </button>
+        </footer>
       </div>
-    </div>
-
-    <div v-if="!loading && rows.length" class="aia-muted aia-small">共 {{ total }} 位专家</div>
+    </el-drawer>
   </section>
 </template>
 
-<style scoped>
-.aiexpert-wrap {
-  min-height: 120px;
-}
-
-.aiexpert-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
-  gap: 12px;
-}
-
-.aiexpert-card {
+<style>
+.aiexpert-panel {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 14px;
   min-width: 0;
-  padding: 14px 16px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 12px;
-  background: var(--el-bg-color-overlay);
-}
-
-.aiexpert-card--accent {
-  border-top: 2px solid var(--aiexpert-accent, var(--el-color-primary));
-  padding-top: 13px;
+  color: var(--el-text-color-primary);
 }
 
 .aiexpert-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 20px;
+  min-width: 0;
 }
 
-.aiexpert-emoji {
+.aiexpert-head__copy {
+  min-width: 0;
+}
+
+.aiexpert-head h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+}
+
+.aiexpert-head__copy p {
+  margin: 3px 0 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.aiexpert-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 1 260px;
+  min-width: 0;
+  max-width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 9px;
+  background: var(--el-fill-color-blank);
+  color: var(--el-text-color-placeholder);
+  box-sizing: border-box;
+  transition:
+    border-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.aiexpert-search:focus-within {
+  border-color: var(--el-color-primary);
+  box-shadow: 0 0 0 2px var(--el-color-primary-light-9);
+}
+
+.aiexpert-search__input {
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--el-text-color-primary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.aiexpert-search__input::placeholder {
+  color: var(--el-text-color-placeholder);
+}
+
+.aiexpert-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-height: 30px;
+}
+
+.aiexpert-count {
+  margin: 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.aiexpert-busy {
+  color: var(--el-color-warning);
+}
+
+.aiexpert-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.aiexpert-grid__item {
+  display: flex;
+  min-width: 0;
+}
+
+.aiexpert-tone-0 {
+  --aiexpert-tone: var(--el-color-primary);
+  --aiexpert-tone-soft: var(--el-color-primary-light-9);
+}
+
+.aiexpert-tone-1 {
+  --aiexpert-tone: var(--el-color-success);
+  --aiexpert-tone-soft: var(--el-color-success-light-9);
+}
+
+.aiexpert-tone-2 {
+  --aiexpert-tone: var(--el-color-warning);
+  --aiexpert-tone-soft: var(--el-color-warning-light-9);
+}
+
+.aiexpert-icon {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: 0 0 auto;
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: var(--aiexpert-tone-soft, var(--el-color-primary-light-9));
+  color: var(--aiexpert-tone, var(--el-color-primary));
+  font-size: 25px;
+  line-height: 1;
+  user-select: none;
+}
+
+.aiexpert-icon--lg {
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  font-size: 29px;
+}
+
+.aiexpert-card {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 20px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 16px;
+  background: var(--el-bg-color);
+  box-sizing: border-box;
+  transition:
+    border-color 0.18s ease,
+    box-shadow 0.18s ease,
+    transform 0.18s ease;
+}
+
+.aiexpert-card:hover,
+.aiexpert-card:focus-within {
+  border-color: var(--el-color-primary-light-7);
+  box-shadow: var(--aia-shadow-card);
+  transform: translateY(-1px);
+}
+
+.aiexpert-card__top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.aiexpert-card__name {
+  flex: 1 1 96px;
+  min-width: 0;
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.aiexpert-card__tagline {
+  display: -webkit-box;
+  margin: 2px 0 0;
+  overflow: hidden;
+  color: var(--el-text-color-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+}
+
+.aiexpert-card__desc {
+  display: -webkit-box;
+  margin: -3px 0 0;
+  overflow: hidden;
+  color: var(--el-text-color-secondary);
+  font-size: 12.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.aiexpert-card__caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  min-height: 26px;
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.aiexpert-cap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--el-border-color-extra-light);
+  border-radius: 6px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-regular);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+
+.aiexpert-cap__dot,
+.aiexpert-status__dot {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--el-text-color-secondary);
+}
+
+.aiexpert-cap__dot.is-ready {
+  background: var(--el-color-success);
+}
+
+.aiexpert-cap__dot.is-limited {
+  background: var(--el-color-warning);
+}
+
+.aiexpert-card__nocaps {
+  margin: 2px 0 0;
+  color: var(--el-text-color-placeholder);
+  font-size: 12px;
+}
+
+.aiexpert-status {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.55;
+  white-space: nowrap;
+}
+
+.aiexpert-status.is-small {
+  padding: 1px 7px;
+  font-size: 11px;
+}
+
+.aiexpert-status.is-ready {
+  background: var(--el-color-success-light-9);
+}
+
+.aiexpert-status.is-ready .aiexpert-status__dot {
+  background: var(--el-color-success);
+}
+
+.aiexpert-status.is-limited {
+  background: var(--el-color-warning-light-9);
+}
+
+.aiexpert-status.is-limited .aiexpert-status__dot {
+  background: var(--el-color-warning);
+}
+
+.aiexpert-status.is-unavailable {
+  color: var(--el-text-color-secondary);
+}
+
+.aiexpert-card__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--el-border-color-extra-light);
+}
+
+.aiexpert-link,
+.aiexpert-primary,
+.aiexpert-ghost-btn,
+.aiexpert-prompt {
+  font-family: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  border-radius: 8px;
+  box-sizing: border-box;
+}
+
+.aiexpert-link {
+  padding: 6px 5px;
+  border: 0;
+  background: transparent;
+  color: var(--el-color-primary);
+  font-weight: 550;
+  line-height: 1.4;
+}
+
+.aiexpert-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.aiexpert-primary {
+  min-height: 32px;
+  padding: 5px 13px;
+  border: 1px solid transparent;
+  background: var(--el-color-primary);
+  color: var(--el-color-white);
+  font-weight: 600;
+  line-height: 1.4;
+  transition:
+    background-color 0.18s ease,
+    opacity 0.18s ease;
+}
+
+.aiexpert-primary:hover:not(:disabled) {
+  background: var(--el-color-primary-light-3);
+}
+
+.aiexpert-primary:active:not(:disabled) {
+  background: var(--el-color-primary-dark-2);
+}
+
+.aiexpert-primary:disabled,
+.aiexpert-link:disabled,
+.aiexpert-ghost-btn:disabled,
+.aiexpert-prompt:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.aiexpert-ghost-btn {
+  min-height: 30px;
+  padding: 4px 11px;
+  border: 1px solid var(--el-border-color);
+  background: var(--el-fill-color-blank);
+  color: var(--el-text-color-regular);
+  font-weight: 500;
+  line-height: 1.4;
+  transition:
+    border-color 0.18s ease,
+    color 0.18s ease,
+    background-color 0.18s ease;
+}
+
+.aiexpert-ghost-btn:hover:not(:disabled) {
+  border-color: var(--el-color-primary-light-5);
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+
+.aiexpert-panel :where(button, summary, input):focus-visible,
+.aiexpert-drawer :where(button, summary, input):focus-visible,
+.aiexpert-drawer-overlay :where(button):focus-visible {
+  outline: 2px solid var(--aia-focus-ring, var(--el-color-primary));
+  outline-offset: 2px;
+}
+
+.aiexpert-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 34px 20px;
+  border: 1px dashed var(--el-border-color);
+  border-radius: 14px;
+  background: var(--el-bg-color);
+  text-align: center;
+}
+
+.aiexpert-state__mark {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 40px;
   height: 40px;
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--el-fill-color-light);
-  font-size: 22px;
-  line-height: 1;
-}
-
-.aiexpert-title-wrap {
-  flex: 1 1 140px;
-  min-width: 0;
-}
-
-.aiexpert-title {
-  margin: 0;
-  color: var(--el-text-color-primary);
-  font-size: 15px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-.aiexpert-code {
-  margin-top: 2px;
   color: var(--el-text-color-secondary);
-  font-size: 11px;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.aiexpert-state h3 {
+  margin: 3px 0 0;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.aiexpert-state p {
+  max-width: 48ch;
+  margin: 0 0 6px;
+  color: var(--el-text-color-secondary);
+  font-size: 12.5px;
+  line-height: 1.65;
   overflow-wrap: anywhere;
 }
 
-.aiexpert-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  max-width: 100%;
-}
-
-.aiexpert-tagline {
-  margin: 0;
-  color: var(--el-text-color-primary);
-  font-size: 13px;
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
-
-.aiexpert-desc {
-  margin: 0;
-  color: var(--el-text-color-regular);
-  font-size: 12px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-}
-
-.aiexpert-meta {
+.aiexpert-skeletons {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  margin: 0;
-  padding: 8px 0;
-  border-top: 1px solid var(--el-border-color-extra-light);
+  gap: 16px;
+}
+
+.aiexpert-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 20px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 16px;
+  background: var(--el-bg-color);
+}
+
+.aiexpert-skeleton__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.aiexpert-skeleton__line {
+  display: block;
+  width: 100%;
+  height: 11px;
+  border-radius: 5px;
+  background: linear-gradient(
+    90deg,
+    var(--el-fill-color-light) 25%,
+    var(--el-fill-color-lighter) 37%,
+    var(--el-fill-color-light) 63%
+  );
+  background-size: 400% 100%;
+  animation: aiexpert-shimmer 1.4s ease infinite;
+}
+
+.aiexpert-skeleton__line--icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  flex: 0 0 auto;
+}
+
+.aiexpert-skeleton__line--title {
+  width: 42%;
+  height: 16px;
+}
+
+.aiexpert-skeleton__line--short {
+  width: 68%;
+}
+
+.aiexpert-skeleton__line--chip {
+  width: 86px;
+  height: 22px;
+  border-radius: 6px;
+}
+
+@keyframes aiexpert-shimmer {
+  0% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0 50%;
+  }
+}
+
+.aiexpert-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Drawer is teleported to body, so these rules stay global and namespaced. */
+.aiexpert-drawer {
+  background: var(--el-bg-color);
+  color: var(--el-text-color-primary);
+}
+
+.aiexpert-drawer .el-drawer__header {
+  margin-bottom: 0;
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  color: var(--el-text-color-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.aiexpert-drawer .el-drawer__body {
+  padding: 0;
+  overflow: auto;
+  background: var(--el-bg-color);
+  color: var(--el-text-color-primary);
+}
+
+.aiexpert-detail {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  box-sizing: border-box;
+}
+
+.aiexpert-detail__hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  padding: 20px 22px;
   border-bottom: 1px solid var(--el-border-color-extra-light);
 }
 
-.aiexpert-meta dt {
+.aiexpert-detail__identity {
+  min-width: 0;
+}
+
+.aiexpert-detail__identity h2 {
   margin: 0;
-  color: var(--el-text-color-secondary);
-  font-size: 11px;
-}
-
-.aiexpert-meta dd {
-  margin: 2px 0 0;
-  color: var(--el-text-color-regular);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-
-.aiexpert-field {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.aiexpert-field :deep(.el-tag) {
-  max-width: 100%;
-  height: auto;
-  min-height: 20px;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.aiexpert-label {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-}
-
-.aiexpert-skills {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  padding: 8px 10px;
-  border: 1px solid var(--el-border-color-extra-light);
-  border-radius: 8px;
-  background: var(--el-fill-color-lighter);
-}
-
-.aiexpert-skills-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 8px;
-  min-width: 0;
-}
-
-.aiexpert-skills-head .aiexpert-label {
-  color: var(--el-text-color-primary);
-  font-weight: 600;
-}
-
-.aiexpert-skills-count {
-  color: var(--el-text-color-secondary);
-  font-size: 11px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.aiexpert-skills-summary {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 10px;
-  color: var(--el-text-color-secondary);
-  font-size: 11px;
-  line-height: 1.5;
-}
-
-.aiexpert-skills-summary > span {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.aiexpert-skill-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.aiexpert-skill {
-  min-width: 0;
-  padding: 6px 8px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
-  background: var(--el-bg-color-overlay);
-}
-
-.aiexpert-skill.is-not-usable {
-  border-style: dashed;
-}
-
-.aiexpert-skill.is-not-usable .aiexpert-skill-name {
-  color: var(--el-text-color-secondary);
-}
-
-.aiexpert-skill-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 6px;
-  min-width: 0;
-}
-
-.aiexpert-skill-name {
-  flex: 1 1 110px;
-  min-width: 0;
-  color: var(--el-text-color-primary);
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.aiexpert-skill-tags {
-  display: inline-flex;
-  flex: 0 1 auto;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 3px;
-  max-width: 100%;
-  min-width: 0;
-}
-
-.aiexpert-skill-tags :deep(.el-tag) {
-  max-width: 100%;
-  height: auto;
-  min-height: 20px;
-  padding: 1px 6px;
+  font-size: 20px;
+  font-weight: 650;
   line-height: 1.35;
-  white-space: normal;
   overflow-wrap: anywhere;
 }
 
-.aiexpert-skill-desc {
+.aiexpert-detail__identity p {
   margin: 3px 0 0;
-  color: var(--el-text-color-regular);
-  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
   line-height: 1.55;
   overflow-wrap: anywhere;
 }
 
-.aiexpert-skill-limit {
-  display: flex;
-  gap: 6px;
-  margin: 3px 0 0;
-  color: var(--el-text-color-secondary);
-  font-size: 11px;
-  line-height: 1.55;
-  overflow-wrap: anywhere;
-}
-
-.aiexpert-skill-limit > span:last-child {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.aiexpert-skill-limit-label {
-  flex: 0 0 auto;
-  color: var(--el-text-color-regular);
-  font-weight: 600;
-}
-
-.aiexpert-skill-empty {
-  margin: 0;
-  color: var(--el-text-color-secondary);
-  font-size: 11px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.aiexpert-prompts {
+.aiexpert-detail__body {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
+  gap: 20px;
+  padding: 20px 22px 24px;
+  min-width: 0;
 }
 
-.aiexpert-prompt {
-  padding: 6px 9px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 8px;
-  background: var(--el-fill-color-lighter);
+.aiexpert-availability {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--el-fill-color-light);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.aiexpert-availability.is-ready {
+  background: var(--el-color-success-light-9);
+}
+
+.aiexpert-availability.is-limited {
+  background: var(--el-color-warning-light-9);
+}
+
+.aiexpert-availability__head {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   color: var(--el-text-color-regular);
-  font-size: 12px;
-  line-height: 1.5;
+}
+
+.aiexpert-reasons {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--el-text-color-regular);
   overflow-wrap: anywhere;
+}
+
+.aiexpert-section {
+  min-width: 0;
+  padding-top: 18px;
+  border-top: 1px solid var(--el-border-color-extra-light);
+}
+
+.aiexpert-section h3 {
+  margin: 0 0 8px;
+  color: var(--el-text-color-primary);
+  font-size: 14.5px;
+  font-weight: 650;
+  line-height: 1.45;
+}
+
+.aiexpert-section-note {
+  margin: 0 0 8px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.aiexpert-lead {
+  margin: 0;
+  color: var(--el-text-color-regular);
+  font-size: 13.5px;
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .aiexpert-welcome {
-  margin: 0;
-  padding: 8px 10px;
-  border-left: 2px solid var(--el-color-primary-light-5);
+  margin: 10px 0 0;
+  padding: 9px 12px;
+  border-left: 3px solid var(--el-color-primary-light-5);
+  border-radius: 0 8px 8px 0;
+  background: var(--el-fill-color-lighter);
+  color: var(--el-text-color-regular);
+  font-size: 12.5px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.aiexpert-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px 18px;
+  margin: 12px 0 0;
+}
+
+.aiexpert-facts dt {
   color: var(--el-text-color-secondary);
-  font-size: 12px;
+  font-size: 11.5px;
   line-height: 1.6;
+}
+
+.aiexpert-facts dd {
+  margin: 2px 0 0;
+  color: var(--el-text-color-primary);
+  font-size: 12.5px;
+  line-height: 1.65;
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 520px) {
-  .aiexpert-meta {
+.aiexpert-runtime-note {
+  margin: 10px 0 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.aiexpert-limits {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--el-text-color-regular);
+  font-size: 12.5px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.aiexpert-skills,
+.aiexpert-tools,
+.aiexpert-prompts {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.aiexpert-skills > li,
+.aiexpert-tools > li {
+  min-width: 0;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--el-border-color-extra-light);
+}
+
+.aiexpert-skills > li:first-child,
+.aiexpert-tools > li:first-child {
+  padding-top: 4px;
+}
+
+.aiexpert-skills > li:last-child,
+.aiexpert-tools > li:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.aiexpert-skills__top,
+.aiexpert-tools__top {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.aiexpert-skills__title {
+  flex: 1 1 150px;
+  min-width: 0;
+  color: var(--el-text-color-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.aiexpert-mini {
+  padding: 1px 6px;
+  border: 1px solid var(--el-color-primary-light-7);
+  border-radius: 5px;
+  color: var(--el-color-primary);
+  font-size: 10.5px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.aiexpert-skills__desc,
+.aiexpert-tools__desc {
+  margin: 5px 0 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.aiexpert-reason {
+  margin: 5px 0 0;
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.aiexpert-tools-error {
+  margin: 0 0 6px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.aiexpert-tools__top strong {
+  flex: 1 1 150px;
+  min-width: 0;
+  color: var(--el-text-color-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.aiexpert-tools__top code,
+.aiexpert-source__list code {
+  color: var(--el-text-color-secondary);
+  font-family: var(--el-font-family-mono, monospace);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.aiexpert-tool-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+}
+
+.aiexpert-tool-badge {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-regular);
+  font-size: 10.5px;
+  line-height: 1.65;
+}
+
+.aiexpert-tool-badge.is-write {
+  background: var(--el-color-danger-light-9);
+  color: var(--el-color-danger);
+}
+
+.aiexpert-prompts {
+  gap: 7px;
+}
+
+.aiexpert-prompt {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 11px;
+  border: 1px solid var(--el-border-color-lighter);
+  background: var(--el-fill-color-lighter);
+  color: var(--el-text-color-regular);
+  text-align: left;
+  font-size: 12.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  transition:
+    border-color 0.18s ease,
+    background-color 0.18s ease;
+}
+
+.aiexpert-prompt:hover:not(:disabled) {
+  border-color: var(--el-color-primary-light-5);
+  background: var(--el-color-primary-light-9);
+}
+
+.aiexpert-prompt > span:last-child {
+  flex: 0 0 auto;
+  color: var(--el-color-primary);
+}
+
+.aiexpert-source {
+  min-width: 0;
+  padding-top: 15px;
+  border-top: 1px solid var(--el-border-color-extra-light);
+}
+
+.aiexpert-source > summary {
+  width: fit-content;
+  border-radius: 4px;
+  color: var(--el-text-color-regular);
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.aiexpert-source > summary:hover {
+  color: var(--el-color-primary);
+}
+
+.aiexpert-source__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 0 0;
+  padding: 11px 12px;
+  border-radius: 9px;
+  background: var(--el-fill-color-lighter);
+}
+
+.aiexpert-source__list > div {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+}
+
+.aiexpert-source__list dt {
+  color: var(--el-text-color-secondary);
+  font-size: 11.5px;
+  line-height: 1.75;
+}
+
+.aiexpert-source__list dd {
+  min-width: 0;
+  margin: 0;
+  color: var(--el-text-color-regular);
+  font-size: 11.5px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+
+.aiexpert-source__list dd code {
+  display: block;
+}
+
+.aiexpert-detail__footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: auto;
+  padding: 12px 22px;
+  border-top: 1px solid var(--el-border-color-lighter);
+  background: var(--el-bg-color);
+}
+
+@media (max-width: 1199.98px) {
+  .aiexpert-grid,
+  .aiexpert-skeletons {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 719.98px) {
+  .aiexpert-head {
+    align-items: stretch;
+  }
+
+  .aiexpert-search {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .aiexpert-grid,
+  .aiexpert-skeletons {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .aiexpert-card {
+    padding: 18px;
+  }
+
+  .aiexpert-drawer {
+    width: 100% !important;
+    max-width: 100vw;
+  }
+
+  .aiexpert-drawer .el-drawer__header {
+    padding: 14px 16px;
+  }
+
+  .aiexpert-detail__hero {
+    padding: 16px;
+  }
+
+  .aiexpert-detail__body {
+    padding: 16px;
+    gap: 18px;
+  }
+
+  .aiexpert-detail__footer {
+    padding: 10px 16px;
+  }
+
+  .aiexpert-detail__footer > button {
+    flex: 1 1 auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aiexpert-panel *,
+  .aiexpert-drawer-overlay * {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .aiexpert-card:hover,
+  .aiexpert-card:focus-within {
+    transform: none;
   }
 }
 </style>

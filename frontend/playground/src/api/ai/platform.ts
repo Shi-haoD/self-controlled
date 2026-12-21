@@ -1,5 +1,5 @@
 import { requestClient } from '#/api/request';
-import type { AiRuntimeContext } from '#/api/ai';
+import type { AiCapabilityState, AiRuntimeContext } from '#/api/ai';
 
 /** 统一的列表信封（P1/P2 新接口除 /ai/agent/tools 外均使用）。 */
 export interface AiListResult<T> {
@@ -43,6 +43,12 @@ export interface AiSkillSummary extends AiSkillAdapterMeta {
   enabled?: boolean | number;
   version?: number | string;
   isDefault?: boolean;
+  builtin?: boolean;
+  /** 技能声明的工具范围（只表示范围，不代表当前已获准调用）。 */
+  allowedTools?: string[];
+  /** 当前用户的有效状态（阶段 A，由服务端计算）；旧后端不返回。 */
+  state?: AiCapabilityState;
+  stateReason?: string;
 }
 
 export interface AiSkill extends AiSkillAdapterMeta {
@@ -52,6 +58,8 @@ export interface AiSkill extends AiSkillAdapterMeta {
   description?: string;
   instructions?: string;
   allowedTools?: string[];
+  state?: AiCapabilityState;
+  stateReason?: string;
   version?: number;
   enabled?: boolean | number;
   builtin?: boolean;

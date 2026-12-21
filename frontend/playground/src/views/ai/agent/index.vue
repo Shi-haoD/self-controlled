@@ -76,9 +76,8 @@ function refreshCurrent() {
     <div class="aia-inner">
       <header class="aia-hero">
         <div>
-          <div class="aia-eyebrow">AI Assistant · Control Center</div>
           <h1>AI 运行中心</h1>
-          <p>查看运行记录与评测结果，管理技能、专家、知识库、文档、团队，以及审批与定时任务。</p>
+          <p>查看运行与评测，管理专家、技能、知识库及自动化任务。</p>
         </div>
         <div class="aia-hero-actions">
           <el-button size="small" @click="refreshCurrent">刷新当前页</el-button>

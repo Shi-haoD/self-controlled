@@ -2,6 +2,23 @@ import type { AiSkillSummary } from '#/api/ai/platform';
 
 import { requestClient } from '#/api/request';
 
+export type AiCapabilityState = 'limited' | 'ready' | 'unavailable';
+export interface AiExpertRuntime {
+  engine: string;
+  version: string;
+  ready: boolean;
+}
+export interface AiExpertAvailability {
+  state: AiCapabilityState;
+  reasons: string[];
+}
+export interface AiExpertCapability {
+  label: string;
+  state: AiCapabilityState;
+  reason: string;
+  skillCode: string;
+}
+
 export interface AiProvider {
   id: number;
   name: string;
@@ -86,6 +103,10 @@ export interface AiExpert {
   defaultSkillCode?: null | string;
   /** 专家配套技能（含默认技能）；旧后端可能不返回。 */
   skills?: AiSkillSummary[];
+  /** 以下为阶段 A 的服务端实际状态，旧后端可能不返回。 */
+  runtime?: AiExpertRuntime;
+  availability?: AiExpertAvailability;
+  capabilities?: AiExpertCapability[];
   /** 专家强调色（manifest 可选字段，可为 hex 等 CSS 颜色）。 */
   color?: null | string;
   /** 专家图标名（manifest 可选字段）。 */
@@ -94,6 +115,8 @@ export interface AiExpert {
   version?: string;
   source?: string;
   sourceVersion?: string;
+  sourceHash?: string;
+  sourceHashes?: string[];
   builtin?: boolean;
   enabled?: boolean | number;
   sortOrder?: number;

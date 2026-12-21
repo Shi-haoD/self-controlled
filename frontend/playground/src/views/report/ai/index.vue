@@ -13,6 +13,7 @@ import { aiApi } from '#/api/ai';
 import ModelPicker from '#/components/model-picker/index.vue';
 import { requestClient } from '#/api/request';
 import { pptApi } from '#/api/ppt';
+import type { OctopPromptPreview } from '#/api/ppt';
 import { reportApi } from '#/api/report';
 import { useAuthStore } from '#/store';
 
@@ -675,6 +676,11 @@ async function openHistory(it: any) {
   histDetail.value = null;
   // 先收起 octop 面板：否则普通报告的渲染条件（!pptOpen）不满足，预览会空白
   pptOpen.value = false;
+  // 打开历史记录时丢弃尚未确认的提示词预览，避免旧预览盖住历史过程
+  pptPreview.value = null;
+  pptPreparing.value = false;
+  pptConfirming.value = false;
+  dataOpen.value = false;
   // octop 专家任务
   if (it?.kind === 'octop' || it?.octopTaskId) {
     const tid = it?.octopTaskId || it?.taskId || '';
@@ -821,27 +827,20 @@ async function doExport(format: 'docx' | 'pdf' | 'pptx') {
 }
 
 async function generate() {
+  if (octopBusy.value) return;
   activeMode.value = 'report';
   rightTab.value = 'steps';
   pptOpen.value = false;
 
-  // ① octop 专家（可选）：PPT / 文字报告都走专家
+  // ① octop 专家（可选）：先展示完整提示词预览，用户确认后才创建任务
   if (engine.value === 'octop') {
     octopKind.value = format.value === 'pptx' ? 'ppt' : 'report';
     if (!pptExperts.value.length) void loadPptOptions();
     if (format.value === 'pptx') {
-      await startPpt({
-        templateId: pptTemplateId.value || undefined,
-        title: `${typeLabel.value} ${end.value}`,
-        year: Number((end.value || '').slice(0, 4)) || new Date().getFullYear(),
-        datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
-        expertId: pptExpert.value || undefined,
-        author: pptAuthor.value || undefined,
-        extra: extra.value || '',
-      });
+      await preparePptPreview();
       return;
     }
-    await startOctopReport();
+    await prepareReportPreview();
     return;
   }
 
@@ -1029,7 +1028,6 @@ const route = useRoute();
 const pptOpen = ref(false);
 const engine = ref<'local' | 'octop'>('local');
 const octopKind = ref<'ppt' | 'report'>('ppt');
-const pptYear = ref<number>(new Date().getFullYear());
 const pptDatasets = ref<string[]>(['daily_by_project', 'daily_by_month', 'ledger', 'plan', 'issue', 'daily_by_type', 'study']);
 const pptExpert = ref('drcnet-report');
 const octopModel = ref('');
@@ -1045,7 +1043,6 @@ async function loadOctopModels() {
 }
 const pptAuthor = ref('刘世豪 · 前端开发');
 const pptExperts = ref<any[]>([]);
-const pptExtra = ref('');
 const pptRunning = ref(false);
 const pptFailed = ref(false);
 const pptErrorText = ref('');
@@ -1081,7 +1078,29 @@ onBeforeUnmount(() => {
 });
 const pptSteps = ref<any[]>([]);
 const pptPrompt = ref('');
-const promptOpen = ref(false);
+// 两阶段：预览只展示服务端组装的最终内容，确认后才创建/启动任务
+const promptOpen = ref(true);
+const pptPreview = ref<OctopPromptPreview | null>(null);
+const pptPreparing = ref(false);
+const pptConfirming = ref(false);
+const dataOpen = ref(false);
+const octopBusy = computed(() => pptPreparing.value || pptConfirming.value || pptRunning.value);
+const pptPreviewExpertName = computed(() => {
+  const p = pptPreview.value;
+  if (!p) return '';
+  return pptExperts.value.find((e: any) => e.id === p.expertId)?.name || p.expertId;
+});
+const pptPreviewFormatLabel = computed(() => {
+  const p = pptPreview.value;
+  if (!p) return '';
+  return p.kind === 'ppt' ? 'PPTX' : String(p.format || '').toUpperCase();
+});
+function fmtPreviewTime(sec?: number) {
+  if (!sec) return '';
+  const d = new Date(sec * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
 const pptTaskId = ref('');
 const pptDocId = ref<number | null>(null);
 const pptPages = ref<string[]>([]);
@@ -1097,11 +1116,6 @@ const pptDatasetOptions = [
   { value: 'daily_by_type', label: '工作类型' },
   { value: 'study', label: '学习投入' },
 ];
-
-const pptYearOptions = computed(() => {
-  const now = new Date().getFullYear();
-  return Array.from(new Set([now, now - 1, now + 1])).sort((a, b) => b - a);
-});
 
 function togglePptDataset(v: string) {
   const i = pptDatasets.value.indexOf(v);
@@ -1243,43 +1257,121 @@ async function pollPpt() {
   }
 }
 
-async function startOctopReport() {
-  pptOpen.value = true;
-  octopKind.value = 'report';
-  loading.value = true;
-  pptRunning.value = true;
+async function resetOctopPreviewState(kind: 'ppt' | 'report') {
+  octopKind.value = kind;
+  pptPreparing.value = true;
+  pptOpen.value = false;
+  pptPreview.value = null;
+  pptPrompt.value = '';
+  pptSteps.value = [];
+  pptTaskId.value = '';
+  pptDocId.value = null;
+  pptPages.value = [];
+  pptPageCount.value = 0;
   pptFailed.value = false;
   pptErrorText.value = '';
-  pptSteps.value = [];
-  pptPages.value = [];
-  pptDocId.value = null;
-  pptTaskId.value = '';
-  result.value = null;
+  pptQc.value = [];
+  promptOpen.value = true;
+  dataOpen.value = false;
+  pptTickCount = 0;
+  if (pptTimer) clearInterval(pptTimer);
+  pptTimer = null;
   rightTab.value = 'steps';
+  activeMode.value = 'report';
+}
+
+async function requestOctopPreview(kind: 'ppt' | 'report', payload: Record<string, any>) {
+  if (octopBusy.value) return;
+  resetOctopPreviewState(kind);
   try {
-    const r: any = await pptApi.octopReport({
-      title: `${typeLabel.value} ${start.value} ~ ${end.value}`,
-      reportKind: type.value,
-      year: Number((end.value || '').slice(0, 4)) || new Date().getFullYear(),
-      period: `${start.value} ~ ${end.value}`,
-      datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
-      expertId: pptExpert.value || undefined,
-      templateId: pptTemplateId.value || undefined,
-      model: octopModel.value || undefined,
-      extra: extra.value || '',
-    });
-    pptTaskId.value = r?.taskId || r?.id || r?.data?.taskId;
+    const p = await pptApi.octopPrepare({ kind, ...payload });
+    if (!p?.previewId || !p?.prompt) throw new Error('提示词预览生成失败，请重试');
+    pptPreview.value = p;
+    pptPrompt.value = String(p.prompt);
+    promptOpen.value = true;
+  } catch (e: any) {
+    message.error(e?.response?.data?.message || e?.message || '生成提示词预览失败');
+  } finally {
+    pptPreparing.value = false;
+  }
+}
+
+async function prepareReportPreview() {
+  await requestOctopPreview('report', {
+    title: typeLabel.value + ' ' + start.value + ' ~ ' + end.value,
+    reportKind: type.value,
+    year: Number((end.value || '').slice(0, 4)) || new Date().getFullYear(),
+    period: start.value + ' ~ ' + end.value,
+    datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
+    expertId: pptExpert.value || undefined,
+    templateId: pptTemplateId.value || undefined,
+    model: octopModel.value || undefined,
+    extra: extra.value || '',
+    format: format.value,
+  });
+}
+
+async function preparePptPreview() {
+  await requestOctopPreview('ppt', {
+    templateId: pptTemplateId.value || undefined,
+    title: typeLabel.value + ' ' + end.value,
+    year: Number((end.value || '').slice(0, 4)) || new Date().getFullYear(),
+    datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
+    expertId: pptExpert.value || undefined,
+    model: octopModel.value || undefined,
+    author: pptAuthor.value || undefined,
+    extra: extra.value || '',
+  });
+}
+
+async function confirmOctopPreview() {
+  const p = pptPreview.value;
+  if (!p || pptConfirming.value || pptPreparing.value || pptRunning.value) return;
+  const kind = p.kind;
+  pptConfirming.value = true;
+  try {
+    const r: any = await pptApi.octopConfirm(p.previewId);
+    const tid = r?.taskId || r?.id || r?.data?.taskId || r?.data?.id;
+    if (!tid) throw new Error('任务创建失败');
+    octopKind.value = kind;
+    pptPrompt.value = String(p.prompt || '');
+    pptPreview.value = null;
+    pptTaskId.value = String(tid);
     pptStartAt.value = Math.floor(Date.now() / 1000);
-    if (!pptTaskId.value) throw new Error('任务创建失败');
-    clearInterval(pptTimer);
+    pptRunning.value = true;
+    pptFailed.value = false;
+    pptErrorText.value = '';
+    pptQc.value = [];
+    pptSteps.value = [];
+    pptDocId.value = null;
+    pptPages.value = [];
+    pptPageCount.value = 0;
+    pptOpen.value = true;
+    rightTab.value = 'steps';
+    promptOpen.value = true;
+    dataOpen.value = false;
+    pptTickCount = 0;
+    if (kind === 'ppt') {
+      localStorage.setItem('sc_ppt_task', String(tid));
+      localStorage.setItem('sc_ppt_task_at', String(Date.now()));
+    }
+    if (pptTimer) clearInterval(pptTimer);
     pptTimer = setInterval(pollPpt, 2000);
     void pollPpt();
   } catch (e: any) {
-    pptRunning.value = false;
-    message.error(e?.message || '启动失败');
+    message.error(e?.response?.data?.message || e?.message || '发送给专家失败，请重试');
   } finally {
-    loading.value = false;
+    pptConfirming.value = false;
   }
+}
+
+function cancelOctopPreview() {
+  if (pptConfirming.value || pptRunning.value) return;
+  pptPreview.value = null;
+  pptPrompt.value = '';
+  dataOpen.value = false;
+  promptOpen.value = true;
+  message.info('已取消，未发送给专家');
 }
 
 function downloadPpt() {
@@ -1287,45 +1379,6 @@ function downloadPpt() {
   void pptApi.docDownload(pptDocId.value, `${pptTitle.value || 'ppt'}.pptx`);
 }
 
-async function startPpt(opts?: {
-  datasets?: string[];
-  expertId?: string;
-  extra?: string;
-  templateId?: string;
-  title?: string;
-  year?: number;
-}) {
-  const tpl = opts?.templateId ?? pptTemplateId.value;
-  pptOpen.value = true;
-  pptRunning.value = true;
-  pptSteps.value = [];
-  pptPages.value = [];
-  pptDocId.value = null;
-  pptTaskId.value = '';
-  rightTab.value = 'steps';
-  try {
-    const r = await pptApi.octopStart({
-      templateId: tpl || undefined,
-      title: opts?.title || pptTitle.value || `${pptYear.value} 年度工作汇报`,
-      year: opts?.year || pptYear.value,
-      datasets: opts?.datasets?.length ? opts.datasets : pptDatasets.value,
-      expertId: opts?.expertId || pptExpert.value,
-      model: octopModel.value || undefined,
-      extra: opts?.extra != null ? opts.extra : pptExtra.value,
-    });
-    pptTaskId.value = r?.taskId || r?.id || (r as any)?.data?.taskId;
-    pptStartAt.value = Math.floor(Date.now() / 1000);
-    if (!pptTaskId.value) throw new Error('任务创建失败');
-    localStorage.setItem('sc_ppt_task', pptTaskId.value);
-    localStorage.setItem('sc_ppt_task_at', String(Date.now()));
-    clearInterval(pptTimer);
-    pptTimer = setInterval(pollPpt, 2000);
-    void pollPpt();
-  } catch (e: any) {
-    pptRunning.value = false;
-    message.error(e?.message || '启动失败');
-  }
-}
 
 onBeforeUnmount(() => {
   if (pptTimer) clearInterval(pptTimer);
@@ -1629,11 +1682,11 @@ onMounted(async () => {
 
         <button
           class="mt-4 flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm shadow-blue-600/20 transition hover:from-blue-700 hover:to-indigo-700 disabled:opacity-60"
-          :disabled="loading"
+          :disabled="loading || octopBusy"
           @click="generate"
         >
-          <span v-if="loading" class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/40 border-t-white"></span>
-          {{ loading ? '生成中…（约 10-30 秒）' : '生成报告' }}
+          <span v-if="loading || octopBusy" class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/40 border-t-white"></span>
+          {{ pptPreparing ? '正在准备提示词预览…' : pptConfirming ? '正在发送给专家…' : loading ? '生成中…（约 10-30 秒）' : pptRunning ? '专家生成中…' : '生成报告' }}
         </button>
 
 
@@ -1772,11 +1825,12 @@ onMounted(async () => {
         <!-- 执行过程 -->
         <!-- PPT 执行过程 -->
         <div
-          v-if="rightTab === 'steps' && (pptOpen || pptSteps.length || pptTaskId)"
+          v-if="rightTab === 'steps' && (pptOpen || pptSteps.length || pptTaskId || pptPreview)"
           class="mb-3 rounded-xl bg-white ring-1 ring-gray-200/70 dark:bg-gray-900 dark:ring-gray-700/60"
         >
           <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
             <span class="text-xs font-medium text-gray-600 dark:text-gray-300">{{ octopKind === 'report' ? 'octop 专家执行过程' : 'PPT 生成过程（octop 专家）' }}</span>
+            <span v-if="pptPreview" class="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700">待确认 · 尚未发送</span>
             <span v-if="pptRunning" class="animate-pulse text-[11px] font-medium text-blue-600">进行中…</span>
             <span v-if="pptRunning && pptElapsedText" class="rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700">
               已等待 {{ pptElapsedText }}
@@ -1788,18 +1842,70 @@ onMounted(async () => {
             <span class="text-[11px] text-gray-400">共 {{ pptSteps.length }} 步</span>
             <span v-if="pptRunning && pptPhaseText" class="truncate text-[11px] text-gray-400">· {{ pptPhaseText }}</span>
             <div class="ml-auto text-[11px] text-gray-400">
-              {{ pptTaskId ? '任务 ' + pptTaskId : '尚未开始' }}
+              {{ pptTaskId ? '任务 ' + pptTaskId : pptPreview ? '尚未发送' : '尚未开始' }}
+            </div>
+          </div>
++          <!-- 两阶段确认：只展示服务端 prepare 生成的内容，尚未发送给专家 -->
+          <div v-if="pptPreview" class="space-y-2 border-b px-3 py-2 dark:border-gray-700">
+            <div class="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] leading-5 text-amber-800 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
+              尚未发送给专家，尚未开始计时。请核对下方完整提示词与数据摘要；点击「确认并发送给专家」后才会真正发送并创建任务。
+            </div>
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-gray-500 dark:text-gray-400">
+              <span>专家：<b class="font-medium text-gray-700 dark:text-gray-200">{{ pptPreviewExpertName }}</b></span>
+              <span v-if="pptPreview.model">模型：{{ pptPreview.model }}</span>
+              <span>格式：{{ pptPreviewFormatLabel }}</span>
+              <span>字数：{{ pptPreview.promptChars ?? pptPrompt.length }}</span>
+              <span>生成于：{{ fmtPreviewTime(pptPreview.createdAt) }}</span>
+              <span>预览有效至：{{ fmtPreviewTime(pptPreview.expiresAt) }}</span>
+            </div>
+            <div v-if="pptPreview.attachments?.length" class="space-y-1">
+              <div class="text-[11px] font-medium text-gray-500 dark:text-gray-400">将一并发送的工作数据 / 附件</div>
+              <div v-for="att in pptPreview.attachments" :key="att.type + att.name" class="flex flex-wrap items-center gap-1.5 text-[11px] leading-5">
+                <span class="rounded px-1 text-[10px]" :class="att.type === 'template' ? 'bg-violet-50 text-violet-700 dark:bg-violet-900/30 dark:text-violet-300' : 'bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300'">{{ att.type === 'template' ? '模板' : '数据' }}</span>
+                <span class="font-medium text-gray-700 dark:text-gray-200">{{ att.label || att.name }}</span>
+                <span v-if="att.chars" class="text-gray-400">{{ att.chars }} 字</span>
+                <span v-if="att.note" class="w-full text-[10px] text-gray-400">{{ att.note }}</span>
+              </div>
+            </div>
+            <div v-if="pptPreview.dataDigest" class="rounded-lg bg-gray-50 p-2 dark:bg-gray-800">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-[11px] font-medium text-gray-600 dark:text-gray-300">工作数据摘要（将写入 inbox/data.md）</span>
+                <span class="text-[11px] text-gray-400">{{ pptPreview.dataDigestChars }} 字</span>
+                <button class="ml-auto text-[11px] text-primary hover:underline" @click="dataOpen = !dataOpen">
+                  {{ dataOpen ? '收起数据摘要' : '展开数据摘要' }}
+                </button>
+              </div>
+              <pre v-if="dataOpen" class="mt-1 max-h-[420px] overflow-auto whitespace-pre-wrap break-words rounded bg-white p-2 text-[11px] leading-5 text-gray-600 dark:bg-gray-900 dark:text-gray-300">{{ pptPreview.dataDigest }}</pre>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 rounded-lg border border-blue-200 bg-blue-50/60 px-2.5 py-2 dark:border-blue-900 dark:bg-blue-950/20">
+              <button
+                type="button"
+                class="rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-medium text-white transition hover:bg-blue-700 disabled:opacity-60"
+                :disabled="pptConfirming || pptPreparing"
+                @click="confirmOctopPreview"
+              >
+                {{ pptConfirming ? '发送中…' : '确认并发送给专家' }}
+              </button>
+              <button
+                type="button"
+                class="rounded-lg border border-gray-300 px-3 py-1.5 text-[11px] text-gray-600 transition hover:bg-white disabled:opacity-60 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-800"
+                :disabled="pptConfirming || pptPreparing"
+                @click="cancelOctopPreview"
+              >
+                返回修改 / 取消
+              </button>
+              <span class="text-[10px] text-gray-500 dark:text-gray-400">取消不会发送给专家；返回修改后请重新点「生成报告」。</span>
             </div>
           </div>
           <div v-if="pptPrompt" class="border-b px-3 py-2 dark:border-gray-700">
             <div class="flex items-center gap-2">
-              <span class="text-[11px] font-medium text-gray-600 dark:text-gray-300">发给专家的提示词</span>
+              <span class="text-[11px] font-medium text-gray-600 dark:text-gray-300">{{ pptPreview ? '将发送给专家的完整提示词（请核对）' : '发给专家的提示词' }}</span>
               <span class="text-[11px] text-gray-400">{{ pptPrompt.length }} 字</span>
               <button class="ml-auto text-[11px] text-primary hover:underline" @click="promptOpen = !promptOpen">
                 {{ promptOpen ? '收起' : '展开查看全文' }}
               </button>
             </div>
-            <pre v-if="promptOpen" class="mt-1 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded bg-gray-50 p-2 text-[11px] leading-5 text-gray-600 dark:bg-gray-800 dark:text-gray-300">{{ pptPrompt }}</pre>
+            <pre v-if="promptOpen" class="mt-1 max-h-[520px] overflow-auto whitespace-pre-wrap break-words rounded bg-gray-50 p-2 text-[11px] leading-5 text-gray-600 dark:bg-gray-800 dark:text-gray-300">{{ pptPrompt }}</pre>
           </div>
           <div class="space-y-1 p-2">
             <div v-for="(s, i) in pptSteps" :key="i" class="flex items-start gap-2 rounded px-1.5 py-1 text-[11px] leading-5">
@@ -1807,12 +1913,15 @@ onMounted(async () => {
               <span class="text-gray-700 dark:text-gray-200">{{ s.title }}</span>
               <span v-if="s.detail" class="ml-auto max-w-[55%] truncate text-[10px] text-gray-400">{{ s.detail }}</span>
             </div>
-            <div v-if="!pptSteps.length" class="px-2 py-6 text-center text-[11px] text-gray-400">
+            <div v-if="pptPreview && !pptSteps.length" class="px-2 py-2 text-center text-[11px] text-gray-400">
+              确认并发送后，这里会实时显示专家执行步骤
+            </div>
+            <div v-else-if="!pptSteps.length" class="px-2 py-6 text-center text-[11px] text-gray-400">
               左侧选好设置点「生成报告」，这里会实时显示专家在做什么
             </div>
             <div v-else-if="pptFailed" class="mt-1 space-y-1.5 rounded-lg bg-rose-50 px-2.5 py-2 text-[11px] text-rose-700">
               <div>生成失败：{{ pptErrorText || '未产出可用的 pptx（已排除模板文件）' }}</div>
-              <button class="rounded border border-rose-300 px-2 py-0.5 text-[11px] text-rose-700 hover:bg-rose-100" @click="startPptRun()">重试一次</button>
+              <button class="rounded border border-rose-300 px-2 py-0.5 text-[11px] text-rose-700 hover:bg-rose-100" @click="generate">重新生成（需再次确认）</button>
             </div>
             <div v-else-if="pptRunning" class="mt-1 flex items-center gap-2 rounded-lg bg-gray-50 px-2.5 py-2 text-[11px] text-gray-500">
               <span class="h-1.5 w-1.5 animate-ping rounded-full bg-blue-500"></span>
@@ -1839,7 +1948,7 @@ onMounted(async () => {
         </div>
 
         <div
-          v-if="rightTab === 'steps' && !pptOpen && !pptSteps.length && !pptTaskId"
+          v-if="rightTab === 'steps' && !pptOpen && !pptSteps.length && !pptTaskId && !pptPreview"
           class="rounded-xl bg-white ring-1 ring-gray-200/70 dark:bg-gray-900 dark:ring-gray-700/60"
         >
           <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">

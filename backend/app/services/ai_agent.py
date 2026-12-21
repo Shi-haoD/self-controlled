@@ -903,7 +903,9 @@ def release_team_lease(user_id: int, token: Optional[str]) -> None:
         db.close()
 
 
-def claim_run(*, user_id: int, conversation_id: int, model: str, lease_token: Optional[str] = None) -> int:
+def claim_run(*, user_id: int, conversation_id: int, model: str, lease_token: Optional[str] = None,
+              engine: str = "legacy", engine_version: Optional[str] = None,
+              trace_id: Optional[str] = None) -> int:
     """占用每用户唯一的 running 名额并创建 AiRun；冲突时抛 AgentRunBusy。"""
     db = SessionLocal()
     busy = "当前账号已有 Agent 任务正在运行，请等待其完成后再发起新的请求。";
@@ -986,6 +988,9 @@ def claim_run(*, user_id: int, conversation_id: int, model: str, lease_token: Op
             mode="agent",
             status="running",
             model=model,
+            engine=engine,
+            engine_version=engine_version,
+            trace_id=trace_id,
         )
         db.add(run)
         db.commit()
@@ -1048,6 +1053,9 @@ def _finalize_run(
     latency_ms: int,
     status: str,
     error_msg: Optional[str],
+    engine: Optional[str] = None,
+    engine_version: Optional[str] = None,
+    trace_id: Optional[str] = None,
 ) -> None:
     """在生成器 finally 中同步收尾：消息/AiUsage/run 状态全部落库，失败也不能卡 running。"""
     db = SessionLocal()
@@ -1155,6 +1163,12 @@ def _finalize_run(
         run.status = status
         run.finish_time = now
         run.error = (error_msg or "")[:2000] or None
+        if engine:
+            run.engine = engine
+        if engine_version is not None:
+            run.engine_version = engine_version
+        if trace_id is not None:
+            run.trace_id = trace_id
         db.commit()
     except Exception as exc:
         try:
@@ -1325,6 +1339,9 @@ async def run_agent_events(
         tool_choice = "auto" if schemas else None
 
         run_event: Dict[str, Any] = {"type": "run_start", "runId": run_id, "mode": "agent", "conversationId": conversation_id}
+        run_event["engine"] = "legacy"
+        run_event["engineVersion"] = None
+        run_event["traceId"] = None
         if skill_meta:
             run_event["skill"] = skill_meta
         if expert_meta:
