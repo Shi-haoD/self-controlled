@@ -461,6 +461,23 @@ async def request_runtime_cancel(run_id: int) -> bool:
         return False
 
 
+def _filter_runtime_tool_names(allowed_names: List[str], allowed_tool_names: Optional[List[str]]) -> List[str]:
+    """运行级工具白名单：工作区、沙箱与联网工具始终保留已授权的名称。"""
+    blocked = set(ai_agent.GATED_TOOL_NAMES) | set(ai_agent.DISABLED_TOOL_NAMES)
+    wanted = set(allowed_tool_names) if allowed_tool_names is not None else None
+    return list(dict.fromkeys(
+        n for n in allowed_names
+        if n not in blocked
+        and (
+            wanted is None
+            or n in wanted
+            or n in ai_agent.WORKSPACE_TOOL_NAMES
+            or n in ai_agent.SANDBOX_TOOL_NAMES
+            or n in ai_agent.WEB_TOOL_NAMES
+        )
+    ))
+
+
 async def run_runtime_agent_events(
     *,
     user_id: int,
@@ -569,18 +586,7 @@ async def run_runtime_agent_events(
             allowed_names = ai_agent.agent_tool_names(db, user_row) if user_row is not None else []
         finally:
             db.close()
-        blocked = set(ai_agent.GATED_TOOL_NAMES) | set(ai_agent.DISABLED_TOOL_NAMES)
-        wanted = set(allowed_tool_names) if allowed_tool_names is not None else None
-        allowed_names = list(dict.fromkeys(
-            n for n in allowed_names
-            if n not in blocked
-            and (
-                wanted is None
-                or n in wanted
-                or n in ai_agent.WORKSPACE_TOOL_NAMES
-                or n in ai_agent.SANDBOX_TOOL_NAMES
-            )
-        ))
+        allowed_names = _filter_runtime_tool_names(allowed_names, allowed_tool_names)
 
         try:
             ctx_db = SessionLocal()

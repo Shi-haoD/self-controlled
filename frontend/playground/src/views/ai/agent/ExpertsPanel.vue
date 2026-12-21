@@ -57,6 +57,7 @@ interface ExpertCardView {
   statusSummary: string;
   tagline: string;
   tone: number;
+  webResearch: WebResearchView | null;
 }
 
 interface ToolView {
@@ -65,6 +66,12 @@ interface ToolView {
   requiresSuperuser: boolean;
   title: string;
   write: boolean;
+}
+
+interface WebResearchView {
+  label: string;
+  reason: string;
+  state: AiCapabilityState;
 }
 
 const STATE_LABELS: Record<AiCapabilityState, string> = {
@@ -203,6 +210,30 @@ function statusSummaryOf(state: AiCapabilityState): string {
   return '当前无法开始该专家的对话，请先处理下面的原因。';
 }
 
+/** 联网检索真实状态：只按服务端 webResearch 展示，旧后端缺失时不显示。 */
+function toWebResearchView(expert: AiExpert): WebResearchView | null {
+  const raw = expert.webResearch;
+  if (!raw || !isCapabilityState(raw.state)) return null;
+  let label: string;
+  if (raw.state === 'ready') {
+    label = '联网检索可用';
+  } else if (raw.state === 'limited') {
+    label = '仅网页抓取';
+  } else if (!raw.enabled) {
+    label = '未启用';
+  } else if (!raw.availableToUser) {
+    label = '当前账号无权限';
+  } else {
+    // 总开关已启用、账号有权限，但没有可用的搜索服务或仍不可用。
+    label = '需配置';
+  }
+  return {
+    label,
+    state: raw.state,
+    reason: typeof raw.reason === 'string' ? raw.reason.trim() : '',
+  };
+}
+
 function toCard(expert: AiExpert, index: number): ExpertCardView {
   const rawSkills = Array.isArray(expert.skills) ? expert.skills : [];
   const skills = rawSkills.map((skill, i) => toSkillView(skill, i));
@@ -259,6 +290,7 @@ function toCard(expert: AiExpert, index: number): ExpertCardView {
     capTags,
     prompts: quickPromptsOf(expert.quickPrompts),
     tone: index % 3,
+    webResearch: toWebResearchView(expert),
   };
 }
 
@@ -644,6 +676,17 @@ onMounted(() => {
           </ul>
           <p v-else class="aiexpert-card__nocaps">当前没有已启用的能力</p>
 
+          <p
+            v-if="card.webResearch"
+            class="aiexpert-web"
+            :class="`is-${card.webResearch.state}`"
+            :title="card.webResearch.reason || undefined"
+          >
+            <span class="aiexpert-web__dot" aria-hidden="true"></span>
+            <span class="aiexpert-web__label">联网检索</span>
+            <span class="aiexpert-web__value">{{ card.webResearch.label }}</span>
+          </p>
+
           <footer class="aiexpert-card__footer">
             <button
               type="button"
@@ -742,6 +785,20 @@ onMounted(() => {
                   </template>
                 </dd>
               </div>
+              <div v-if="detail.webResearch">
+                <dt>联网检索</dt>
+                <dd>
+                  <span
+                    class="aiexpert-web aiexpert-web--fact"
+                    :class="`is-${detail.webResearch.state}`"
+                  >
+                    <span class="aiexpert-web__dot" aria-hidden="true"></span>
+                    <span class="aiexpert-web__value">
+                      {{ detail.webResearch.label }}
+                    </span>
+                  </span>
+                </dd>
+              </div>
             </dl>
             <p v-if="detail.expert.runtime" class="aiexpert-runtime-note">
               运行内核状态：{{
@@ -760,6 +817,12 @@ onMounted(() => {
           >
             <h3 id="aiexpert-limits-title">能力与限制</h3>
             <ul class="aiexpert-limits">
+              <li v-if="detail.webResearch">
+                {{ detail.webResearch.label
+                }}<template v-if="detail.webResearch.reason">
+                  ：{{ detail.webResearch.reason }}
+                </template>
+              </li>
               <li>
                 只有“可用”的技能才会执行；标为“仅指引”的技能只给方法，不执行代码或实时取数。
               </li>
@@ -1222,6 +1285,62 @@ onMounted(() => {
   margin: 2px 0 0;
   color: var(--el-text-color-placeholder);
   font-size: 12px;
+}
+
+/* 联网检索状态：一行小字号文案，长中文在窄卡片内可换行。 */
+.aiexpert-web {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 6px;
+  min-width: 0;
+  margin: 0;
+  color: var(--el-text-color-secondary);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.aiexpert-web__dot {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--el-text-color-placeholder);
+}
+
+.aiexpert-web__label {
+  color: var(--el-text-color-secondary);
+}
+
+.aiexpert-web__value {
+  min-width: 0;
+  color: var(--el-text-color-regular);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.aiexpert-web.is-ready .aiexpert-web__dot {
+  background: var(--el-color-success);
+}
+
+.aiexpert-web.is-ready .aiexpert-web__value {
+  color: var(--el-color-success);
+}
+
+.aiexpert-web.is-limited .aiexpert-web__dot {
+  background: var(--el-color-warning);
+}
+
+.aiexpert-web.is-limited .aiexpert-web__value {
+  color: var(--el-color-warning);
+}
+
+.aiexpert-web--fact {
+  display: inline-flex;
+  font-size: inherit;
+  line-height: 1.65;
 }
 
 .aiexpert-status {

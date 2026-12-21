@@ -51,6 +51,8 @@ from app.models.ai import (
     AiSkillVersion,
     AiTeam,
     AiUsage,
+    AiWebProvider,
+    AiWebSetting,
     AiWriteAction,
 )
 from app.models.biz import (

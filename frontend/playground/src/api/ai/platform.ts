@@ -140,6 +140,8 @@ export interface AiCitation {
   docId?: number | string;
   title?: string;
   source?: string;
+  /** 联网检索引用页面地址（仅 http/https 才会渲染为外链）。 */
+  url?: string;
   [key: string]: unknown;
 }
 
@@ -362,6 +364,67 @@ export interface AiApprovalQuery {
 /** 读取会话详情扩展字段（后端 P1 新增，老返回缺省时按空处理）。 */
 export interface AiConversationApproval extends AiApproval {}
 
+// ---- 联网研究（C3） ----
+/** 服务商可选配置项（由后端 optionFields 下发，如 google cseId、kimi region）。 */
+export interface AiWebProviderOptionField {
+  key: string;
+  label: string;
+  placeholder?: string;
+}
+
+/** 联网研究服务商配置；apiKey 只写不读，接口仅返回掩码。 */
+export interface AiWebProviderConfig {
+  code: string;
+  label: string;
+  configured: boolean;
+  enabled: boolean;
+  apiKeyMasked?: null | string;
+  options?: Record<string, unknown>;
+  optionFields?: AiWebProviderOptionField[];
+}
+
+export interface AiWebQuota {
+  searchPerDay: number;
+  fetchPerDay: number;
+}
+
+export interface AiWebLimits {
+  maxResults: number;
+  fetchMaxBytes: number;
+  timeoutSeconds: number;
+  fetchTimeoutSeconds: number;
+  cacheTtlSeconds: number;
+}
+
+export interface AiWebConfig {
+  enabled: boolean;
+  providers: AiWebProviderConfig[];
+  quota: AiWebQuota;
+  limits: AiWebLimits;
+}
+
+/** PUT /ai/web/providers/{code}：options 按服务商字段填写；apiKey 留空即保持原密钥。 */
+export interface AiWebProviderPayload {
+  enabled?: boolean;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  options?: Record<string, string>;
+}
+
+export interface AiWebTestResultItem {
+  title: string;
+  url: string;
+  snippet?: string;
+}
+
+export interface AiWebTestResult {
+  ok: boolean;
+  elapsedMs: number;
+  resultCount: number;
+  results: AiWebTestResultItem[];
+  message?: string;
+}
+
 export const aiPlatformApi = {
   // 可用工具
   getAgentTools: () => requestClient.get<AiAgentTool[]>('/ai/agent/tools'),
@@ -448,4 +511,20 @@ export const aiPlatformApi = {
     }),
   listScheduleRuns: (id: number) =>
     requestClient.get<AiListResult<AiScheduleRun>>(`/ai/schedules/${id}/runs`),
+
+  // 联网研究（管理员配置；密钥只写不读）
+  getWebConfig: () => requestClient.get<AiWebConfig>('/ai/web/config'),
+  updateWebConfig: (data: { enabled: boolean }) =>
+    requestClient.put<AiWebConfig>('/ai/web/config', data),
+  saveWebProvider: (code: string, data: AiWebProviderPayload) =>
+    requestClient.put<AiWebProviderConfig>(
+      `/ai/web/providers/${encodeURIComponent(code)}`,
+      data,
+    ),
+  testWebProvider: (code: string, query?: string) =>
+    requestClient.post<AiWebTestResult>(
+      `/ai/web/providers/${encodeURIComponent(code)}/test`,
+      query ? { query } : {},
+      { timeout: 60_000 },
+    ),
 };

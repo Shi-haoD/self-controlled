@@ -63,7 +63,9 @@ MCP_PATH = "/api/v1/ai/internal/runtime/mcp"
 MODEL_PATH = "/api/v1/ai/internal/runtime/model/v1/chat/completions"
 
 NONADMIN_READONLY = [
-    n for n in ai_agent.READONLY_TOOL_NAMES if n not in ai_agent.HOST_TOOL_NAMES
+    n
+    for n in ai_agent.READONLY_TOOL_NAMES
+    if n not in ai_agent.HOST_TOOL_NAMES and n not in ai_agent.WEB_TOOL_NAMES
 ]
 ALLOWED_TOKEN_TOOLS = list(ai_agent.READONLY_TOOL_NAMES) + [
     "create_issue",
@@ -749,7 +751,7 @@ def test_mcp_tools_list_only_effective_readonly_intersection(rt, client, monkeyp
     monkeypatch.setenv("SC_AI_SANDBOX_URL", "http://sandbox.invalid:8092")
     monkeypatch.setenv("SC_AI_SANDBOX_TOKEN", "sandbox-test-token")
     listed, _ = names()
-    assert set(listed) == set(ai_agent.READONLY_TOOL_NAMES) | set(ai_tools.WRITE_TOOL_NAMES)
+    assert set(listed) == (set(ai_agent.READONLY_TOOL_NAMES) - set(ai_agent.WEB_TOOL_NAMES)) | set(ai_tools.WRITE_TOOL_NAMES)
     assert "execute" in listed
     assert set(ai_agent.HOST_TOOL_NAMES) <= set(listed)
     assert {"write_file", "edit_file"} <= set(listed)

@@ -23,12 +23,13 @@ def _compile_jsonb_for_sqlite(element, compiler, **kw):
 
 
 from app.api.v1 import ai as ai_api
-from app.api.v1 import ai_control, ai_platform, ai_tools, ai_workspace
+from app.api.v1 import ai_control, ai_platform, ai_tools, ai_web, ai_workspace
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.models.ai import (
     AiApproval, AiApprovalLease, AiConfig, AiConversation, AiEvalAttempt, AiEvalCase,
     AiKnowledgeDoc, AiMessage, AiProvider, AiQuestion, AiRun, AiRunLease, AiRunStep, AiSchedule,
+    AiWebProvider, AiWebSetting,
     AiScheduleRun, AiSkill, AiSkillVersion, AiTeam, AiUsage, AiWriteAction,
 )
 from app.models.base import Base
@@ -46,6 +47,7 @@ ALL_TABLES = [
     AiRun.__table__, AiRunStep.__table__, AiApproval.__table__,
     AiApprovalLease.__table__, AiRunLease.__table__, AiWriteAction.__table__, AiEvalAttempt.__table__, AiEvalCase.__table__,
     AiKnowledgeDoc.__table__, AiSchedule.__table__, AiScheduleRun.__table__,
+    AiWebSetting.__table__, AiWebProvider.__table__,
     AiSkill.__table__, AiSkillVersion.__table__, AiTeam.__table__,
     BizAiTask.__table__, BizIssue.__table__, SysDict.__table__,
     SysDictItem.__table__, ManagedHost.__table__,
@@ -136,6 +138,7 @@ def env(tmp_path, monkeypatch):
     app.include_router(ai_platform.router, prefix="/api/v1/ai")
     app.include_router(ai_control.router, prefix="/api/v1/ai")
     app.include_router(ai_workspace.router, prefix="/api/v1/ai")
+    app.include_router(ai_web.router, prefix="/api/v1/ai")
     app.include_router(ai_tools.router, prefix="/api/v1/report")
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_current_user] = override_get_current_user

@@ -1,6 +1,8 @@
 <script lang="ts" setup>
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+
+import { useUserStore } from '@vben/stores';
 
 import ApprovalsPanel from './ApprovalsPanel.vue';
 import ArtifactsPanel from './ArtifactsPanel.vue';
@@ -11,6 +13,7 @@ import RunsPanel from './RunsPanel.vue';
 import SchedulesPanel from './SchedulesPanel.vue';
 import SkillsPanel from './SkillsPanel.vue';
 import TeamsPanel from './TeamsPanel.vue';
+import WebResearchPanel from './WebResearchPanel.vue';
 
 import './agent.css';
 
@@ -24,9 +27,16 @@ type AgentTab =
   | 'knowledge'
   | 'runs'
   | 'skills'
-  | 'teams';
+  | 'teams'
+  | 'web';
 
-const tabs: Array<{ key: AgentTab; label: string }> = [
+const userStore = useUserStore();
+const isAdmin = computed(() => {
+  const roles = userStore.userInfo?.roles;
+  return Array.isArray(roles) && roles.includes('admin');
+});
+
+const allTabs: Array<{ key: AgentTab; label: string }> = [
   { key: 'runs', label: '运行记录' },
   { key: 'eval', label: '评测集' },
   { key: 'skills', label: '技能' },
@@ -35,13 +45,18 @@ const tabs: Array<{ key: AgentTab; label: string }> = [
   { key: 'artifacts', label: '文档' },
   { key: 'teams', label: '团队' },
   { key: 'governance', label: '审批与定时' },
+  { key: 'web', label: '联网研究' },
 ];
+
+const tabs = computed(() =>
+  allTabs.filter((tab) => tab.key !== 'web' || isAdmin.value),
+);
 
 const route = useRoute();
 const router = useRouter();
 
 function tabFromQuery(value: unknown): AgentTab {
-  return tabs.some((t) => t.key === value) ? (value as AgentTab) : 'runs';
+  return tabs.value.some((t) => t.key === value) ? (value as AgentTab) : 'runs';
 }
 
 const activeTab = ref<AgentTab>(tabFromQuery(route.query.tab));
@@ -54,6 +69,12 @@ watch(
     if (value !== undefined) activeTab.value = tabFromQuery(value);
   },
 );
+
+watch(isAdmin, (admin) => {
+  if (!admin && activeTab.value === 'web') {
+    activeTab.value = 'runs';
+  }
+});
 
 function selectTab(key: AgentTab) {
   activeTab.value = key;
@@ -149,6 +170,10 @@ function refreshCurrent() {
             :key="'schedules-' + refreshKey"
           />
         </div>
+        <WebResearchPanel
+          v-else-if="activeTab === 'web' && isAdmin"
+          :key="'web-' + refreshKey"
+        />
       </div>
     </div>
   </div>

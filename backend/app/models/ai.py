@@ -546,3 +546,27 @@ class AiDocumentUsage(Base):
     artifact_id = Column(Integer, nullable=True, index=True)
     size_bytes = Column(Integer, nullable=False)
     create_time = Column(DateTime, default=datetime.now, index=True)
+
+
+class AiWebSetting(Base):
+    """联网研究总开关（单例 id=1），默认关闭，需管理员显式开启。"""
+
+    __tablename__ = "ai_web_setting"
+
+    id = Column(Integer, primary_key=True, default=1, comment="固定为 1")
+    enabled = Column(Boolean, default=False, nullable=False)
+    updated_by = Column(Integer, nullable=True)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiWebProvider(Base):
+    """联网搜索服务配置；api_key 仅服务端可见，接口只回传掩码。"""
+
+    __tablename__ = "ai_web_provider"
+
+    id = Column(Integer, primary_key=True, index=True)
+    code = Column(String(40), unique=True, nullable=False, index=True)
+    enabled = Column(Boolean, default=True, nullable=False)
+    api_key = Column(Text, nullable=True)
+    options = Column(_AI_JSON, default=dict)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)

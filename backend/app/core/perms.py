@@ -58,7 +58,7 @@ PERMISSION_TREE: List[Dict] = [
         "code": "ai",
         "name": "AI 助手",
         "children": [
-            {"code": "ai.chat", "name": "AI 对话", "actions": ["view", "write", "approve"]},
+            {"code": "ai.chat", "name": "AI 对话", "actions": ["view", "write", "approve", "web"]},
             {"code": "ai.settings", "name": "配置与测试", "actions": ["view", "update"]},
             {"code": "ai.manage", "name": "AI 管理", "actions": ["view", "create", "update", "delete"]},
             {"code": "ai.console", "name": "AI 控制台", "actions": ["view"]},
@@ -120,6 +120,7 @@ ACTION_LABEL = {
     "resetPwd": "重置密码",
     "write": "批准写入",
     "approve": "审批操作",
+    "web": "联网研究",
 }
 
 

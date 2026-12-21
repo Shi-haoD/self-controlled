@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.models.ai import AiExpert, AiExpertVersion, AiProvider, AiRunContext, AiSkill
 from app.services.ai_octop_catalog import OCTOP_EXPERTS, OCTOP_EXPERTS_BY_CODE, skill_metadata
+from app.services import ai_web_research
 
 # 阶段 A：专家编辑/目录能力真话。当前执行仍是 ai_agent 里的旧版 Python 工具循环；
 # 主线 B/C 接入 octop-harness 并有构造/运行证据前，这里绝不改报新内核或新版本。
@@ -317,6 +318,7 @@ def expert_public_dict(
         "runtime": runtime,
         "availability": _expert_availability(skills, runtime, provider_ready=provider_ready),
         "capabilities": capabilities,
+        "webResearch": ai_web_research.web_research_for_user(db, current_user),
         "version": expert.version,
         "source": expert.source or "",
         "sourceVersion": expert.source_version or "",

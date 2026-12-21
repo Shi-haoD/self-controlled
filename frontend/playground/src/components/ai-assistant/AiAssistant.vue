@@ -676,7 +676,8 @@ function normalizeCitations(raw: unknown): AiCitation[] {
       (item) =>
         item.title !== undefined ||
         item.source !== undefined ||
-        item.docId !== undefined,
+        item.docId !== undefined ||
+        item.url !== undefined,
     );
 }
 
@@ -793,6 +794,21 @@ function citationMeta(citation: AiCitation) {
     parts.push('知识 #' + citation.docId);
   }
   return parts.join(' · ');
+}
+
+/** 仅 http/https 的 citations[].url 才渲染为外链，拒绝其他协议。 */
+function safeCitationUrl(citation: AiCitation): string | undefined {
+  const raw = typeof citation.url === 'string' ? citation.url.trim() : '';
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch {
+    /* 非法 URL 退回纯文本标题 */
+  }
+  return undefined;
 }
 
 function approvalStatusLabel(status?: string) {
@@ -3286,7 +3302,16 @@ onBeforeUnmount(() => {
                                 :key="String(s.id) + '-citation-' + ci"
                                 class="sc-ai-citation"
                               >
-                                <span class="sc-ai-citation-title">
+                                <a
+                                  v-if="safeCitationUrl(citation)"
+                                  class="sc-ai-citation-title sc-ai-citation-link"
+                                  :href="safeCitationUrl(citation)"
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  {{ citationTitle(citation) }}
+                                </a>
+                                <span v-else class="sc-ai-citation-title">
                                   {{ citationTitle(citation) }}
                                 </span>
                                 <span
@@ -5612,6 +5637,18 @@ html.dark .sc-ai-assist-popper {
 .sc-ai-citation-meta {
   font-size: 11px;
   color: var(--sc-ai-text-muted);
+}
+
+.sc-ai-citation-link {
+  color: var(--sc-ai-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.sc-ai-citation-link:hover,
+.sc-ai-citation-link:focus-visible {
+  text-decoration-thickness: 2px;
 }
 
 /* 写操作审批卡片 */

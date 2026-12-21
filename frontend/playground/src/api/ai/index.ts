@@ -116,6 +116,16 @@ export interface AiMessageStep {
   questionId?: null | number;
 }
 
+/** 专家联网检索实时状态（旧后端可能不返回）。 */
+export interface AiExpertWebResearch {
+  state: AiCapabilityState;
+  reason: string;
+  enabled: boolean;
+  fetchReady: boolean;
+  searchReady: boolean;
+  availableToUser: boolean;
+}
+
 /** AI 专家（小办为内置示例）。后端不返回 instructions。 */
 export interface AiExpert {
   id: number;
@@ -134,6 +144,8 @@ export interface AiExpert {
   runtime?: AiExpertRuntime;
   availability?: AiExpertAvailability;
   capabilities?: AiExpertCapability[];
+  /** 联网检索对当前账号的真实可用状态；旧后端不返回。 */
+  webResearch?: AiExpertWebResearch;
   /** 专家强调色（manifest 可选字段，可为 hex 等 CSS 颜色）。 */
   color?: null | string;
   /** 专家图标名（manifest 可选字段）。 */
