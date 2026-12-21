@@ -2,6 +2,7 @@
 
 - 日期：2026-12-18
 - 状态：已确认并分阶段实施中（2026-12-21）。阶段 A、报告提示词预览与心跳修复、阶段 B（octop-harness 只读内核）已上线；C/D 未完成。
+- 实施提交：1a53394（feat(ai): connect octop-harness runtime and improve expert and report prompts），已推送到 origin/main；该提交基于远端 81c1b1f 的 skills 文档同步。
 - 基线：C:/gitHub/self-controlled，HEAD 64dc33e，工作树干净。
 - 触发问题：专家页不好看、专家能力弱、很多 AI 内置工具没有、Octop 内核是否真的导入。
 
@@ -229,7 +230,7 @@ Octop 自身是 FastAPI 控制面（用户、线程、cron、专家、dashboard�
 
 - 后端单测：阶段 A/B 收尾全量 pytest 116 passed；AI runtime 服务 12 passed（真实 HarnessAgent + fake gateway）；AI 报告提示词/心跳与专家能力定向 15 passed。前端 pnpm vite build 成功，公网入口 index-index-BEfmVihb.js，entry SHA256 831b23b9…9266。
 - 生产容器：self_ai_runtime healthy；self_backend 环境 SC_AI_AGENT_ENGINE=octop_harness；/healthz 返回 engine=octop-harness、engineVersion=1.0.15；nginx 对 /api/v1/ai/internal/runtime/ 返回 404；后端 docs 200。数据库迁移备份在服务器 backups/ai-runtime-*。
-- 真实模型验收：小办专家 run 28 / 会话 34，run_start 带 engine=octop-harness、engineVersion=1.0.15、traceId=96910d28e2fb4d7bbeb2bc7a1cd523c1；模型调用 project_overview，tool_result ok=true 26 ms，最终回答给出真实库表/接口/数据集统计，run 详情和会话历史均可追溯。
+- 真实模型验收：小办专家 run 28 / 会话 34，run_start 带 engine=octop-harness、engineVersion=1.0.15、traceId=96910d28e2fb4d7bbeb2bc7a1cd523c1；模型调用 project_overview，tool_result ok=true 26 ms，最终回答给出真实库表/接口/数据集统计，run 详情和会话历史均可追溯；验收后已核验内容并删除这条验收会话（其 run 随之不可访问）。
 - 浏览器验收：新专家页实机截图，3 卡全部首屏可见；“开始对话”打开助手并显示“小办 · 办公自动化 / 办公文档工作流·v1”，只读工具开关 is-checked；“查看能力”抽屉显示 octop-harness 1.0.15 和真实技能状态。
 - 报告预览实机：选 Word + octop 专家后只出现待确认预览（811 字完整 prompt、1218 字数据摘要），未创建任务；点击“确认并发送给专家”后生成任务 d463f0ef3c06。任务耗时约 5 分 20 秒成功产出 6195 字报告和 187KB report.docx（页面自动下载），在旧 4 分钟心跳阈值之后仍正常完成，验证假超时已修。这次实机生成仍走旧 Octop 控制面 http://octop:8088，接入新 runtime 属于后续 D 的未完成项。
 
