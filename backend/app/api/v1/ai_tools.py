@@ -28,7 +28,7 @@ from app.models.biz import BizAiTask, BizIssue, SysDictItem
 from app.models.host import ManagedHost
 from app.models.system import SystemMonitorSample, SystemMonitorSetting
 from app.models.user import User
-from app.services import ai_documents
+from app.services import ai_documents, ai_workspace_files
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -220,10 +220,68 @@ TOOLS: List[Dict[str, Any]] = [
         ],
         "example": {"format": "docx", "title": "会议纪要", "content": "# 会议纪要\n\n- 结论一"},
     },
+    {
+        "name": "ls", "title": "列出工作区目录", "kind": "read",
+        "desc": "列出当前用户私有工作区里的文件和目录（相对路径）。",
+        "args": [{"name": "path", "type": "string", "desc": "目录，留空为根目录"}],
+        "example": {"path": ""},
+    },
+    {
+        "name": "read_file", "title": "读取工作区文件", "kind": "read",
+        "desc": "读取私有工作区里的 UTF-8 文本文件，返回带行号的内容。",
+        "args": [
+            {"name": "path", "type": "string", "required": True, "desc": "相对文件路径"},
+            {"name": "offset", "type": "integer", "desc": "起始行，默认 1"},
+            {"name": "limit", "type": "integer", "desc": "最多读取行数，默认 200，最大 400"},
+        ],
+        "example": {"path": "notes.md"},
+    },
+    {
+        "name": "glob", "title": "按模式查找工作区文件", "kind": "read",
+        "desc": "用 glob 模式（如 **/*.md）列出当前用户私有工作区中的文件。",
+        "args": [{"name": "pattern", "type": "string", "required": True, "desc": "glob 模式"}],
+        "example": {"pattern": "**/*.md"},
+    },
+    {
+        "name": "grep", "title": "搜索工作区文件内容", "kind": "read",
+        "desc": "用正则表达式搜索当前用户私有工作区里的 UTF-8 文本文件。",
+        "args": [
+            {"name": "pattern", "type": "string", "required": True, "desc": "正则表达式"},
+            {"name": "path", "type": "string", "desc": "限定目录或文件，留空为整个工作区"},
+            {"name": "max_matches", "type": "integer", "desc": "最多返回匹配数，默认 50，最大 100"},
+        ],
+        "example": {"pattern": "TODO"},
+    },
+    {
+        "name": "current_time", "title": "当前时间", "kind": "read",
+        "desc": "获取服务器当前日期时间与时区，避免编造日期。",
+        "args": [], "example": {},
+    },
+    {
+        "name": "write_file", "title": "写入工作区文件", "kind": "write", "write": True,
+        "desc": "在当前用户私有工作区创建或覆盖 UTF-8 文件；需人工审批，保留历史版本并可回滚。",
+        "maxArgumentBytes": 200000,
+        "args": [
+            {"name": "path", "type": "string", "required": True, "desc": "相对文件路径"},
+            {"name": "content", "type": "string", "required": True, "maxChars": 48000, "desc": "完整文件内容"},
+        ],
+        "example": {"path": "notes.md", "content": "# 笔记\n"},
+    },
+    {
+        "name": "edit_file", "title": "编辑工作区文件", "kind": "write", "write": True,
+        "desc": "把工作区文本文件中唯一出现的 old_text 替换为 new_text；需人工审批，保留历史版本并可回滚。",
+        "maxArgumentBytes": 200000,
+        "args": [
+            {"name": "path", "type": "string", "required": True, "desc": "相对文件路径"},
+            {"name": "old_text", "type": "string", "required": True, "maxChars": 20000, "desc": "要替换的原文，必须在文件中唯一出现"},
+            {"name": "new_text", "type": "string", "required": True, "maxChars": 48000, "desc": "替换后的文本"},
+        ],
+        "example": {"path": "notes.md", "old_text": "草稿", "new_text": "定稿"},
+    },
 ]
 
 TOOL_MAP = {t["name"]: t for t in TOOLS}
-WRITE_TOOL_NAMES = ("create_issue", "update_issue_status")
+WRITE_TOOL_NAMES = ("create_issue", "update_issue_status", "write_file", "edit_file")
 
 
 # ---------------------------------------------------------------- 审计
@@ -813,6 +871,13 @@ DISPATCH = {
     "create_issue": lambda db, user, a: _create_issue(db, user, a),
     "update_issue_status": lambda db, user, a: _update_issue_status(db, user, a),
     "generate_document": lambda db, user, a: ai_documents.generate_document(db, user, a),
+    "ls": lambda db, user, a: ai_workspace_files.ls(db, user, a),
+    "read_file": lambda db, user, a: ai_workspace_files.read_file(db, user, a),
+    "glob": lambda db, user, a: ai_workspace_files.glob(db, user, a),
+    "grep": lambda db, user, a: ai_workspace_files.grep(db, user, a),
+    "current_time": lambda db, user, a: ai_workspace_files.current_time(db, user, a),
+    "write_file": lambda db, user, a: ai_workspace_files.write_file(db, user, a),
+    "edit_file": lambda db, user, a: ai_workspace_files.edit_file(db, user, a),
 }
 
 

@@ -13,6 +13,7 @@ from app.models.ai import AiApproval, AiWriteAction
 from app.models.biz import BizIssue
 from app.models.user import User
 from app.services.ai_agent import _dt_text, has_ai_permission
+from app.services import ai_workspace_files
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -153,6 +154,13 @@ def rollback_approval(
         # 把 update_time 推进，则更早的 create_issue 审批永远无法再按 after
         # 快照匹配回滚。只恢复 before/after 有差异的字段仍会被逐字段校验。
         ai_tools._restore_issue_snapshot(issue, before)
+    elif action.tool_name in ("write_file", "edit_file"):
+        # 文件回滚通过逐字节校验 after 快照 + .versions 历史恢复；冲突时保持
+        # 审批 executed 与写入原样，让用户人工核对，不静默覆盖别人的修改。
+        try:
+            ai_workspace_files.rollback_file(action.user_id, action.before_json, action.after_json)
+        except ValueError as exc:
+            return _conflict(str(exc))
     else:
         return fail_response("不支持回滚该类型的写操作", 4000)
     action.undone = True

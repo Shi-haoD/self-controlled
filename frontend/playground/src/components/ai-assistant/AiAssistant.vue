@@ -72,10 +72,10 @@ const apiBase =
 const TOOLS_STORAGE_KEY = 'sc-ai-assistant-readonly-tools';
 const NEAR_BOTTOM_GAP = 48;
 const toolsHint =
-  '开启后 AI 可以调用只读工具查询数据；关闭后仅进行普通对话，并取消已选专家。';
-const EXPERT_AUTO_NOTE = '已自动开启只读工具：专家仅支持 Agent 模式。';
+  '开启后 AI 可以调用Agent 工具查询数据；关闭后仅进行普通对话，并取消已选专家。';
+const EXPERT_AUTO_NOTE = '已自动开启Agent 工具：专家仅支持 Agent 模式。';
 const EXPERT_OFF_NOTE =
-  '已关闭只读工具并取消专家选择：专家仅支持 Agent 模式，当前为普通对话。';
+  '已关闭Agent 工具并取消专家选择：专家仅支持 Agent 模式，当前为普通对话。';
 const EXPERT_MISMATCH_NOTE =
   '专家仅支持 Agent 模式。已取消专家选择，当前为普通对话。';
 
@@ -257,7 +257,7 @@ watch(expertId, (value, oldValue) => {
     expertModeNotice.value = '';
     return;
   }
-  // 专家只在 Agent 模式生效：选择专家时自动开启只读工具，绝不发出 expertId + chat。
+  // 专家只在 Agent 模式生效：选择专家时自动开启Agent 工具，绝不发出 expertId + chat。
   toolsEnabled.value = true;
   expertModeNotice.value = EXPERT_AUTO_NOTE;
   ElMessage.warning(EXPERT_AUTO_NOTE);
@@ -428,10 +428,10 @@ function pendingText(m: ChatMsg) {
   }
   const running = m.steps?.find((step) => step.running);
   if (running) {
-    return '正在执行只读工具：' + (running.title || running.name) + '…';
+    return '正在执行Agent 工具：' + (running.title || running.name) + '…';
   }
   if (m.steps?.some((step) => stepState(step) === 'error')) {
-    return '只读工具执行失败，正在整理回复…';
+    return 'Agent 工具执行失败，正在整理回复…';
   }
   return m.content ? '正在生成回复…' : '正在思考…';
 }
@@ -2212,7 +2212,7 @@ onBeforeUnmount(() => {
                   expertsError ||
                   (toolsEnabled
                     ? '选择 AI 专家'
-                    : '选择专家将自动开启只读工具（专家仅支持 Agent 模式）')
+                    : '选择专家将自动开启Agent 工具（专家仅支持 Agent 模式）')
                 "
               >
                 <el-option label="普通助手（不使用专家）" :value="null" />
@@ -2299,9 +2299,9 @@ onBeforeUnmount(() => {
                 <el-switch
                   v-model="toolsEnabled"
                   size="small"
-                  aria-label="只读工具"
+                  aria-label="Agent 工具"
                 />
-                <span class="sc-ai-tools-label">只读工具</span>
+                <span class="sc-ai-tools-label">Agent 工具</span>
               </span>
               <button
                 class="sc-ai-tool-btn sc-ai-tool-new"
@@ -2388,7 +2388,7 @@ onBeforeUnmount(() => {
                 <template v-else>
                   <h3 class="sc-ai-empty-title">有什么可以帮你？</h3>
                   <p class="sc-ai-empty-desc">
-                    工作记录、项目信息、述职报告都可以直接问；需要查数据时可以使用只读工具。
+                    工作记录、项目信息、述职报告都可以直接问；需要查数据时可以使用Agent 工具。
                   </p>
                   <div class="sc-ai-suggests">
                     <button
@@ -2452,7 +2452,7 @@ onBeforeUnmount(() => {
                       >
                         ›
                       </span>
-                      <span class="sc-ai-steps-title">只读工具步骤</span>
+                      <span class="sc-ai-steps-title">Agent 工具步骤</span>
                       <span class="sc-ai-steps-summary">
                         {{ stepsSummary(m.steps) }}
                       </span>

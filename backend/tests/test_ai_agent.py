@@ -61,6 +61,11 @@ READONLY_NAMES = [
     "search_knowledge",
     "get_knowledge_doc",
     "generate_document",
+    "ls",
+    "read_file",
+    "glob",
+    "grep",
+    "current_time",
 ]
 
 

@@ -50,7 +50,7 @@ from app.models.ai import (
     AiWriteAction,
 )
 from app.models.base import Base
-from app.models.biz import BizAiTask
+from app.models.biz import BizAiTask, BizIssue
 from app.models.user import Role, User
 from app.services import ai_agent, ai_runtime
 
@@ -67,6 +67,7 @@ ALLOWED_TOKEN_TOOLS = list(ai_agent.READONLY_TOOL_NAMES) + [
     "query_readonly",
     "tail_logs",
     "write_file",
+    "edit_file",
     "list_hosts",
     "host_monitor_status",
 ]
@@ -124,6 +125,7 @@ def rt(tmp_path, monkeypatch):
             AiRunContext.__table__,
             AiArtifact.__table__,
             BizAiTask.__table__,
+            BizIssue.__table__,
         ],
     )
     with Session() as db:
@@ -729,12 +731,14 @@ def test_mcp_tools_list_only_effective_readonly_intersection(rt, client, monkeyp
     assert listed == []
     rt.ctx.permissions = ["report.tools.use"]
 
-    # superuser: host tools become effective, writes still excluded
+    # superuser: host tools and approval-gated write tools are now advertised;
+    # query_readonly and tail_logs remain outside the runtime allowlist.
     rt.ctx.superuser = True
     listed, _ = names()
-    assert set(listed) == set(ai_agent.READONLY_TOOL_NAMES)
+    assert set(listed) == set(ai_agent.READONLY_TOOL_NAMES) | set(ai_tools.WRITE_TOOL_NAMES)
     assert set(ai_agent.HOST_TOOL_NAMES) <= set(listed)
-    assert not ({"create_issue", "update_issue_status", "query_readonly", "tail_logs"} & set(listed))
+    assert {"write_file", "edit_file"} <= set(listed)
+    assert not ({"query_readonly", "tail_logs"} & set(listed))
     rt.ctx.superuser = False
 
 
@@ -834,9 +838,11 @@ def test_mcp_tools_call_rejects_injected_tools_without_execution(rt, client, mon
         assert payload["isError"] is True, name
         assert payload["content"][0]["text"].startswith("工具调用失败：")
 
-    # a superuser token also cannot use write tools in phase B
+    # superuser still cannot use permanently gated/disabled or unknown tools.
+    # Writing tools are covered separately by approval tests (they are no
+    # longer rejected outright: they need ai.chat.write plus a pending approval).
     rt.ctx.superuser = True
-    for name in ("create_issue", "self_update_issue_status", "query_readonly"):
+    for name in ("query_readonly", "tail_logs", "execute", "self_execute"):
         r = _mcp(client, token, "tools/call", {"name": name, "arguments": {}})
         assert r.json()["result"]["isError"] is True
     rt.ctx.superuser = False
@@ -1220,7 +1226,8 @@ def test_runtime_agent_events_success_streams_polls_steps_and_persists(rt, monke
     assert "基础系统提示" in payload["systemPrompt"]
     assert "【补充指令】\n专家指令" in payload["systemPrompt"]
     assert payload["messages"] == [{"role": "user", "content": "请回答"}]
-    assert payload["allowedTools"] == ["list_tables", "describe_table"]
+    workspace_reads = ["ls", "read_file", "glob", "grep", "current_time"]
+    assert payload["allowedTools"] == ["list_tables", "describe_table"] + workspace_reads
     assert payload["maxModelRounds"] == 4
     assert payload["maxToolCalls"] == 8
     assert payload["timeoutSeconds"] == 300
@@ -1229,7 +1236,7 @@ def test_runtime_agent_events_success_streams_polls_steps_and_persists(rt, monke
     assert claims["user_id"] == rt.user_id
     assert claims["provider_id"] == rt.provider_id
     assert claims["model"] == "unit-model"
-    assert claims["allowed_tools"] == ["list_tables", "describe_table"]
+    assert claims["allowed_tools"] == ["list_tables", "describe_table"] + workspace_reads
 
     # ---- persisted state ----
     with rt.session() as db:
@@ -1261,7 +1268,7 @@ def test_runtime_agent_events_success_streams_polls_steps_and_persists(rt, monke
         assert usage.provider_name == "Runtime Provider"
 
         record = db.query(AiRunContext).filter(AiRunContext.run_id == run.id).one()
-        assert record.allowed_tools == ["list_tables", "describe_table"]
+        assert record.allowed_tools == ["list_tables", "describe_table"] + workspace_reads
         assert record.expert_code == "exp1"
         assert record.expert_name == "专家"
         assert record.expert_version == "1"
@@ -1542,3 +1549,239 @@ def test_run_serializers_expose_engine_fields_and_default_old_rows_to_legacy(rt)
         assert old_item["engine"] == "legacy"
         assert old_item["engineVersion"] is None
         assert old_item["traceId"] is None
+
+
+# --------------------------------------------------------------------------
+# Phase C1: approval-gated private workspace file tools
+# --------------------------------------------------------------------------
+
+
+def _wait_approval_for_run(rt, run_id, timeout=8.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with rt.session() as db:
+            row = (
+                db.query(AiApproval)
+                .filter(AiApproval.run_id == run_id)
+                .order_by(AiApproval.id.desc())
+                .first()
+            )
+            if row is not None:
+                return row.id
+        time.sleep(0.02)
+    raise AssertionError("no approval was created for run %s" % run_id)
+
+
+def _decide_approval_in_db(rt, approval_id, decision):
+    from datetime import datetime
+
+    with rt.session() as db:
+        row = db.get(AiApproval, approval_id)
+        assert row is not None and row.status == "pending"
+        row.status = decision
+        row.decided_by = rt.user_id
+        row.decided_at = datetime.now()
+        row.update_time = datetime.now()
+        db.commit()
+
+
+def _mcp_with_decision(rt, client, token, run_id, name, arguments, decision):
+    import threading
+
+    box = {}
+
+    def worker():
+        try:
+            box["response"] = _mcp(
+                client, token, "tools/call", {"name": name, "arguments": arguments}, msg_id=91
+            )
+        except Exception as exc:  # pragma: no cover - surfaced by assertion below
+            box["error"] = exc
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    approval_id = _wait_approval_for_run(rt, run_id)
+    _decide_approval_in_db(rt, approval_id, decision)
+    thread.join(10)
+    assert not thread.is_alive(), "MCP call did not return after approval decision"
+    if "error" in box:
+        raise box["error"]
+    assert "response" in box
+    return approval_id, box["response"]
+
+
+def test_runtime_write_file_requires_approval_and_can_rollback(rt, client, monkeypatch, tmp_path):
+    workspace = tmp_path / "aiws"
+    monkeypatch.setenv("SC_AI_WORKSPACE_ROOT", str(workspace))
+    rt.ctx.permissions = ["report.tools.use", "ai.chat.write", "ai.chat.approve"]
+    run_id, token = _make_run(rt)
+    approval_id, response = _mcp_with_decision(
+        rt, client, token, run_id, "self_write_file",
+        {"path": "reports/plan.md", "content": "第一版内容"}, "approved",
+    )
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["isError"] is False
+    payload = json.loads(result["content"][0]["text"])
+    assert payload["path"] == "reports/plan.md"
+    assert payload["action"] == "write_file"
+    target = workspace / ("u%d" % rt.user_id) / "reports" / "plan.md"
+    assert target.read_text(encoding="utf-8") == "第一版内容"
+    with rt.session() as db:
+        approval = db.get(AiApproval, approval_id)
+        assert approval.status == "executed"
+        assert approval.tool_name == "write_file"
+        assert approval.result == result["content"][0]["text"]
+        action = db.query(AiWriteAction).filter(AiWriteAction.approval_id == approval_id).one()
+        assert action.target_type == "workspace_file"
+        assert action.undone is False
+        step = db.query(AiRunStep).filter(AiRunStep.run_id == run_id).one()
+        assert step.name == "write_file" and step.ok is True
+    from app.api.v1 import ai_control
+    from app.models.user import User as UserModel
+
+    with rt.session() as db:
+        user = db.get(UserModel, rt.user_id)
+        rolled = ai_control.rollback_approval(approval_id, db=db, current_user=user)
+        assert rolled.get("code") == 0
+        assert db.get(AiApproval, approval_id).status == "rolled_back"
+        assert db.query(AiWriteAction).filter(AiWriteAction.approval_id == approval_id).one().undone is True
+    assert not target.exists()
+
+
+def test_runtime_edit_file_waits_for_approval_and_restores_previous_version(rt, client, monkeypatch, tmp_path):
+    workspace = tmp_path / "aiws"
+    monkeypatch.setenv("SC_AI_WORKSPACE_ROOT", str(workspace))
+    rt.ctx.permissions = ["report.tools.use", "ai.chat.write", "ai.chat.approve"]
+    target = workspace / ("u%d" % rt.user_id) / "notes.txt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("alpha old omega", encoding="utf-8")
+    run_id, token = _make_run(rt)
+    approval_id, response = _mcp_with_decision(
+        rt, client, token, run_id, "edit_file", {"path": "notes.txt", "old_text": "old", "new_text": "NEW"}, "approved",
+    )
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["isError"] is False
+    assert target.read_text(encoding="utf-8") == "alpha NEW omega"
+    payload = json.loads(result["content"][0]["text"])
+    with rt.session() as db:
+        row = db.get(AiApproval, approval_id)
+        assert row.status == "executed" and row.tool_name == "edit_file"
+        action = db.query(AiWriteAction).filter(AiWriteAction.approval_id == approval_id).one()
+        assert action.target_type == "workspace_file"
+        assert action.before_json.get("existed") is True
+        assert action.before_json.get("version")
+    from app.api.v1 import ai_control
+    from app.models.user import User as UserModel
+
+    with rt.session() as db:
+        user = db.get(UserModel, rt.user_id)
+        rolled = ai_control.rollback_approval(approval_id, db=db, current_user=user)
+        assert rolled.get("code") == 0
+    assert target.read_text(encoding="utf-8") == "alpha old omega"
+    assert payload["version"]
+
+
+def test_runtime_write_file_rejected_or_expired_never_touches_disk(rt, client, monkeypatch, tmp_path):
+    workspace = tmp_path / "aiws"
+    monkeypatch.setenv("SC_AI_WORKSPACE_ROOT", str(workspace))
+    rt.ctx.permissions = ["report.tools.use", "ai.chat.write", "ai.chat.approve"]
+    run_id, token = _make_run(rt)
+    approval_id, response = _mcp_with_decision(
+        rt, client, token, run_id, "write_file", {"path": "denied.txt", "content": "NO"}, "rejected",
+    )
+    result = response.json()["result"]
+    assert result["isError"] is True
+    assert "用户已拒绝" in result["content"][0]["text"]
+    assert not (workspace / ("u%d" % rt.user_id) / "denied.txt").exists()
+    with rt.session() as db:
+        assert db.get(AiApproval, approval_id).status == "rejected"
+        assert db.query(AiWriteAction).filter(AiWriteAction.approval_id == approval_id).count() == 0
+        step = db.query(AiRunStep).filter(AiRunStep.run_id == run_id).one()
+        assert step.ok is False and "用户已拒绝" in (step.error or "")
+
+    rt.ctx.permissions = ["report.tools.use", "ai.chat.write", "ai.chat.approve"]
+    monkeypatch.setattr(ai_agent, "APPROVAL_TIMEOUT_SECONDS", 0.05)
+    expired = _mcp(
+        client, token, "tools/call", {"name": "self_write_file", "arguments": {"path": "expired.txt", "content": "NO"}}, msg_id=92
+    )
+    exp_result = expired.json()["result"]
+    assert exp_result["isError"] is True
+    assert "审批已过期" in exp_result["content"][0]["text"]
+    assert not (workspace / ("u%d" % rt.user_id) / "expired.txt").exists()
+    with rt.session() as db:
+        expired_rows = db.query(AiApproval).filter(AiApproval.run_id == run_id, AiApproval.status == "expired").all()
+        assert len(expired_rows) == 1
+        assert db.query(AiWriteAction).count() == 0
+
+
+def test_runtime_workspace_read_tools_and_path_escape_denied(rt, client, monkeypatch, tmp_path):
+    workspace = tmp_path / "aiws"
+    monkeypatch.setenv("SC_AI_WORKSPACE_ROOT", str(workspace))
+    other = workspace / "u999999" / "secret.txt"
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text("OTHER-USER-SECRET", encoding="utf-8")
+    root = workspace / ("u%d" % rt.user_id)
+    (root / "docs").mkdir(parents=True, exist_ok=True)
+    (root / "docs" / "a.md").write_text("line one\nneedle here\n", encoding="utf-8")
+    run_id, token = _make_run(rt)
+
+    def call(name, arguments):
+        r = _mcp(client, token, "tools/call", {"name": name, "arguments": arguments})
+        result = r.json()["result"]
+        return result
+
+    ls = call("ls", {"path": "."})
+    assert ls["isError"] is False and "docs" in ls["content"][0]["text"]
+    assert ".versions" not in ls["content"][0]["text"]
+    read = call("read_file", {"path": "docs/a.md"})
+    assert read["isError"] is False and "needle here" in read["content"][0]["text"]
+    found = call("glob", {"pattern": "**/*.md"})
+    assert found["isError"] is False and "docs/a.md" in found["content"][0]["text"]
+    matched = call("grep", {"pattern": "needle", "path": "docs"})
+    assert matched["isError"] is False and "docs/a.md" in matched["content"][0]["text"]
+    now = call("current_time", {})
+    assert now["isError"] is False and "iso" in now["content"][0]["text"]
+
+    for bad in ("../u999999/secret.txt", "..\\u999999\\secret.txt", "C:/Windows/win.ini"):
+        denied = call("read_file", {"path": bad})
+        assert denied["isError"] is True
+        assert "OTHER-USER-SECRET" not in denied["content"][0]["text"]
+    denied_ls = call("ls", {"path": "../u999999"})
+    assert denied_ls["isError"] is True
+    with rt.session() as db:
+        names = [s.name for s in db.query(AiRunStep).filter(AiRunStep.run_id == run_id).all()]
+        assert len(names) == 8, names  # 5 successful reads + 3 denied reads = run cap
+        assert names.count("ls") == 1, names
+        # The ninth call is refused by the per-run cap before reserving a step.
+        assert "调用总数超过上限" in denied_ls["content"][0]["text"]
+        bad_steps = db.query(AiRunStep).filter(AiRunStep.run_id == run_id, AiRunStep.ok.is_(False)).all()
+        assert len(bad_steps) == 3, [(s.name, s.ok, s.error) for s in bad_steps]
+
+
+def test_workspace_file_service_versions_rollback_conflict_and_traversal(monkeypatch, tmp_path):
+    import pytest as _pytest
+    from app.services import ai_workspace_files as wf
+
+    monkeypatch.setenv("SC_AI_WORKSPACE_ROOT", str(tmp_path / "svcws"))
+    user = SimpleNamespace(id=424242)
+    root = tmp_path / "svcws" / "u424242"
+    first = wf.write_file(None, user, {"path": "doc.txt", "content": "v1"})
+    second = wf.write_file(None, user, {"path": "doc.txt", "content": "v2"})
+    assert first["before"]["existed"] is False
+    assert second["before"]["existed"] is True
+    assert (root / "doc.txt").read_text(encoding="utf-8") == "v2"
+    assert second["before"]["version"].startswith(".versions/")
+    hidden = wf.ls(None, user, {"path": "."})
+    assert all(item["name"] != ".versions" for item in hidden["items"])
+    with _pytest.raises(ValueError):
+        wf.read_file(None, user, {"path": second["before"]["version"]})
+    with _pytest.raises(ValueError):
+        wf.read_file(None, user, {"path": "../u1/doc.txt"})
+    wf.rollback_file(user.id, second["before"], second["after"])
+    assert (root / "doc.txt").read_text(encoding="utf-8") == "v1"
+    with _pytest.raises(ValueError):
+        wf.rollback_file(user.id, second["before"], second["after"])
+    wf.rollback_file(user.id, first["before"], first["after"])
+    assert not (root / "doc.txt").exists()

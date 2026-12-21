@@ -8,8 +8,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
+import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -21,7 +23,7 @@ from sqlalchemy import DateTime, bindparam, func, text as sql_text
 from app.api.v1 import ai_tools
 from app.core import ai_client
 from app.core.database import SessionLocal
-from app.models.ai import AiProvider, AiRun, AiRunStep
+from app.models.ai import AiApproval, AiProvider, AiRun, AiRunStep
 from app.models.user import User
 from app.services import ai_agent, ai_documents, ai_runtime
 
@@ -64,14 +66,12 @@ def _authenticate_run(request: Request) -> Dict[str, Any]:
             raise HTTPException(status_code=403, detail="当前用户不可用")
         current = ai_agent.agent_tool_names(db, user) or []
         token_tools = set(claims.get("allowed_tools") or [])
-        blocked = (
-            set(ai_agent.GATED_TOOL_NAMES)
-            | set(ai_agent.DISABLED_TOOL_NAMES)
-            | set(ai_tools.WRITE_TOOL_NAMES)
-        )
+        # query_readonly 仍由开关/信任边界拦住；写工具按当前权限和 runToken
+        # 白名单放行，但真正执行必须经过 MCP 层的人工审批。
+        blocked = set(ai_agent.GATED_TOOL_NAMES) | set(ai_agent.DISABLED_TOOL_NAMES)
         allowed_names = [
             n for n in current
-            if n in token_tools and n in ai_agent.READONLY_TOOL_NAMES and n not in blocked
+            if n in token_tools and n not in blocked
         ]
         allowed_names = list(dict.fromkeys(allowed_names))
 
@@ -294,6 +294,27 @@ def _reserve_step(run_id: int, name: str, title: str, args: Dict[str, Any]) -> O
         db.close()
 
 
+def _abandon_runtime_approval(approval_id: int, message: str) -> None:
+    """MCP 请求被取消时撤销未完成的审批：pending→cancelled，approved/executing→failed。"""
+    with contextlib.suppress(Exception):
+        ai_agent._fence_unfinished_approval(int(approval_id), message)
+    db = SessionLocal()
+    try:
+        now = datetime.now()
+        db.query(AiApproval).filter(
+            AiApproval.id == int(approval_id), AiApproval.status == "pending"
+        ).update(
+            {AiApproval.status: "cancelled", AiApproval.result: message[:4000], AiApproval.update_time: now},
+            synchronize_session=False,
+        )
+        db.commit()
+    except Exception:
+        with contextlib.suppress(Exception):
+            db.rollback()
+    finally:
+        db.close()
+
+
 async def _mcp_tools_call(ctx: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
     allowed_names: List[str] = list(ctx.get("allowed_names") or [])
     raw_name = str(params.get("name") or "")
@@ -316,13 +337,48 @@ async def _mcp_tools_call(ctx: Dict[str, Any], params: Dict[str, Any]) -> Dict[s
             True,
         )
 
-    token = ai_documents.bind_run_context(ctx["run_id"], ctx["conversation_id"], ctx["user_id"])
+    approval_id: Optional[int] = None
     try:
-        outcome = await ai_agent._execute_tool_async(
-            ctx["user_id"], name, arguments, allowed_names=allowed_names, approval_id=None
-        )
-    finally:
-        ai_documents.reset_run_context(token)
+        if name in ai_tools.WRITE_TOOL_NAMES:
+            # 先校验参数再请求人工确认，避免为非法调用打扰用户。
+            normalized, arg_error = ai_agent.validate_tool_args(name, arguments)
+            if arg_error or normalized is None:
+                err = "参数校验失败：" + str(arg_error or "未知错误")
+                ai_agent._finish_step(step_id, ok=False, result="工具调用失败：" + err, error=err, duration_ms=0)
+                return _mcp_tool_result("工具调用失败：" + err, True)
+            arguments = normalized
+            approval = ai_agent._create_approval(
+                ctx["run_id"], step_id, ctx["user_id"], ctx["conversation_id"], name, arguments
+            )
+            approval_id = int(approval["id"])
+            status = await ai_agent._wait_approval(approval_id)
+            if status != "approved":
+                reasons = {
+                    "rejected": "用户已拒绝该写操作，未执行。",
+                    "expired": "审批已过期，写操作未执行。",
+                    "cancelled": "运行已结束，审批已取消，写操作未执行。",
+                    "failed": "审批状态为 failed，写操作未执行。",
+                    "executing": "该审批正在执行，不能重复执行。",
+                    "executed": "该审批已执行，不能重复执行。",
+                }
+                err = reasons.get(status, "审批未通过（%s），写操作未执行。" % status)
+                ai_agent._finish_step(step_id, ok=False, result="工具调用失败：" + err, error=err, duration_ms=0)
+                return _mcp_tool_result("工具调用失败：" + err, True)
+        token = ai_documents.bind_run_context(ctx["run_id"], ctx["conversation_id"], ctx["user_id"])
+        try:
+            outcome = await ai_agent._execute_tool_async(
+                ctx["user_id"], name, arguments, allowed_names=allowed_names, approval_id=approval_id
+            )
+        finally:
+            ai_documents.reset_run_context(token)
+    except asyncio.CancelledError:
+        if approval_id is not None:
+            _abandon_runtime_approval(approval_id, "运行已取消，审批中止，写操作未执行。")
+        raise
+    except Exception:
+        if approval_id is not None:
+            _abandon_runtime_approval(approval_id, "工具执行异常，审批中止，写操作未执行。")
+        raise
 
     outcome = outcome if isinstance(outcome, dict) else {}
     ok = bool(outcome.get("ok"))
