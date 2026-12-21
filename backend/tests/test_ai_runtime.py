@@ -67,7 +67,7 @@ NONADMIN_READONLY = [
     for n in ai_agent.READONLY_TOOL_NAMES
     if n not in ai_agent.HOST_TOOL_NAMES and n not in ai_agent.WEB_TOOL_NAMES
 ]
-ALLOWED_TOKEN_TOOLS = list(ai_agent.READONLY_TOOL_NAMES) + [
+ALLOWED_TOKEN_TOOLS = list(ai_agent.READONLY_TOOL_NAMES) + list(ai_agent.C4_TOOL_NAMES) + [
     "create_issue",
     "update_issue_status",
     "query_readonly",
@@ -751,7 +751,9 @@ def test_mcp_tools_list_only_effective_readonly_intersection(rt, client, monkeyp
     monkeypatch.setenv("SC_AI_SANDBOX_URL", "http://sandbox.invalid:8092")
     monkeypatch.setenv("SC_AI_SANDBOX_TOKEN", "sandbox-test-token")
     listed, _ = names()
-    assert set(listed) == (set(ai_agent.READONLY_TOOL_NAMES) - set(ai_agent.WEB_TOOL_NAMES)) | set(ai_tools.WRITE_TOOL_NAMES)
+    assert set(listed) == (set(ai_agent.READONLY_TOOL_NAMES) - set(ai_agent.WEB_TOOL_NAMES)) | set(ai_tools.WRITE_TOOL_NAMES) | set(ai_agent.C4_READ_TOOL_NAMES)
+    # C4 tools are only listed when both the runToken and live permissions allow them.
+    assert set(ai_agent.C4_TOOL_NAMES) <= set(listed)
     assert "execute" in listed
     assert set(ai_agent.HOST_TOOL_NAMES) <= set(listed)
     assert {"write_file", "edit_file"} <= set(listed)

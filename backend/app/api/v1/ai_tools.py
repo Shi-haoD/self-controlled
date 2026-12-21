@@ -28,7 +28,7 @@ from app.models.biz import BizAiTask, BizIssue, SysDictItem
 from app.models.host import ManagedHost
 from app.models.system import SystemMonitorSample, SystemMonitorSetting
 from app.models.user import User
-from app.services import ai_documents, ai_sandbox, ai_web_research, ai_workspace_files
+from app.services import ai_c4, ai_documents, ai_sandbox, ai_web_research, ai_workspace_files
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -400,10 +400,121 @@ TOOLS: List[Dict[str, Any]] = [
         ],
         "example": {"query": "人工智能 最新进展", "maxResults": 5},
     },
+    # ---- C4 长期记忆 / 只读委派 / 定时任务（动态权限白名单，不随 ai.chat.write 自动开放）
+    {
+        "name": "memory_search", "title": "检索长期记忆", "kind": "read",
+        "desc": "检索当前用户自己保存的长期记忆（仅本人可见），按关键词匹配标题（权重更高）、标签和内容，返回精简摘要。",
+        "args": [
+            {"name": "query", "type": "string", "required": True, "maxLength": 200, "maxChars": 200, "desc": "检索关键词（1–200 字）"},
+            {"name": "limit", "type": "integer", "required": False, "minimum": 1, "maximum": 10, "desc": "返回条数 1–10，默认 5"},
+        ],
+        "example": {"query": "用户的偏好", "limit": 5},
+    },
+    {
+        "name": "memory_get", "title": "读取长期记忆", "kind": "read",
+        "desc": "按 id 读取当前用户自己的某一条长期记忆全文；他人的记忆不可见。",
+        "args": [{"name": "id", "type": "integer", "required": True, "desc": "记忆 id"}],
+        "example": {"id": 1},
+    },
+    {
+        "name": "memory_save", "title": "保存长期记忆", "kind": "write", "write": True,
+        "desc": "为当前用户保存一条长期记忆（最多 200 条，内容≤4000 字，最多 5 个标签、每个≤24 字）；每次写入都必须经用户人工审批，可回滚（撤销即删除该条记忆）。title 省略时取内容开头。",
+        "maxArgumentBytes": 30000,
+        "args": [
+            {"name": "title", "type": "string", "required": False, "maxLength": 120, "maxChars": 120, "desc": "标题，最多 120 字；省略时取内容开头"},
+            {"name": "content", "type": "string", "required": True, "maxLength": 4000, "maxChars": 4000, "desc": "记忆正文，1–4000 字"},
+            {"name": "tags", "type": "array", "required": False, "maxItems": 5, "desc": "标签，最多 5 个，每个≤24 字",
+             "items": {"type": "string", "maxLength": 24}},
+        ],
+        "example": {"title": "用户偏好", "content": "用户偏好简洁的中文回答。", "tags": ["偏好"]},
+    },
+    {
+        "name": "agent_list", "title": "专家列表", "kind": "read",
+        "desc": "列出已启用的内置专家（code、name、tagline、description），用于 ask_agent 的 agent 参数；不返回专家内部指令。",
+        "args": [], "example": {},
+    },
+    {
+        "name": "ask_agent", "title": "咨询内置专家", "kind": "read",
+        "desc": "向已启用的内置专家做一次单轮只读咨询：以专家指令为 system，只携带本次 question 与可选 context，不含完整对话、没有工具循环，返回专家文本回答与 delegationId 审计编号。专家只能依据所给材料作答，不能调用工具或声称执行过操作；需要查证或操作数据时请使用其他工具。",
+        "maxArgumentBytes": 40000,
+        "args": [
+            {"name": "agent", "type": "string", "required": True, "maxLength": 80, "maxChars": 80, "desc": "专家 code（来自 agent_list）"},
+            {"name": "question", "type": "string", "required": True, "maxLength": 4000, "maxChars": 4000, "desc": "要向专家咨询的问题，1–4000 字"},
+            {"name": "context", "type": "string", "required": False, "maxLength": 4000, "maxChars": 4000, "desc": "可选补充材料，最多 4000 字"},
+        ],
+        "example": {"agent": "architect", "question": "请评审这个方案", "context": "方案要点……"},
+    },
+    {
+        "name": "task", "title": "委派只读子任务", "kind": "read",
+        "desc": "把一个独立子任务委派给一次性只读模型作答（单轮对话、无工具、不能循环调用 Agent，只能返回文本回答，不能读写文件/数据库/联网），并返回 delegationId 审计编号。适合独立分析或草稿；需要查证或改数据的任务请使用其他工具。",
+        "maxArgumentBytes": 40000,
+        "args": [
+            {"name": "description", "type": "string", "required": True, "maxLength": 4000, "maxChars": 4000, "desc": "子任务描述，1–4000 字"},
+            {"name": "context", "type": "string", "required": False, "maxLength": 4000, "maxChars": 4000, "desc": "可选补充材料，最多 4000 字"},
+        ],
+        "example": {"description": "列出三点风险", "context": "已知材料……"},
+    },
+    {
+        "name": "cronjob_list", "title": "定时任务列表", "kind": "read",
+        "desc": "列出当前用户自己的定时任务（含 scheduleType、config、enabled、notify、nextRunAt、skillId 等）。",
+        "args": [], "example": {},
+    },
+    {
+        "name": "cronjob_get", "title": "查看定时任务", "kind": "read",
+        "desc": "按 id 查看当前用户自己的定时任务详情与最近运行记录；他人任务不可见。",
+        "args": [{"name": "id", "type": "integer", "required": True, "desc": "定时任务 id"}],
+        "example": {"id": 1},
+    },
+    {
+        "name": "cronjob_create", "title": "创建定时任务", "kind": "write", "write": True,
+        "desc": "为当前用户创建定时任务（平台调度器会按 interval/daily/weekly 计划自动运行 Agent）。需用户人工审批，可回滚。安全默认：不传 enabled 时新任务为暂停(enabled=false)且不会自动运行；必须在用户明确确认后用 cronjob_update 设置 enabled=true 才会启用。intervalMinutes 5–1440；daily 需 time(HH:MM)；weekly 需 time 与 weekday(0–6，0=周一)。",
+        "maxArgumentBytes": 200000,
+        "args": [
+            {"name": "name", "type": "string", "required": True, "maxLength": 200, "maxChars": 200, "desc": "任务名称，1–200 字"},
+            {"name": "prompt", "type": "string", "required": True, "maxLength": 50000, "maxChars": 50000, "desc": "到点运行时发给 Agent 的提示词，1–50000 字"},
+            {"name": "scheduleType", "type": "string", "required": True, "enum": ["interval", "daily", "weekly"], "desc": "interval=每隔 N 分钟；daily=每天 HH:MM；weekly=每周 weekday 的 HH:MM"},
+            {"name": "intervalMinutes", "type": "integer", "required": False, "minimum": 5, "maximum": 1440, "desc": "interval 类型必填，5–1440 分钟"},
+            {"name": "time", "type": "string", "required": False, "maxLength": 5, "desc": "daily/weekly 类型必填，HH:MM（24 小时制）"},
+            {"name": "weekday", "type": "integer", "required": False, "minimum": 0, "maximum": 6, "desc": "weekly 类型必填，0=周一 … 6=周日"},
+            {"name": "enabled", "type": "boolean", "required": False, "desc": "是否启用；默认 false（暂停）。只有用户明确同意自动运行后才设为 true"},
+            {"name": "notify", "type": "boolean", "required": False, "desc": "运行后是否通知，默认 true"},
+            {"name": "skillId", "type": "integer", "required": False, "desc": "可选：绑定的可用技能 id（须为内置或自己拥有的已启用技能）"},
+        ],
+        "example": {"name": "每日晨报", "prompt": "总结昨日进展", "scheduleType": "daily", "time": "09:00"},
+    },
+    {
+        "name": "cronjob_update", "title": "修改定时任务", "kind": "write", "write": True,
+        "desc": "修改当前用户自己的定时任务（可只传要改的字段：name/prompt/scheduleType/intervalMinutes/time/weekday/enabled/notify/skillId）；需用户人工审批，可回滚。新任务默认暂停，需明确用户同意后传 enabled=true 才会启用；启用时重算 nextRunAt，暂停时清空。",
+        "maxArgumentBytes": 200000,
+        "args": [
+            {"name": "id", "type": "integer", "required": True, "desc": "定时任务 id"},
+            {"name": "name", "type": "string", "required": False, "maxLength": 200, "maxChars": 200, "desc": "任务名称"},
+            {"name": "prompt", "type": "string", "required": False, "maxLength": 50000, "maxChars": 50000, "desc": "提示词"},
+            {"name": "scheduleType", "type": "string", "required": False, "enum": ["interval", "daily", "weekly"], "desc": "调度类型"},
+            {"name": "intervalMinutes", "type": "integer", "required": False, "minimum": 5, "maximum": 1440, "desc": "interval 类型的间隔分钟"},
+            {"name": "time", "type": "string", "required": False, "maxLength": 5, "desc": "daily/weekly 类型的 HH:MM"},
+            {"name": "weekday", "type": "integer", "required": False, "minimum": 0, "maximum": 6, "desc": "weekly 类型的 weekday（0=周一）"},
+            {"name": "enabled", "type": "boolean", "required": False, "desc": "true 启用自动运行；false 暂停"},
+            {"name": "notify", "type": "boolean", "required": False, "desc": "是否通知"},
+            {"name": "skillId", "type": "integer", "required": False, "desc": "绑定的技能 id；0 或 null 表示解除"},
+        ],
+        "example": {"id": 1, "enabled": True},
+    },
+    {
+        "name": "cronjob_delete", "title": "删除定时任务", "kind": "write", "write": True,
+        "desc": "删除当前用户自己的定时任务及其运行记录；需用户人工审批，可回滚（回滚时重建任务与已记录的历史运行行）。",
+        "args": [{"name": "id", "type": "integer", "required": True, "desc": "要删除的定时任务 id"}],
+        "example": {"id": 1},
+    },
 ]
 
 TOOL_MAP = {t["name"]: t for t in TOOLS}
-WRITE_TOOL_NAMES = ("create_issue", "update_issue_status", "write_file", "edit_file", "execute")
+WRITE_TOOL_NAMES = (
+    "create_issue", "update_issue_status", "write_file", "edit_file", "execute",
+    "memory_save", "cronjob_create", "cronjob_update", "cronjob_delete",
+)
+# C4 读工具：按各自权限动态放行，不随 ai.chat.write 自动开放。
+C4_READ_TOOL_NAMES = ("memory_search", "memory_get", "agent_list", "ask_agent", "task", "cronjob_list", "cronjob_get")
 
 
 def _write_todos(db: Any, user: Any, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1036,6 +1147,17 @@ DISPATCH = {
     "kimi_search": lambda db, user, a: ai_web_research.search(db, user, "kimi", a),
     "yuanbao_search": lambda db, user, a: ai_web_research.search(db, user, "yuanbao", a),
     "searchfree_search": lambda db, user, a: ai_web_research.search(db, user, "searchfree", a),
+    "memory_search": lambda db, user, a: ai_c4.memory_search(db, user, a),
+    "memory_get": lambda db, user, a: ai_c4.memory_get(db, user, a),
+    "memory_save": lambda db, user, a: ai_c4.memory_save(db, user, a),
+    "agent_list": lambda db, user, a: ai_c4.agent_list(db, user, a),
+    "ask_agent": lambda db, user, a: ai_c4.ask_agent(db, user, a),
+    "task": lambda db, user, a: ai_c4.task(db, user, a),
+    "cronjob_list": lambda db, user, a: ai_c4.cronjob_list(db, user, a),
+    "cronjob_get": lambda db, user, a: ai_c4.cronjob_get(db, user, a),
+    "cronjob_create": lambda db, user, a: ai_c4.cronjob_create(db, user, a),
+    "cronjob_update": lambda db, user, a: ai_c4.cronjob_update(db, user, a),
+    "cronjob_delete": lambda db, user, a: ai_c4.cronjob_delete(db, user, a),
 }
 
 

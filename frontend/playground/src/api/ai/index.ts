@@ -207,6 +207,29 @@ export interface AiArtifactListResult {
   total: number;
 }
 
+/** 当前账号的长期记忆：AI 在用户批准后保存的偏好或事实，仅本人可见。 */
+export interface AiMemory {
+  id: number;
+  title: string;
+  content: string;
+  tags: string[];
+  source: string;
+  runId: number | null;
+  createTime: string;
+  updateTime: string;
+}
+
+export interface AiMemoryListResult {
+  items: AiMemory[];
+  total: number;
+}
+
+export interface AiMemoryListParams {
+  query?: string;
+  limit?: number;
+  offset?: number;
+}
+
 /** 当前用户私有 AI 工作区里的文件（相对路径，如 notes/a.md）。 */
 export interface AiWorkspaceFile {
   path: string;
@@ -313,6 +336,12 @@ export const aiApi = {
       responseReturn: 'body',
       responseType: 'blob',
     }),
+
+  // 长期记忆（仅当前账号；后端挂载在 /api/v1/ai 下）
+  listMemories: (params: AiMemoryListParams = {}) =>
+    requestClient.get<AiMemoryListResult>('/v1/ai/memories', { params }),
+  deleteMemory: (id: number) =>
+    requestClient.delete(`/v1/ai/memories/${id}`),
 
   // 用量
   usageSummary: (days = 30) =>

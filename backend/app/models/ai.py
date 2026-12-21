@@ -570,3 +570,40 @@ class AiWebProvider(Base):
     api_key = Column(Text, nullable=True)
     options = Column(_AI_JSON, default=dict)
     update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiMemory(Base):
+    """C4 长期记忆：按用户隔离，Agent 通过 memory_* 工具读写（写入需审批）。"""
+
+    __tablename__ = "ai_memory"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("sys_user.id"), nullable=False, index=True)
+    title = Column(String(120), nullable=False, default="")
+    content = Column(Text, nullable=False)
+    tags = Column(_AI_JSON, default=list)
+    source = Column(String(20), nullable=False, default="agent")
+    run_id = Column(Integer, nullable=True, index=True)
+    create_time = Column(DateTime, default=datetime.now)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiDelegation(Base):
+    """C4 委派审计：每次 task / ask_agent 一次性只读模型调用一条记录。"""
+
+    __tablename__ = "ai_delegation"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("sys_user.id"), nullable=False, index=True)
+    run_id = Column(Integer, nullable=True, index=True)
+    kind = Column(String(20), nullable=False, default="task")
+    target_expert_code = Column(String(80), nullable=True)
+    prompt = Column(Text, nullable=False, default="")
+    response = Column(Text, nullable=False, default="")
+    status = Column(String(20), nullable=False, default="success")
+    error = Column(Text, nullable=True)
+    model = Column(String(100), nullable=False, default="")
+    provider_id = Column(Integer, nullable=True)
+    duration_ms = Column(Integer, nullable=False, default=0)
+    usage = Column(_AI_JSON, default=dict)
+    create_time = Column(DateTime, default=datetime.now, index=True)

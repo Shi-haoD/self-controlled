@@ -9,6 +9,7 @@ import ArtifactsPanel from './ArtifactsPanel.vue';
 import EvalPanel from './EvalPanel.vue';
 import ExpertsPanel from './ExpertsPanel.vue';
 import KnowledgePanel from './KnowledgePanel.vue';
+import MemoryPanel from './MemoryPanel.vue';
 import RunsPanel from './RunsPanel.vue';
 import SchedulesPanel from './SchedulesPanel.vue';
 import SkillsPanel from './SkillsPanel.vue';
@@ -25,6 +26,7 @@ type AgentTab =
   | 'experts'
   | 'governance'
   | 'knowledge'
+  | 'memory'
   | 'runs'
   | 'skills'
   | 'teams'
@@ -38,6 +40,7 @@ const isAdmin = computed(() => {
 
 const allTabs: Array<{ key: AgentTab; label: string }> = [
   { key: 'runs', label: '运行记录' },
+  { key: 'memory', label: '记忆' },
   { key: 'eval', label: '评测集' },
   { key: 'skills', label: '技能' },
   { key: 'experts', label: '专家' },
@@ -125,6 +128,10 @@ function refreshCurrent() {
           v-if="activeTab === 'runs'"
           :key="'runs-' + refreshKey"
           @open-eval="selectTab('eval')"
+        />
+        <MemoryPanel
+          v-else-if="activeTab === 'memory'"
+          :key="'memory-' + refreshKey"
         />
         <EvalPanel v-else-if="activeTab === 'eval'" :key="'eval-' + refreshKey" />
         <SkillsPanel v-else-if="activeTab === 'skills'" :key="'skills-' + refreshKey" />

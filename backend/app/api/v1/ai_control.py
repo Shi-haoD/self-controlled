@@ -14,7 +14,7 @@ from app.models.ai import AiApproval, AiQuestion, AiWriteAction
 from app.models.biz import BizIssue
 from app.models.user import User
 from app.services.ai_agent import _dt_text, has_ai_permission, question_dict
-from app.services import ai_sandbox, ai_workspace_files
+from app.services import ai_c4, ai_sandbox, ai_workspace_files
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -212,12 +212,14 @@ def rollback_approval(
     action = db.query(AiWriteAction).filter(AiWriteAction.approval_id == approval.id).first()
     if not action or action.undone:
         return fail_response("写操作记录不存在或已回滚", 4000)
-    issue = (
-        db.query(BizIssue)
-        .with_for_update()
-        .filter(BizIssue.id == action.target_id)
-        .first()
-    )
+    issue = None
+    if action.tool_name in ("create_issue", "update_issue_status"):
+        issue = (
+            db.query(BizIssue)
+            .with_for_update()
+            .filter(BizIssue.id == action.target_id)
+            .first()
+        )
     now = datetime.now()
     if action.tool_name == "create_issue":
         if not issue:
@@ -250,6 +252,16 @@ def rollback_approval(
         # 代码已执行无法撤回；回滚只撤销它新保存的文件产物（配额账本保持只追加）。
         after = action.after_json if isinstance(action.after_json, dict) else {}
         ai_sandbox.discard_sandbox_artifacts(db, action.user_id, after.get("artifactId") or [])
+    elif action.tool_name in ai_c4.ROLLBACK_TOOL_NAMES:
+        # 长期记忆与定时任务回滚：ai_c4 只做带锁的归属/快照校验与 flush，提交留给本端点。
+        try:
+            conflict = ai_c4.rollback_write_action(db, action)
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            return _conflict("回滚失败，目标数据可能已被修改，请人工核对")
+        if conflict:
+            db.rollback()
+            return _conflict(str(conflict))
     else:
         return fail_response("不支持回滚该类型的写操作", 4000)
     action.undone = True

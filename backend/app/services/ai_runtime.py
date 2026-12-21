@@ -462,7 +462,12 @@ async def request_runtime_cancel(run_id: int) -> bool:
 
 
 def _filter_runtime_tool_names(allowed_names: List[str], allowed_tool_names: Optional[List[str]]) -> List[str]:
-    """运行级工具白名单：工作区、沙箱与联网工具始终保留已授权的名称。"""
+    """运行级工具白名单：工作区、沙箱、联网与 C4 能力工具始终保留已授权的名称。
+
+    allowed_names 已由 agent_tool_names 按 ai.chat.memory / delegate / schedule 动态门控；
+    这里只决定技能/专家的 allowed_tools 是否能把它们过滤掉，不会放大权限。
+    传统 Agent 流程仍按 allowed_tool_names 严格求交。
+    """
     blocked = set(ai_agent.GATED_TOOL_NAMES) | set(ai_agent.DISABLED_TOOL_NAMES)
     wanted = set(allowed_tool_names) if allowed_tool_names is not None else None
     return list(dict.fromkeys(
@@ -474,6 +479,7 @@ def _filter_runtime_tool_names(allowed_names: List[str], allowed_tool_names: Opt
             or n in ai_agent.WORKSPACE_TOOL_NAMES
             or n in ai_agent.SANDBOX_TOOL_NAMES
             or n in ai_agent.WEB_TOOL_NAMES
+            or n in ai_agent.C4_TOOL_NAMES
         )
     ))
 
