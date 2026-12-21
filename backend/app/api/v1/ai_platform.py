@@ -25,6 +25,7 @@ from app.models.ai import (
 from app.models.user import User
 from app.services import ai_agent, ai_octop_catalog
 from app.services import ai_scheduler
+from app.services import ai_runtime
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -1007,7 +1008,7 @@ async def run_eval_case(
         payload_obj["model"] = model
         provider_snapshot = ai_agent.snapshot_provider(provider)
 
-        async for event in ai_agent.run_agent_events(
+        async for event in ai_runtime.agent_runner_for(provider_snapshot)(
             user_id=current_user.id, conversation_id=conv_id,
             provider=provider_snapshot, model=model, messages=messages,
             params=ai_api._chat_params(payload_obj), user_content=prompt,
@@ -1467,7 +1468,7 @@ async def run_team(
                 run_id: Optional[int] = None
                 announced = False
                 try:
-                    async for event in ai_agent.run_agent_events(
+                    async for event in ai_runtime.agent_runner_for(provider_snapshot)(
                         user_id=user_id, conversation_id=conv_id,
                         provider=provider_snapshot, model=model, messages=mmessages,
                         params=params, user_content=(content if idx == 0 else ""),

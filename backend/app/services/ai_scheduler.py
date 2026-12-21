@@ -247,7 +247,7 @@ def _prepare_schedule(session_factory, schedule_id: int) -> Optional[Dict[str, A
 
 async def execute_schedule(session_factory, schedule_id: int) -> Optional[int]:
     """执行一次定时任务（调用方负责 claim / 权限检查）。返回 AiScheduleRun.id。"""
-    from app.services import ai_agent
+    from app.services import ai_agent, ai_runtime
 
     try:
         prepared = _prepare_schedule(session_factory, schedule_id)
@@ -265,7 +265,7 @@ async def execute_schedule(session_factory, schedule_id: int) -> Optional[int]:
     error_text = ""
     usage: Dict[str, Any] = {}
     try:
-        async for event in ai_agent.run_agent_events(
+        async for event in ai_runtime.agent_runner_for(prepared["provider_snapshot"])(
             user_id=prepared["user_id"],
             conversation_id=prepared["conversation_id"],
             provider=prepared["provider_snapshot"],

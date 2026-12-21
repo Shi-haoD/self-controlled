@@ -38,7 +38,7 @@ from app.models.host import ManagedHost
 from app.models.notification import SysMessage
 from app.models.system import SystemMonitorSample, SystemMonitorSetting
 from app.models.user import Role, User
-from app.services import ai_agent, ai_scheduler
+from app.services import ai_agent, ai_scheduler, ai_runtime
 
 
 ALL_TABLES = [
@@ -2320,3 +2320,181 @@ def test_workspace_upload_list_quota_and_owner_isolation(env, tmp_path, monkeypa
 
     # 上传后的文件可被服务层的 list_files 复用同名/内容摘要，无需记录路径以外数据。
     assert wf._sha(replacement) == overwritten["sha256"]
+
+
+def _install_fake_octop_runner(monkeypatch, calls, answers, tools=None):
+    """用真实 AiRun 生命周期模拟 octop runtime 事件，验证团队/评测/定时都走同一 runner。"""
+
+    async def fake_runtime_events(**kwargs):
+        index = len(calls)
+        assert index < len(answers)
+        calls.append(kwargs)
+        answer = answers[index]
+        run_id = ai_agent.claim_run(
+            user_id=kwargs["user_id"], conversation_id=kwargs["conversation_id"],
+            model=kwargs["model"], lease_token=kwargs.get("run_lease_token"),
+            engine="octop-harness", engine_version="1.0.15", trace_id="trace-dispatch-%d" % index,
+        )
+        yield {
+            "type": "run_start", "runId": run_id, "mode": "agent",
+            "conversationId": kwargs["conversation_id"], "engine": "octop-harness",
+            "engineVersion": "1.0.15", "traceId": "trace-dispatch-%d" % index,
+        }
+        tool_name = (tools or [None] * len(answers))[index]
+        if tool_name:
+            yield {"type": "tool_start", "stepId": index + 1, "name": tool_name, "title": "stub", "args": {}}
+        yield {"type": "delta", "delta": answer}
+        ai_agent._finalize_run(
+            run_id=run_id, conversation_id=kwargs["conversation_id"], user_id=kwargs["user_id"],
+            provider_id=kwargs["provider_id"], provider_name=kwargs["provider_name"], model=kwargs["model"],
+            user_content=kwargs.get("user_content") or "", assistant_content=answer,
+            usage={"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14},
+            latency_ms=1, status="success", error_msg=None, engine="octop-harness",
+            engine_version="1.0.15", trace_id="trace-dispatch-%d" % index,
+        )
+        yield {"type": "done", "done": True, "conversationId": kwargs["conversation_id"], "latencyMs": 1,
+               "usage": {"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14}}
+
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", fake_runtime_events)
+
+
+def _enable_octop_runner(monkeypatch):
+    monkeypatch.setenv("SC_AI_AGENT_ENGINE", "octop_harness")
+    monkeypatch.setenv("SC_AI_RUNTIME_TOKEN", "svc-secret")
+
+
+def test_runtime_runner_is_shared_by_team_lease_runs(env, monkeypatch):
+    env.use("full")
+    _enable_octop_runner(monkeypatch)
+    calls = []
+    _install_fake_octop_runner(monkeypatch, calls, ["成员一运行时答复", "成员二运行时答复"])
+    team = ok(env.post("/teams", json={
+        "name": "运行时团队", "members": [
+            {"name": "甲", "role": "分析", "allowedTools": ["list_issues"]},
+            {"name": "乙", "role": "整理", "allowedTools": ["list_issues"]},
+        ],
+    }))
+    with env.client.stream("POST", "/api/v1/ai/teams/%d/run" % team["id"], json={"content": "开始团队分析"}) as response:
+        assert response.status_code == 200
+        raw = "".join(response.iter_text())
+    events = [json.loads(line[5:].strip()) for line in raw.splitlines() if line.startswith("data:") and line[5:].strip()]
+    assert [e["type"] for e in events if e["type"] == "member_done"] == ["member_done", "member_done"]
+    assert [e["status"] for e in events if e["type"] == "member_done"] == ["success", "success"]
+    assert next(e for e in events if e["type"] == "team_done")["answer"] == "成员二运行时答复"
+    assert len(calls) == 2 and {c["provider"].protocol for c in calls} == {"openai"}
+    tokens = {c.get("run_lease_token") for c in calls}
+    assert len(tokens) == 1 and next(iter(tokens))
+    assert "成员一运行时答复" in calls[1]["extra_instructions"]
+    assert calls[1]["user_content"] == "" and calls[0]["user_content"] == "开始团队分析"
+    with env.Session() as db:
+        assert db.query(AiRunLease).count() == 0
+        runs = db.query(AiRun).order_by(AiRun.id.asc()).all()
+        assert [r.engine for r in runs] == ["octop-harness", "octop-harness"]
+        assert [r.status for r in runs] == ["success", "success"]
+
+
+def test_runtime_runner_is_shared_by_eval_and_scheduler(env, monkeypatch):
+    env.use("full")
+    _enable_octop_runner(monkeypatch)
+    case = ok(env.post("/eval/cases", json={
+        "name": "运行时评测", "prompt": "请查登录问题", "requiredTools": ["list_issues"],
+        "expectedContains": "runtime-eval-ok",
+    }))
+    calls = []
+    _install_fake_octop_runner(
+        monkeypatch, calls, ["runtime-eval-ok", "runtime-sched-ok"], tools=["list_issues", None],
+    )
+    attempt = ok(env.post("/eval/cases/%d/run" % case["id"], json={"model": "runtime-eval-model"}))
+    assert attempt["status"] == "success" and attempt["passed"] is True
+    assert attempt["detail"]["actualTools"] == ["list_issues"] and attempt["output"] == "runtime-eval-ok"
+    assert len(calls) == 1 and calls[0]["model"] == "runtime-eval-model"
+    with env.Session() as db:
+        run = db.get(AiRun, attempt["runId"])
+        assert run.engine == "octop-harness" and run.status == "success"
+
+    with env.Session() as db:
+        schedule = AiSchedule(
+            user_id=env.ids.full, name="运行时定时", prompt="请汇总进度",
+            provider_id=env.ids.provider, schedule_type="interval", config={"intervalMinutes": 5},
+            enabled=True, notify=True, next_run_at=datetime.now() - timedelta(minutes=1),
+        )
+        db.add(schedule)
+        db.commit()
+        sid = schedule.id
+    result_id = asyncio.run(ai_scheduler.execute_schedule(env.Session, sid))
+    assert result_id is not None and len(calls) == 2
+    assert calls[1]["allowed_tool_names"] and not (set(calls[1]["allowed_tool_names"]) & set(ai_tools.WRITE_TOOL_NAMES))
+    with env.Session() as db:
+        row = db.get(AiScheduleRun, result_id)
+        assert row.status == "success" and row.run_id is not None
+        run = db.get(AiRun, row.run_id)
+        assert run.engine == "octop-harness" and run.status == "success" and run.model == "test-model"
+        assert db.query(AiRun).count() == 2 and db.query(AiRunLease).count() == 0
+        assert "runtime-sched-ok" in (row.summary or "")
+
+def test_runtime_runner_failure_propagates_and_releases_team_and_scheduler(env, monkeypatch):
+    env.use("full")
+    _enable_octop_runner(monkeypatch)
+    calls = []
+
+    async def failing_runtime_events(**kwargs):
+        index = len(calls)
+        calls.append(kwargs)
+        run_id = ai_agent.claim_run(
+            user_id=kwargs["user_id"], conversation_id=kwargs["conversation_id"],
+            model=kwargs["model"], lease_token=kwargs.get("run_lease_token"),
+            engine="octop-harness", engine_version="1.0.15", trace_id="trace-fail-%d" % index,
+        )
+        yield {"type": "run_start", "runId": run_id, "mode": "agent",
+               "conversationId": kwargs["conversation_id"], "engine": "octop-harness",
+               "engineVersion": "1.0.15", "traceId": "trace-fail-%d" % index}
+        yield {"type": "error", "error": "runtime 模拟失败", "conversationId": kwargs["conversation_id"]}
+        ai_agent._finalize_run(
+            run_id=run_id, conversation_id=kwargs["conversation_id"], user_id=kwargs["user_id"],
+            provider_id=kwargs["provider_id"], provider_name=kwargs["provider_name"], model=kwargs["model"],
+            user_content=kwargs.get("user_content") or "", assistant_content="部分输出",
+            usage={}, latency_ms=1, status="error", error_msg="runtime 模拟失败",
+            engine="octop-harness", engine_version="1.0.15", trace_id="trace-fail-%d" % index,
+        )
+        yield {"type": "done", "done": True, "conversationId": kwargs["conversation_id"], "latencyMs": 1, "usage": {}}
+
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", failing_runtime_events)
+    team = ok(env.post("/teams", json={
+        "name": "运行时失败团队", "members": [
+            {"name": "甲", "role": "分析", "allowedTools": ["list_issues"]},
+            {"name": "乙", "role": "整理", "allowedTools": ["list_issues"]},
+        ],
+    }))
+    with env.client.stream("POST", "/api/v1/ai/teams/%d/run" % team["id"], json={"content": "开始团队分析"}) as response:
+        assert response.status_code == 200
+        raw = "".join(response.iter_text())
+    events = [json.loads(line[5:].strip()) for line in raw.splitlines() if line.startswith("data:") and line[5:].strip()]
+    assert [e["status"] for e in events if e["type"] == "member_done"] == ["error"]
+    team_done = next(e for e in events if e["type"] == "team_done")
+    assert team_done["status"] == "error" and "runtime 模拟失败" in team_done["error"]
+    assert len(calls) == 1
+
+    case = ok(env.post("/eval/cases", json={
+        "name": "运行时失败评测", "prompt": "检查失败状态", "requiredTools": ["list_issues"],
+    }))
+    attempt = ok(env.post("/eval/cases/%d/run" % case["id"], json={"model": "runtime-fail-model"}))
+    assert attempt["status"] == "error" and attempt["passed"] is False
+    assert "运行失败" in attempt["detail"]["reason"] and attempt["detail"]["status"] == "error"
+
+    with env.Session() as db:
+        schedule = AiSchedule(
+            user_id=env.ids.full, name="运行时失败定时", prompt="检查失败状态",
+            provider_id=env.ids.provider, schedule_type="interval", config={"intervalMinutes": 5},
+            enabled=True, notify=True, next_run_at=datetime.now() - timedelta(minutes=1),
+        )
+        db.add(schedule)
+        db.commit()
+        sid = schedule.id
+    result_id = asyncio.run(ai_scheduler.execute_schedule(env.Session, sid))
+    assert result_id is not None and len(calls) == 3
+    with env.Session() as db:
+        row = db.get(AiScheduleRun, result_id)
+        assert row.status == "error" and "runtime 模拟失败" in (row.error or "")
+        run = db.get(AiRun, row.run_id)
+        assert run.engine == "octop-harness" and run.status == "error"
+        assert db.query(AiRun).count() == 3 and db.query(AiRunLease).count() == 0

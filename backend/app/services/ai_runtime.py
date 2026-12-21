@@ -83,6 +83,13 @@ def choose_agent_engine(provider: Any) -> str:
     return "octop_harness"
 
 
+def agent_runner_for(provider: Any):
+    """返回当前 provider 应使用的 Agent 事件生成器（普通对话/团队/评测/定时共用）。"""
+    if choose_agent_engine(provider) == "octop_harness":
+        return run_runtime_agent_events
+    return ai_agent.run_agent_events
+
+
 # --------------------------------------------------------------------------
 # runToken：独立的短时 HS256 JWT
 # --------------------------------------------------------------------------

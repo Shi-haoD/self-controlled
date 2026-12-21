@@ -752,11 +752,7 @@ async def _agent_chat_stream(
     async def event_generator():
         started = time.time()
         # Phase B：只有这里按开关/协议选择 Agent 引擎；未启用时保持 legacy 原路径。
-        runner = (
-            ai_runtime.run_runtime_agent_events
-            if ai_runtime.choose_agent_engine(provider_snapshot) == "octop_harness"
-            else ai_agent.run_agent_events
-        )
+        runner = ai_runtime.agent_runner_for(provider_snapshot)
         try:
             async for event in runner(
                 user_id=user_id,

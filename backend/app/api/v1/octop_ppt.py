@@ -36,6 +36,7 @@ from app.core.deps import get_current_user
 
 from app.core.database import SessionLocal
 from app.core.perms import require_perm
+from app.models.ai import AiArtifact, AiConversation, AiDocumentUsage, AiProvider
 from app.models.biz import BizPptDoc, BizPptTemplate
 from app.models.user import User
 from app.utils.response import fail_response, success_response
@@ -485,12 +486,17 @@ def _progress(tid: str, note: str = "") -> None:
         el = int(time.time() - started)
         frames = int(t.get("frames") or 0)
         steps = t["steps"]
-        box = t.get("outbox") or ""
-        files = 0
-        if box and os.path.isdir(box):
-            files = len([x for x in os.listdir(box) if x.lower().endswith((".pptx", ".ppt"))])
         title = f"进度 · 已 {el // 60} 分 {el % 60:02d} 秒"
-        detail = f"收到 {frames} 帧 · outbox {files} 个文件" + (f" · {note}" if note else "")
+        if t.get("engine") == "octop-harness":
+            # 新引擎报告没有 Octop 的 WS 帧/outbox 目录，展示真实的流式字数。
+            chars = int(t.get("partialChars") or 0)
+            detail = f"octop-harness 运行中 · 已收到 {chars} 字" + (f" · {note}" if note else "")
+        else:
+            box = t.get("outbox") or ""
+            files = 0
+            if box and os.path.isdir(box):
+                files = len([x for x in os.listdir(box) if x.lower().endswith((".pptx", ".ppt"))])
+            detail = f"收到 {frames} 帧 · outbox {files} 个文件" + (f" · {note}" if note else "")
         if steps and steps[-1]["title"].startswith("进度"):
             steps[-1].update(title=title, at=time.strftime("%H:%M:%S"), detail=detail, status="ok")
         else:
@@ -1521,6 +1527,503 @@ async def _wait_text(outbox: str, timeout: int = 2700) -> Optional[str]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Phase D：Self octop-harness 文字报告运行时（仅 report；PPT 仍走旧 _run）
+# ---------------------------------------------------------------------------
+# 开关：SC_AI_REPORT_ENGINE 优先（legacy | octop_harness）；未设置时跟随
+# SC_AI_AGENT_ENGINE（ai_runtime.get_agent_engine_setting 的默认值是 legacy，
+# 所以未开启新引擎的部署行为不变）。一旦选择 octop_harness，绝不静默退回旧
+# Octop：缺运行时配置 / 服务商 / 归属都会显式失败（fail_response 或任务 error）。
+
+
+def _report_engine_setting() -> str:
+    raw = (os.getenv("SC_AI_REPORT_ENGINE") or "").strip().lower().replace("-", "_")
+    if raw:
+        return raw
+    try:
+        from app.services import ai_runtime
+
+        return ai_runtime.get_agent_engine_setting()
+    except Exception:  # noqa: BLE001
+        return "legacy"
+
+
+_REPORT_RUNTIME_PROMPT = (
+    "【Self octop-harness 报告运行约定（最高优先级）】\n"
+    "你运行在 self-controlled 的 octop-harness 工作区，不是旧 Octop 控制面。\n"
+    "1. 本轮没有 octop 的 inbox/outbox 目录；下面给出的《工作数据摘要》就是冻结提示词中 "
+    "inbox/data.md 的数据源，内容与用户确认的预览一致。\n"
+    "2. 请在最终回答里直接输出完整的 Markdown 报告正文：从标题开始，不要只给提纲或摘要，"
+    "不要用 Markdown 代码围栏包住整篇报告。系统会把最终回答当作 outbox/report.md "
+    "的交付内容保存，并按用户选择的格式渲染交付文件；不需要也不应该自行写文件。\n"
+    "3. 不要调用 write_file / edit_file / execute / send_file_to_user 等写入或执行类工具；"
+    "这些调用会进入人工审批，而报告任务不会自动批准。只读工具以运行时实际提供的清单为准。\n"
+    "4. 数字只能来自工作数据摘要或工具返回，不得编造。冻结提示词中凡要求写入 outbox 的内容，"
+    "一律以本条最终回答约定为准。\n"
+)
+
+
+def _resolve_report_runtime_plan(db: Any, model_ref: str) -> Dict[str, Any]:
+    """从 Self 的 ai_provider 表选出本次 run 的 OpenAI 兼容服务商（不访问旧 Octop）。"""
+    providers = (
+        db.query(AiProvider)
+        .filter(AiProvider.enabled == 1)
+        .order_by(AiProvider.id.asc())
+        .all()
+    )
+    if not providers:
+        raise ValueError("未配置可用的 AI 服务商（ai_provider），无法使用 octop-harness 生成报告")
+    ref = str(model_ref or "").strip()
+    prefix, _, suffix = ref.partition("/")
+    prefix, suffix = prefix.strip(), suffix.strip()
+    chosen = None
+    model = ""
+    if prefix:
+        for row in providers:
+            if str(row.name or "").strip().casefold() == prefix.casefold():
+                chosen = row
+                model = suffix or str(row.model or "").strip()
+                break
+    if chosen is None and ref:
+        for row in providers:
+            if str(row.model or "").strip() == ref:
+                chosen = row
+                model = ref
+                break
+    if chosen is None:
+        # 预览里的旧 Octop 模型引用在 Self 侧没有同名服务商：退到默认的 OpenAI 兼容服务商，
+        # 并在任务步骤里写明实际使用的服务商/模型（worker 中产生 warn 步骤）。
+        openai_rows = [r for r in providers if (str(r.protocol or "openai").strip().lower() or "openai") == "openai"]
+        if not openai_rows:
+            raise ValueError("没有 OpenAI 兼容协议的可用 AI 服务商，无法使用 octop-harness 生成报告")
+        chosen = next((r for r in openai_rows if int(r.is_default or 0) == 1), openai_rows[0])
+        model = str(chosen.model or "").strip()
+    protocol = str(chosen.protocol or "openai").strip().lower() or "openai"
+    if protocol != "openai":
+        raise ValueError(
+            f"服务商「{chosen.name}」使用 {protocol} 协议，octop-harness 报告仅支持 OpenAI 兼容协议；请更换服务商/模型"
+        )
+    if not model:
+        raise ValueError(f"服务商「{chosen.name}」没有可用模型")
+    return {
+        "providerId": int(chosen.id),
+        "providerName": str(chosen.name or ""),
+        "model": model[:100],
+        "requestedModel": ref,
+    }
+
+
+def _report_runtime_plan_from_env(model_ref: str) -> Dict[str, Any]:
+    """确认/直连接口用：检查运行时配置并解析 provider；失败抛 ValueError，不消费预览。"""
+    from app.services import ai_runtime
+
+    if not ai_runtime.runtime_configured():
+        raise ValueError("报告生成引擎为 octop-harness，但未配置 AI Runtime（缺少 SC_AI_RUNTIME_TOKEN）")
+    db = SessionLocal()
+    try:
+        return _resolve_report_runtime_plan(db, model_ref)
+    finally:
+        db.close()
+
+
+def _report_runtime_messages(prepared: Dict[str, Any]) -> List[Dict[str, str]]:
+    """system 里放运行约定 + 冻结数据摘要；user 里逐字保留用户确认过的预览 prompt。"""
+    prompt = str(prepared.get("prompt") or "")
+    data_md = str(prepared.get("dataMd") or "")
+    system = _REPORT_RUNTIME_PROMPT + "\n\n【工作数据摘要（冻结预览中的 inbox/data.md）】\n" + data_md
+    return [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+
+
+def _clean_report_runtime_markdown(text: str) -> str:
+    """模型偶尔把整篇回答包在 Markdown 围栏里；只剥掉包住全文的那一层。"""
+    fence = chr(96) * 3
+    value = (text or "").strip()
+    lines = value.splitlines()
+    if (
+        len(lines) >= 2
+        and lines[-1].strip() == fence
+        and lines[0].strip().lower() in (fence, fence + "markdown", fence + "md")
+    ):
+        value = "\n".join(lines[1:-1]).strip()
+    return value
+
+
+def _report_runtime_artifact_from_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """直连 /ppt/octop/report（没走 prepare）时构造等价 artifact；有预览则逐字使用预览。"""
+    prep = payload.get("_prepared")
+    if isinstance(prep, dict):
+        return prep
+    expert = str(payload.get("expertId") or DEFAULT_EXPERT)
+    fmt = str(payload.get("format") or "md").lower()
+    pkind = str(payload.get("reportKind") or "monthly")
+    extra = str(payload.get("extra") or "").strip()
+    period = str(payload.get("period") or "").strip()
+    try:
+        year = int(payload.get("year") or time.localtime().tm_year)
+    except (TypeError, ValueError):
+        year = time.localtime().tm_year
+    codes = _norm_codes(payload.get("datasets"), _PPT_DEFAULT_DATASETS)
+    db = SessionLocal()
+    try:
+        data_md = _build_digest(db, None, codes, year)
+    finally:
+        db.close()
+    prompt = _compose_report_prompt(
+        expert=expert, pkind=pkind, year=year, period=period, extra=extra, fmt=fmt
+    )
+    return {
+        "prompt": prompt,
+        "dataMd": data_md,
+        "template": None,
+        "meta": {"format": fmt, "title": payload.get("title") or "octop 生成报告"},
+    }
+
+
+def _save_report_runtime_artifact(
+    *, uid: int, conversation_id: int, run_id: Optional[int], title: str, fmt: str, data: bytes
+) -> Dict[str, Any]:
+    """最终交付登记为 Self 私有 AiArtifact + 配额账本（仅本人/管理员可下载）。"""
+    from app.services import ai_documents as _docs
+
+    if not data:
+        raise ValueError("报告交付文件为空")
+    if len(data) > _docs.MAX_ARTIFACT_BYTES:
+        raise ValueError(f"报告文件过大（{len(data)} 字节），单产物不能超过 5 MiB")
+    safe_title = (str(title or "").strip() or "AI 报告")[:120]
+    filename = _docs.sanitize_filename(safe_title, fmt)
+    mime = _docs.MIME_TYPES.get(fmt) or "application/octet-stream"
+    digest = hashlib.sha256(data).hexdigest()
+    db = SessionLocal()
+    try:
+        art = AiArtifact(
+            user_id=int(uid),
+            conversation_id=int(conversation_id) or None,
+            run_id=run_id,
+            title=safe_title,
+            filename=filename,
+            format=fmt,
+            mime_type=mime,
+            size_bytes=len(data),
+            sha256=digest,
+            content=data,
+        )
+        db.add(art)
+        db.flush()
+        art_id = int(art.id)
+        db.add(
+            AiDocumentUsage(
+                user_id=int(uid),
+                conversation_id=int(conversation_id) or None,
+                run_id=run_id,
+                artifact_id=art_id,
+                size_bytes=len(data),
+            )
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+    return {
+        "id": art_id,
+        "artifactId": art_id,
+        "title": safe_title,
+        "filename": filename,
+        "format": fmt,
+        "mimeType": mime,
+        "sizeBytes": len(data),
+        "sha256": digest,
+        "runId": run_id,
+        "conversationId": int(conversation_id),
+        "downloadUrl": _docs.artifact_download_url(art_id),
+    }
+
+
+async def _drive_report_runtime(tid: str, payload: Dict[str, Any]) -> None:
+    """一次 octop-harness 文字报告 run：冻结 prompt → 事件流 → 渲染/归档 → 任务收尾。"""
+    t = TASKS.get(tid)
+    if t is None:
+        return
+    try:
+        t["start"] = time.time()
+        prepared = _report_runtime_artifact_from_payload(payload)
+        prompt = str(prepared.get("prompt") or "")
+        meta = prepared.get("meta") or {}
+        if not prompt.strip():
+            raise ValueError("报告提示词为空，请重新生成预览")
+        title = str(t.get("title") or meta.get("title") or "AI 报告").strip() or "AI 报告"
+        fmt = str(t.get("format") or meta.get("format") or payload.get("format") or "md").strip().lower()
+        if fmt not in ("md", "docx", "pdf"):
+            raise ValueError(f"文字报告仅支持 md / docx / pdf，收到 {fmt!r}")
+        try:
+            uid = int(payload.get("userId") or t.get("userId") or 0)
+        except (TypeError, ValueError):
+            uid = 0
+        if uid <= 0:
+            raise ValueError("报告任务缺少登录用户归属，无法启动 octop-harness 运行")
+        plan = payload.get("_runtime") if isinstance(payload.get("_runtime"), dict) else None
+        if plan is None:
+            plan = _report_runtime_plan_from_env(str(payload.get("model") or meta.get("model") or ""))
+        db = SessionLocal()
+        try:
+            provider_row = db.get(AiProvider, int(plan.get("providerId") or 0))
+            if provider_row is None or int(provider_row.enabled or 0) != 1:
+                raise ValueError("所选 AI 服务商不存在或已停用，请重新生成报告预览")
+            from app.services import ai_agent as _ai_agent
+
+            snapshot = _ai_agent.snapshot_provider(provider_row)
+            model = str(plan.get("model") or provider_row.model or "").strip()
+            if not model:
+                raise ValueError("所选 AI 服务商没有可用模型")
+            conv = AiConversation(
+                user_id=uid,
+                provider_id=int(provider_row.id),
+                model=model[:100],
+                title=("AI 报告：" + title)[:200],
+            )
+            db.add(conv)
+            db.commit()
+            db.refresh(conv)
+            conv_id = int(conv.id)
+            provider_id = int(provider_row.id)
+            provider_name = str(provider_row.name or "")
+        finally:
+            db.close()
+
+        t["engine"] = "octop-harness"
+        t["providerId"] = provider_id
+        t["providerName"] = provider_name
+        t["model"] = model
+        t["conversationId"] = conv_id
+        t["userId"] = uid
+        _step(
+            tid,
+            "连接 Self AI Runtime",
+            "run",
+            f"octop-harness · 服务商 {provider_name} · 模型 {model}",
+        )
+        # 模型长时间思考/审批可能没有 delta；独立心跳 ticker 每 20s 刷新，避免被 GET task 误判 stale。
+        _start_ticker(tid)
+        requested = str(plan.get("requestedModel") or "")
+        if requested and requested not in (model, f"{provider_name}/{model}"):
+            _step(
+                tid,
+                "模型选择说明",
+                "warn",
+                f"预览模型 {requested} 未匹配到 Self 服务商，已使用 {provider_name} / {model}",
+            )
+
+        from app.services import ai_runtime
+
+        messages = _report_runtime_messages(prepared)
+        parts: List[str] = []
+        error_text = ""
+        got_done = False
+        run_id: Optional[int] = None
+        engine_version = ""
+        usage: Dict[str, Any] = {}
+        last_touch = time.time()
+        started = time.time()
+        async for ev in ai_runtime.run_runtime_agent_events(
+            user_id=uid,
+            conversation_id=conv_id,
+            provider=snapshot,
+            model=model,
+            messages=messages,
+            params={},
+            user_content=prompt,
+            provider_id=provider_id,
+            provider_name=provider_name,
+            started=started,
+            allowed_tool_names=None,
+        ):
+            if not isinstance(ev, dict):
+                continue
+            etype = str(ev.get("type") or "")
+            if etype == "run_start":
+                raw_run_id = ev.get("runId")
+                if isinstance(raw_run_id, int):
+                    run_id = raw_run_id
+                trace_id = str(ev.get("traceId") or "")
+                engine_version = str(ev.get("engineVersion") or "")
+                t["runId"] = run_id
+                t["traceId"] = trace_id
+                t["engineVersion"] = engine_version
+                _step(
+                    tid,
+                    "self octop-harness 已启动",
+                    "ok",
+                    f"run #{run_id} · {engine_version or 'unknown'} · trace {trace_id[:12]}",
+                )
+            elif etype == "delta":
+                piece = ev.get("delta")
+                if isinstance(piece, str) and piece:
+                    parts.append(piece)
+                # 流式输出期间也要持续刷新心跳，否则 GET task 的 4 分钟 stale 判定会误杀
+                t["partialChars"] = sum(len(p) for p in parts)
+                if time.time() - last_touch >= 2:
+                    _save_task(tid)
+                    last_touch = time.time()
+            elif etype == "tool_start":
+                name = str(ev.get("name") or "tool")
+                _step(tid, "工具 · " + str(ev.get("title") or name)[:80], "run", name[:120])
+            elif etype == "tool_result":
+                ok = bool(ev.get("ok"))
+                res = str(ev.get("result") or "").replace("\n", " ")[:160]
+                _step(tid, "工具完成", "ok" if ok else "fail", (("ok " if ok else "失败 ") + res).strip())
+            elif etype == "approval_required":
+                t["pendingApprovalId"] = ev.get("approvalId")
+                _step(
+                    tid,
+                    "等待人工审批",
+                    "warn",
+                    f"Agent 请求调用 {str(ev.get('name') or '写入类工具')}；报告任务不会自动批准，"
+                    "请在 AI 助手中处理或等待审批超时",
+                )
+            elif etype == "approval_resolved":
+                _step(tid, "人工审批已处理", "ok", f"approval #{ev.get('approvalId')} · {ev.get('status')}")
+                t.pop("pendingApprovalId", None)
+            elif etype == "question_required":
+                _step(
+                    tid,
+                    "等待用户回答",
+                    "warn",
+                    "Agent 向用户提问；报告任务无人值守，不会自动回答，请等待超时或重新生成",
+                )
+            elif etype == "question_resolved":
+                _step(tid, "用户已回答", "ok", f"question #{ev.get('questionId')} · {ev.get('status')}")
+            elif etype == "error":
+                error_text = str(ev.get("error") or "AI Runtime 执行失败")
+            elif etype == "done":
+                got_done = True
+                raw_usage = ev.get("usage")
+                if isinstance(raw_usage, dict):
+                    usage = raw_usage
+                t["usage"] = usage
+                if ev.get("latencyMs") is not None:
+                    t["latencyMs"] = ev.get("latencyMs")
+
+        if error_text:
+            raise RuntimeError(error_text)
+        if not got_done:
+            raise RuntimeError("AI Runtime 流意外结束，未返回 done 事件")
+        markdown = _clean_report_runtime_markdown("".join(parts))
+        if not markdown:
+            raise RuntimeError("AI Runtime 没有返回报告正文")
+
+        file_info: Optional[Dict[str, Any]] = None
+        artifact_bytes = markdown.encode("utf-8")
+        if fmt in ("docx", "pdf"):
+            try:
+                rendered = render_fallback_file(
+                    fmt, title, markdown, template=str(payload.get("template") or "simple"), images=None
+                )
+                if not rendered:
+                    raise ValueError("渲染结果为空")
+                file_info = save_report_file(tid, rendered, fmt)
+                artifact_bytes = rendered
+                _step(tid, "生成交付文件", "ok", f"{fmt.upper()} · {max(1, len(rendered) // 1024)} KB")
+            except Exception as exc:  # noqa: BLE001
+                file_info = None
+                artifact_bytes = markdown.encode("utf-8")
+                _step(tid, "生成交付文件", "warn", f"{type(exc).__name__}: {str(exc)[:160]}，保留 Markdown")
+
+        artifact_fmt = fmt if file_info else "md"
+        artifact_public: Optional[Dict[str, Any]] = None
+        artifact_id: Optional[int] = None
+        artifact_url = ""
+        try:
+            artifact_public = _save_report_runtime_artifact(
+                uid=uid,
+                conversation_id=conv_id,
+                run_id=run_id,
+                title=title,
+                fmt=artifact_fmt,
+                data=artifact_bytes,
+            )
+            artifact_id = int(artifact_public["id"])
+            artifact_url = str(artifact_public["downloadUrl"])
+            _step(tid, "归档交付物", "ok", f"文档产物 #{artifact_id} · {len(artifact_bytes)} 字节")
+        except Exception as exc:  # noqa: BLE001
+            _step(tid, "归档交付物", "warn", f"{type(exc).__name__}: {str(exc)[:160]}")
+
+        doc_id: Optional[int] = None
+        db = None
+        try:
+            db = SessionLocal()
+            doc = BizPptDoc(
+                name=title[:180],
+                doc_type=(fmt if file_info and fmt in ("docx", "pdf") else "md"),
+                content=markdown,
+                file_url=(file_info or {}).get("fileUrl"),
+                source="octop",
+                task_id=tid,
+                username=str(payload.get("username") or ""),
+            )
+            db.add(doc)
+            db.commit()
+            doc_id = int(doc.id)
+            _step(tid, "保存到我的文档", "ok", f"#{doc_id} · {len(markdown)} 字")
+        except Exception as exc:  # noqa: BLE001
+            try:
+                if db is not None:
+                    db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            _step(tid, "保存到我的文档", "warn", f"{type(exc).__name__}: {str(exc)[:160]}")
+        finally:
+            try:
+                if db is not None:
+                    db.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+        file_name = safe_file_name(title, fmt) if file_info else ""
+        t["format"] = fmt
+        t["fileName"] = file_name
+        t["filePath"] = (file_info or {}).get("filePath", "")
+        t["downloadUrl"] = (file_info or {}).get("downloadUrl", "")
+        t["docId"] = doc_id
+        t["artifactId"] = artifact_id
+        t["artifactDownloadUrl"] = artifact_url
+        t["output"] = {
+            "markdown": markdown,
+            "docId": doc_id,
+            "format": fmt,
+            "fileName": file_name,
+            "downloadUrl": (file_info or {}).get("downloadUrl", ""),
+            "fileUrl": (file_info or {}).get("fileUrl", ""),
+            "artifactId": artifact_id,
+            "artifactDownloadUrl": artifact_url,
+            "engine": "octop-harness",
+        }
+        t["engine"] = "octop-harness"
+        t["runId"] = run_id
+        if artifact_public:
+            t["artifact"] = artifact_public
+        _step(
+            tid,
+            "完成",
+            "ok",
+            f"{len(markdown)} 字" + (" · 文件已生成" if file_info else "") + (" · 已归档" if artifact_id else ""),
+        )
+        _finish(tid, ok=True)
+    except Exception as exc:  # noqa: BLE001
+        # 任何 runtime / 数据库 / 渲染失败都要显式落到任务 error（前端可见）
+        _step(tid, "报告生成失败", "fail", f"{type(exc).__name__}: {str(exc)[:200]}")
+        _finish(tid, ok=False, error=f"{type(exc).__name__}: {exc}"[:300])
+
+
+def _run_report_runtime(tid: str, payload: Dict[str, Any]) -> None:
+    """后台线程入口：跑一次 asyncio 的 octop-harness 报告 run。"""
+    try:
+        asyncio.run(_drive_report_runtime(tid, payload))
+    except Exception as exc:  # noqa: BLE001
+        _step(tid, "报告生成失败", "fail", f"{type(exc).__name__}: {str(exc)[:200]}")
+        _finish(tid, ok=False, error=f"{type(exc).__name__}: {exc}"[:300])
+
+
 def _run_report(tid: str, body: Dict[str, Any]) -> None:
     """octop 专家写文字报告（Markdown），与 PPT 走同一套 inbox/outbox 机制"""
     t = TASKS[tid]
@@ -2050,6 +2553,15 @@ async def octop_confirm(body: Dict[str, Any] = Body(default_factory=dict), user=
         if float(entry.get("expiresAt") or 0) <= now:
             _PREVIEWS.pop(pid, None)
             return fail_response(message="提示词预览已过期或不存在，请重新点「生成报告」", code=4004)
+        runtime_plan: Optional[Dict[str, Any]] = None
+        if entry["kind"] == "report" and _report_engine_setting() == "octop_harness":
+            _rt_meta = (entry.get("artifact") or {}).get("meta") or {}
+            _rt_model = str((entry.get("payload") or {}).get("model") or _rt_meta.get("model") or "")
+            try:
+                runtime_plan = _report_runtime_plan_from_env(_rt_model)
+            except ValueError as exc:
+                # 配置/服务商问题不能静默退回旧引擎，也不能消费一次性预览
+                return fail_response(message=str(exc)[:200], code=4003)
         entry["used"] = True
         entry["usedAt"] = now
         artifact = entry["artifact"]
@@ -2060,7 +2572,7 @@ async def octop_confirm(body: Dict[str, Any] = Body(default_factory=dict), user=
         payload["userId"] = uid
         tid = uuid.uuid4().hex[:12]
         if entry["kind"] == "report":
-            TASKS[tid] = {
+            report_task = {
                 "id": tid,
                 "status": "running",
                 "steps": [],
@@ -2080,7 +2592,23 @@ async def octop_confirm(body: Dict[str, Any] = Body(default_factory=dict), user=
                 "prompt": artifact.get("prompt") or "",
                 "finished": False,
             }
-            worker = _run_report
+            if runtime_plan is not None:
+                report_task.update(
+                    {
+                        "engine": "octop-harness",
+                        "providerId": runtime_plan["providerId"],
+                        "providerName": runtime_plan["providerName"],
+                        "model": runtime_plan["model"],
+                        "requestedModel": runtime_plan.get("requestedModel") or "",
+                        "runId": None,
+                        "conversationId": None,
+                    }
+                )
+                payload["_runtime"] = runtime_plan
+                worker = _run_report_runtime
+            else:
+                worker = _run_report
+            TASKS[tid] = report_task
         else:
             TASKS[tid] = {
                 "id": tid,
@@ -2109,6 +2637,49 @@ async def octop_confirm(body: Dict[str, Any] = Body(default_factory=dict), user=
 
 @router.post("/ppt/octop/report", summary="用 octop 专家写文字报告", dependencies=[Depends(require_perm("report.ai.view"))])
 async def octop_report(body: Dict[str, Any] = Body(default_factory=dict), user=Depends(get_current_user)):
+    if _report_engine_setting() == "octop_harness":
+        payload = dict(body)
+        uid = _preview_owner_id(user)
+        uname = str(getattr(user, "username", "") or "")
+        if uid <= 0:
+            return fail_response(message="无法确定当前登录用户，不能启动报告生成", code=4001)
+        try:
+            runtime_plan = _report_runtime_plan_from_env(str(payload.get("model") or ""))
+        except ValueError as exc:
+            return fail_response(message=str(exc)[:200], code=4003)
+        now = time.time()
+        tid = hashlib.md5(f"{now}{payload.get('title','')}".encode()).hexdigest()[:12]
+        TASKS[tid] = {
+            "id": tid,
+            "status": "running",
+            "steps": [],
+            "output": None,
+            "error": None,
+            "start": now,
+            "updated": now,
+            "heartbeatAt": now,
+            "createdAt": int(now),
+            "title": payload.get("title") or "octop 生成报告",
+            "kind": "report",
+            "format": str(payload.get("format") or "md").strip().lower() or "md",
+            "expertId": payload.get("expertId") or DEFAULT_EXPERT,
+            "engine": "octop-harness",
+            "providerId": runtime_plan["providerId"],
+            "providerName": runtime_plan["providerName"],
+            "model": runtime_plan["model"],
+            "requestedModel": runtime_plan.get("requestedModel") or "",
+            "runId": None,
+            "conversationId": None,
+            "username": uname,
+            "userId": uid,
+            "finished": False,
+        }
+        # 数据归属以登录用户为准，客户端传的 username/userId 一律忽略
+        payload["username"] = uname
+        payload["userId"] = uid
+        payload["_runtime"] = runtime_plan
+        threading.Thread(target=_run_report_runtime, args=(tid, payload), daemon=True).start()
+        return success_response({"taskId": tid, "id": tid})
     tid = hashlib.md5(f"{time.time()}{body.get('title','')}".encode()).hexdigest()[:12]
     TASKS[tid] = {
         "id": tid,
