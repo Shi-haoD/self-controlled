@@ -246,6 +246,37 @@ def render_document(fmt: str, title: str, content: str) -> bytes:
     raise ValueError("不支持的文档格式：%s（仅支持 docx/xlsx/pptx/pdf/md）" % (fmt or ""))
 
 
+def enforce_document_quota(db: Session, *, user_id: int, run_id: Optional[int], adding_bytes: int) -> None:
+    """校验与 generate_document 共用的 AiDocumentUsage 账本（按 run / 24h / 字节）。"""
+    now = datetime.now()
+    cutoff = now - timedelta(hours=24)
+    if run_id is not None:
+        run_count = (
+            db.query(AiDocumentUsage.id)
+            .filter(AiDocumentUsage.run_id == run_id, AiDocumentUsage.user_id == int(user_id))
+            .count()
+        )
+        if run_count >= MAX_DOCS_PER_RUN:
+            raise ValueError("本轮最多生成 %d 个文档，已达到上限" % MAX_DOCS_PER_RUN)
+    day_count = (
+        db.query(AiDocumentUsage.id)
+        .filter(AiDocumentUsage.user_id == int(user_id), AiDocumentUsage.create_time >= cutoff)
+        .count()
+    )
+    if day_count >= MAX_DOCS_PER_USER_24H:
+        raise ValueError("近 24 小时最多生成 %d 个文档，已达到上限" % MAX_DOCS_PER_USER_24H)
+    used_bytes = int(
+        db.query(func.coalesce(func.sum(AiDocumentUsage.size_bytes), 0))
+        .filter(AiDocumentUsage.user_id == int(user_id), AiDocumentUsage.create_time >= cutoff)
+        .scalar()
+        or 0
+    )
+    if used_bytes >= MAX_USER_BYTES_24H:
+        raise ValueError("近 24 小时文档产出总大小不能超过 20 MiB")
+    if used_bytes + int(adding_bytes) > MAX_USER_BYTES_24H:
+        raise ValueError("近 24 小时文档产出总大小不能超过 20 MiB")
+
+
 def generate_document(db: Session, user: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     """generate_document 工具实现。返回元数据，不返回二进制。"""
     ctx = current_run_context()

@@ -6,17 +6,18 @@ ai_runtime.run_runtime_agent_events + SQLite 验证 frozen prompt、owner 绑定
 """
 import asyncio
 import time
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app.api.v1 import octop_ppt as octop
+from app.api.v1 import ai_tools, octop_ppt as octop
 from app.models.ai import AiArtifact, AiConversation, AiDocumentUsage, AiProvider
 from app.models.base import Base
 from app.models.biz import BizPptDoc
-from app.services import ai_runtime
+from app.services import ai_documents, ai_runtime
 
 USER = SimpleNamespace(id=101, username="alice")
 OTHER = SimpleNamespace(id=202, username="bob")
@@ -275,6 +276,17 @@ def test_confirm_uses_octop_harness_frozen_prompt_and_success_artifacts(env, mon
     assert "不要调用 write_file" in system
     assert call["user_content"] == preview["prompt"]
 
+    excluded = set(call["excluded_tool_names"])
+    assert set(ai_tools.WRITE_TOOL_NAMES) <= excluded
+    assert "ask_user_question" in excluded
+    # The runtime filter must actually drop a write/interactive tool rather than
+    # relying on the report prompt to say "do not call write_file".
+    assert ai_runtime._filter_runtime_tool_names(
+        ["read_file", "write_file", "ask_user_question"],
+        None,
+        excluded_tool_names=call["excluded_tool_names"],
+    ) == ["read_file"]
+
     with env.Session() as db:
         conv = db.query(AiConversation).one()
         assert conv.user_id == 101 and conv.provider_id == env.provider_id and conv.model == "report-model"
@@ -478,3 +490,93 @@ def test_runtime_progress_reports_stream_chars_and_refreshes_heartbeat(env):
     assert step["title"].startswith("进度")
     assert "已收到 321 字" in step["detail"]
     assert "outbox" not in step["detail"] and "帧" not in step["detail"]
+def test_report_task_routes_filter_by_owner(env, monkeypatch):
+    tasks = {
+        "own-task": {
+            "id": "own-task",
+            "userId": 101,
+            "username": "alice",
+            "status": "done",
+            "title": "我的报告",
+            "steps": [],
+            "output": {"markdown": "MINE"},
+            "prompt": "MINE prompt",
+        },
+        "other-task": {
+            "id": "other-task",
+            "userId": 202,
+            "username": "bob",
+            "status": "done",
+            "title": "别人机密",
+            "steps": [],
+            "output": {"markdown": "OTHER SECRET"},
+            "prompt": "OTHER SECRET PROMPT",
+        },
+        "legacy-own": {
+            "id": "legacy-own",
+            "username": "alice",
+            "status": "done",
+            "title": "旧任务",
+            "steps": [],
+        },
+        "unowned": {"id": "unowned", "status": "done", "title": "无主任务", "steps": []},
+    }
+    octop.TASKS.update(tasks)
+    for tid in tasks:
+        octop._save_task(tid)
+    with env.Session() as db:
+        mine = asyncio.run(octop.octop_tasks(limit=50, db=db, user=USER))
+        assert mine["code"] == 0
+        ids = [i["id"] for i in mine["data"]]
+        assert "own-task" in ids and "legacy-own" in ids
+        assert "other-task" not in ids and "unowned" not in ids
+        # limit 要在 owner 过滤之后生效，不能被别人的任务占满。
+        limited = asyncio.run(octop.octop_tasks(limit=1, db=db, user=USER))
+        assert len(limited["data"]) == 1 and limited["data"][0]["id"] in {"own-task", "legacy-own"}
+        # 另一用户能看到自己的任务，不能读 alice 的详情。
+        theirs = asyncio.run(octop.octop_tasks(limit=50, db=db, user=OTHER))
+        assert [i["id"] for i in theirs["data"]] == ["other-task"]
+        denied = asyncio.run(octop.octop_task("own-task", db=db, user=OTHER))
+        assert denied["code"] == 4004 and "MINE" not in str(denied)
+        allowed = asyncio.run(octop.octop_task("own-task", db=db, user=USER))
+        assert allowed["code"] == 0 and allowed["data"]["id"] == "own-task"
+        assert allowed["data"]["output"]["markdown"] == "MINE"
+        assert asyncio.run(octop.octop_task("missing", db=db, user=USER))["code"] == 4004
+
+
+def test_report_runtime_artifact_uses_document_quota_ledger(env):
+    now = datetime.now()
+    with env.Session() as db:
+        for _ in range(ai_documents.MAX_DOCS_PER_USER_24H):
+            db.add(AiDocumentUsage(user_id=101, size_bytes=1, create_time=now))
+        db.commit()
+    with pytest.raises(ValueError, match="近 24 小时最多生成 40 个文档"):
+        octop._save_report_runtime_artifact(
+            uid=101, conversation_id=999, run_id=1, title="超额报告", fmt="md", data=b"report"
+        )
+    with env.Session() as db:
+        assert db.query(AiArtifact).count() == 0
+        assert db.query(AiDocumentUsage).count() == 40
+
+    # 24h 字节额度同样生效；其他用户的账本不能替当前用户背锅。
+    with env.Session() as db:
+        db.query(AiDocumentUsage).delete()
+        db.add(
+            AiDocumentUsage(
+                user_id=202,
+                size_bytes=ai_documents.MAX_USER_BYTES_24H,
+                create_time=now,
+            )
+        )
+        db.add(
+            AiDocumentUsage(
+                user_id=101,
+                size_bytes=ai_documents.MAX_USER_BYTES_24H,
+                create_time=now,
+            )
+        )
+        db.commit()
+    with pytest.raises(ValueError, match="总大小不能超过 20 MiB"):
+        octop._save_report_runtime_artifact(
+            uid=101, conversation_id=999, run_id=1, title="超额报告", fmt="md", data=b"report"
+        )

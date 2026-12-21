@@ -468,7 +468,12 @@ async def request_runtime_cancel(run_id: int) -> bool:
         return False
 
 
-def _filter_runtime_tool_names(allowed_names: List[str], allowed_tool_names: Optional[List[str]]) -> List[str]:
+def _filter_runtime_tool_names(
+    allowed_names: List[str],
+    allowed_tool_names: Optional[List[str]],
+    *,
+    excluded_tool_names: Optional[List[str]] = None,
+) -> List[str]:
     """运行级工具白名单：工作区、沙箱、联网与 C4 能力工具始终保留已授权的名称。
 
     allowed_names 已由 agent_tool_names 按 ai.chat.memory / delegate / schedule 动态门控；
@@ -477,7 +482,7 @@ def _filter_runtime_tool_names(allowed_names: List[str], allowed_tool_names: Opt
     """
     blocked = set(ai_agent.GATED_TOOL_NAMES) | set(ai_agent.DISABLED_TOOL_NAMES)
     wanted = set(allowed_tool_names) if allowed_tool_names is not None else None
-    return list(dict.fromkeys(
+    filtered = list(dict.fromkeys(
         n for n in allowed_names
         if n not in blocked
         and (
@@ -489,6 +494,10 @@ def _filter_runtime_tool_names(allowed_names: List[str], allowed_tool_names: Opt
             or n in ai_agent.C4_TOOL_NAMES
         )
     ))
+    if excluded_tool_names:
+        excluded = set(excluded_tool_names)
+        filtered = [n for n in filtered if n not in excluded]
+    return filtered
 
 
 async def run_runtime_agent_events(
@@ -510,6 +519,7 @@ async def run_runtime_agent_events(
     run_lease_token: Optional[str] = None,
     expert_meta: Optional[Dict[str, Any]] = None,
     expert_hash: str = "",
+    excluded_tool_names: Optional[List[str]] = None,
 ) -> AsyncIterator[Dict[str, Any]]:
     """octop-harness 引擎的一次 Agent run；事件契约与 ai_agent.run_agent_events 一致。"""
     started_at = time.time() if started is None else started
@@ -599,7 +609,9 @@ async def run_runtime_agent_events(
             allowed_names = ai_agent.agent_tool_names(db, user_row) if user_row is not None else []
         finally:
             db.close()
-        allowed_names = _filter_runtime_tool_names(allowed_names, allowed_tool_names)
+        allowed_names = _filter_runtime_tool_names(
+            allowed_names, allowed_tool_names, excluded_tool_names=excluded_tool_names
+        )
 
         try:
             ctx_db = SessionLocal()

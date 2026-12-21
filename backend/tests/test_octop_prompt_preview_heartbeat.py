@@ -334,6 +334,8 @@ def test_progress_and_heartbeat_refresh_persisted_heartbeat_avoid_false_stale(mo
     old = time.time() - 500
     t = {
         "id": tid,
+        "userId": USER.id,
+        "username": USER.username,
         "status": "running",
         "steps": [],
         "output": None,
@@ -353,12 +355,12 @@ def test_progress_and_heartbeat_refresh_persisted_heartbeat_avoid_false_stale(mo
     assert any(s["title"].startswith("进度") for s in t["steps"])
     disk = json.loads(task_file.read_text(encoding="utf-8"))
     assert disk["heartbeatAt"] == t["heartbeatAt"] and disk["updated"] == t["updated"]
-    data = asyncio.run(octop.octop_task(tid))["data"]
+    data = asyncio.run(octop.octop_task(tid, db=_DummySession(), user=USER))["data"]
     assert data["status"] == "running" and data["finished"] is False
 
     # Simulated backend restart: memory is empty, the persisted heartbeat is fresh enough.
     octop.TASKS.pop(tid)
-    data = asyncio.run(octop.octop_task(tid))["data"]
+    data = asyncio.run(octop.octop_task(tid, db=_DummySession(), user=USER))["data"]
     assert data["status"] == "running" and data["finished"] is False
     t = octop.TASKS[tid]
 
@@ -370,7 +372,7 @@ def test_progress_and_heartbeat_refresh_persisted_heartbeat_avoid_false_stale(mo
     disk = json.loads(task_file.read_text(encoding="utf-8"))
     assert disk["frames"] == 321 and disk["heartbeatAt"] > old + 400
     assert any("321 帧" in s["title"] for s in t["steps"])
-    data = asyncio.run(octop.octop_task(tid))["data"]
+    data = asyncio.run(octop.octop_task(tid, db=_DummySession(), user=USER))["data"]
     assert data["status"] == "running" and data["frames"] == 321
 
 
@@ -382,6 +384,8 @@ def test_stale_detection_still_fails_old_tasks_and_terminal_state_is_sticky(monk
     task_file.write_text(
         json.dumps({
             "id": tid,
+            "userId": USER.id,
+            "username": USER.username,
             "status": "running",
             "steps": [],
             "output": None,
@@ -396,7 +400,7 @@ def test_stale_detection_still_fails_old_tasks_and_terminal_state_is_sticky(monk
     )
 
     # No live TASKS entry: this is the restart/stale-on-disk path.
-    data = asyncio.run(octop.octop_task(tid))["data"]
+    data = asyncio.run(octop.octop_task(tid, db=_DummySession(), user=USER))["data"]
     assert data["status"] == "failed" and data["finished"] is True
     assert "任务已中断" in data["error"]
     assert data["steps"][-1]["title"] == "任务中断"
@@ -410,7 +414,7 @@ def test_stale_detection_still_fails_old_tasks_and_terminal_state_is_sticky(monk
     after = (t["status"], t["error"], t["finished"], t["updated"], len(t["steps"]))
     assert after == before
     assert t["frames"] == 3
-    data = asyncio.run(octop.octop_task(tid))["data"]
+    data = asyncio.run(octop.octop_task(tid, db=_DummySession(), user=USER))["data"]
     assert data["status"] == "failed" and data["finished"] is True
 
 
@@ -419,6 +423,8 @@ def test_finished_task_not_overwritten_by_late_ticker(monkeypatch):
     now = time.time()
     t = {
         "id": tid,
+        "userId": USER.id,
+        "username": USER.username,
         "status": "running",
         "steps": [],
         "output": None,
@@ -442,5 +448,5 @@ def test_finished_task_not_overwritten_by_late_ticker(monkeypatch):
     assert t["frames"] == 0
     disk = json.loads((Path(octop.TASK_DIR) / (tid + ".json")).read_text(encoding="utf-8"))
     assert disk["status"] == "done" and disk["finished"] is True
-    data = asyncio.run(octop.octop_task(tid))["data"]
+    data = asyncio.run(octop.octop_task(tid, db=_DummySession(), user=USER))["data"]
     assert data["status"] == "done" and data["finished"] is True

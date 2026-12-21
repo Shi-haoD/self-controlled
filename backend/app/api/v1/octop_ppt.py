@@ -35,7 +35,7 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 
 from app.core.database import SessionLocal
-from app.core.perms import require_perm
+from app.core.perms import is_superuser, require_perm
 from app.models.ai import AiArtifact, AiConversation, AiDocumentUsage, AiProvider
 from app.models.biz import BizPptDoc, BizPptTemplate
 from app.models.user import User
@@ -1695,6 +1695,7 @@ def _save_report_runtime_artifact(
     digest = hashlib.sha256(data).hexdigest()
     db = SessionLocal()
     try:
+        _docs.enforce_document_quota(db, user_id=int(uid), run_id=run_id, adding_bytes=len(data))
         art = AiArtifact(
             user_id=int(uid),
             conversation_id=int(conversation_id) or None,
@@ -1771,6 +1772,7 @@ async def _drive_report_runtime(tid: str, payload: Dict[str, Any]) -> None:
             if provider_row is None or int(provider_row.enabled or 0) != 1:
                 raise ValueError("所选 AI 服务商不存在或已停用，请重新生成报告预览")
             from app.services import ai_agent as _ai_agent
+            from app.api.v1 import ai_tools as _ai_tools
 
             snapshot = _ai_agent.snapshot_provider(provider_row)
             model = str(plan.get("model") or provider_row.model or "").strip()
@@ -1837,6 +1839,9 @@ async def _drive_report_runtime(tid: str, payload: Dict[str, Any]) -> None:
             provider_name=provider_name,
             started=started,
             allowed_tool_names=None,
+            # 无人值守报告只给只读工具：写工具一律不暴露（不是依赖系统提示词约束），
+            # 也不提供需要等用户响应的追问，避免审批/提问卡住到 180s 超时。
+            excluded_tool_names=list(_ai_tools.WRITE_TOOL_NAMES) + ["ask_user_question"],
         ):
             if not isinstance(ev, dict):
                 continue
@@ -2692,6 +2697,8 @@ async def octop_report(body: Dict[str, Any] = Body(default_factory=dict), user=D
         "title": body.get("title") or "octop 生成报告",
         "kind": "report",
         "expertId": body.get("expertId"),
+        "username": getattr(user, "username", "") or "",
+        "userId": _preview_owner_id(user),
     }
     body["username"] = getattr(user, "username", "admin")
     threading.Thread(target=_run_report, args=(tid, body), daemon=True).start()
@@ -2757,20 +2764,43 @@ async def octop_experts():
     return success_response(items)
 
 
+def _report_task_visible(task: Dict[str, Any], user: Any, db: Any) -> bool:
+    """报告任务按所有者可见；仅真实启用中的管理员角色可查看全部任务。"""
+    try:
+        if is_superuser(user, db):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    uid = int(getattr(user, "id", 0) or 0)
+    if task.get("userId") not in (None, ""):
+        try:
+            return uid > 0 and int(task.get("userId") or 0) == uid
+        except (TypeError, ValueError):
+            return False
+    uname = str(getattr(user, "username", "") or "")
+    return bool(uname and str(task.get("username") or "") == uname)
+
+
 @router.get("/ppt/octop/tasks", summary="octop PPT 任务列表（含失败）", dependencies=[Depends(require_perm("report.ai.view"))])
-async def octop_tasks(limit: int = Query(50, ge=1, le=200)):
+async def octop_tasks(
+    limit: int = Query(50, ge=1, le=200),
+    db=Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     items: List[Dict[str, Any]] = []
     try:
         files = sorted(
             (f for f in os.listdir(TASK_DIR) if f.endswith(".json")),
             key=lambda n: os.path.getmtime(os.path.join(TASK_DIR, n)),
             reverse=True,
-        )[:limit]
+        )
     except Exception:  # noqa: BLE001
         files = []
     for name in files:
         tid = name[:-5]
         d = _load_task(tid) or {}
+        if not _report_task_visible(d, user, db):
+            continue
         st = d.get("status")
         if not st:
             steps_txt = " ".join(str(x.get("title") or "") for x in (d.get("steps") or []))
@@ -2790,6 +2820,8 @@ async def octop_tasks(limit: int = Query(50, ge=1, le=200)):
                 "steps": len(d.get("steps") or []),
             }
         )
+        if len(items) >= limit:
+            break
     return success_response(items)
 
 
@@ -2814,6 +2846,7 @@ async def octop_start(body: Dict[str, Any] = Body(...), user=Depends(get_current
         "engine": "octop",
         "kind": "ppt",
         "username": getattr(user, "username", "") or "",
+        "userId": getattr(user, "id", None) or 0,
         "finished": False,
         "startedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -2826,11 +2859,17 @@ async def octop_start(body: Dict[str, Any] = Body(...), user=Depends(get_current
 
 
 @router.get("/ppt/octop/task/{tid}", summary="查询 octop 生成进度", dependencies=[Depends(require_perm("report.ai.view"))])
-async def octop_task(tid: str):
+async def octop_task(
+    tid: str,
+    db=Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     with _TASKS_LOCK:
         t = TASKS.get(tid) or _load_task(tid)
         if not t:
             return fail_response(message="任务不存在或已过期", code=4004)
+        if not _report_task_visible(t, user, db):
+            return fail_response(message="任务不存在或无权查看", code=4004)
         TASKS.setdefault(tid, t)
         t = TASKS[tid]
         # 后端重启/线程挂掉后，磁盘上的任务会一直是 running：超过 4 分钟没有任何心跳就判为中断。
