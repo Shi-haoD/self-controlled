@@ -1,11 +1,11 @@
-"""Regression tests for two-phase Octop prompt preview and heartbeat persistence.
+"""Regression tests for two-phase octop-harness preview and heartbeat persistence.
 
-No real Octop call is made: network helpers are forbidden during prepare, and
-worker threads are replaced by spies or stopped before contacting Octop.
+All tests are local: prepare builds the runtime prompt without starting a worker or
+making any network call; confirmed workers are replaced by spies or stopped at the
+mocked Self AI Runtime boundary.
 """
 import asyncio
 import json
-import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +13,9 @@ from types import SimpleNamespace
 import pytest
 
 from app.api.v1 import octop_ppt as octop
+from app.models.ai import AiProvider
+from app.models.user import User
+from app.services import ai_runtime
 
 USER = SimpleNamespace(id=101, username="alice")
 OTHER = SimpleNamespace(id=202, username="bob")
@@ -32,8 +35,40 @@ class _DummySession:
     def query(self, *args, **kwargs):
         return _EmptyQuery()
 
+    def get(self, model, pk):
+        if model is User and pk == USER.id:
+            return USER
+        return None
+
     def close(self):
         pass
+
+
+class _WorkerSession(_DummySession):
+    """只支撑 worker 启动阶段的会话桩：provider 查询 + conversation 占位入库。"""
+
+    def get(self, model, pk):
+        if model is AiProvider and int(pk or 0) == 1:
+            return SimpleNamespace(
+                id=1,
+                name="prov",
+                model="report-model",
+                enabled=1,
+                protocol="openai",
+                base_url="http://unit.invalid",
+                api_key="sk-unit",
+            )
+        return super().get(model, pk)
+
+    def add(self, obj):
+        pass
+
+    def commit(self):
+        pass
+
+    def refresh(self, obj):
+        if getattr(obj, "id", None) is None:
+            obj.id = 1
 
 
 @pytest.fixture(autouse=True)
@@ -41,7 +76,6 @@ def _isolate_state(monkeypatch, tmp_path):
     monkeypatch.setattr(octop, "TASKS", {})
     monkeypatch.setattr(octop, "_PREVIEWS", {})
     monkeypatch.setattr(octop, "TASK_DIR", str(tmp_path / "tasks"))
-    monkeypatch.setattr(octop, "AGENTS_DIR", str(tmp_path / "agents"))
     monkeypatch.setattr(octop, "SessionLocal", _DummySession)
     monkeypatch.setattr(octop, "_mcp_audit_steps", lambda tid: None)
     monkeypatch.delenv("OCTOP_PREVIEW_TTL", raising=False)
@@ -76,31 +110,125 @@ def _patch_sources(monkeypatch, tmp_path):
     src = tmp_path / "template-src.pptx"
     src.write_bytes(TEMPLATE_BYTES)
     tpl_info = {"id": 7, "name": "年度模板", "fileName": "template.pptx", "src": str(src)}
+    template_info = {
+        "id": 7,
+        "name": "年度模板",
+        "fileName": "template.pptx",
+        "slides": [{"title": "封面", "texts": ["年度工作汇报", "汇报人"]}],
+    }
+    ds_brief = {
+        "period": "2026-01-01 ~ 2026-12-31",
+        "datasets": {
+            "daily_by_project": {
+                "name": "项目工时",
+                "digest": {"hours": 123.4},
+                "rows": [{"项目": "Alpha", "工时": 123.4}],
+            }
+        },
+        "close": {"records": 12, "hours": 123.4, "projects": 2},
+    }
 
     def fake_digest(db, user, codes, year):
         assert codes and year
         return DATA_MD
 
     def fake_prompt(key):
-        if key == "ppt_octop":
-            return "PPT 基础提示词 work={work} template={template} data={data_hint} pages={pages} extra={extra}"
+        assert key != "ppt_octop", "PPT 提示词已由 octop-harness 大纲提示词生成"
         return "报告基础提示词 period={period} template={template}"
+
+    def fake_dataset_context(tid, db, user, codes, year):
+        assert user.id == 101 and list(codes) == ["daily_by_project", "ledger"] and year == 2026
+        return {}, ds_brief, []
+
+    def fake_template_context(db, prepared):
+        return dict(template_info), str(src), "pptx", 7
 
     monkeypatch.setattr(octop, "_build_digest", fake_digest)
     monkeypatch.setattr(octop, "_prompt_lib", fake_prompt)
     monkeypatch.setattr(octop, "_resolve_template_info", lambda raw: dict(tpl_info))
+    monkeypatch.setattr(octop, "_ppt_runtime_dataset_context", fake_dataset_context)
+    monkeypatch.setattr(octop, "_ppt_runtime_template_context", fake_template_context)
     return tpl_info
 
 
+def _patch_runtime_plans(monkeypatch):
+    calls = []
+
+    def fake_report_plan(ref):
+        calls.append(("report", ref))
+        return {"providerId": 1, "providerName": "prov", "model": "report-model", "requestedModel": ref}
+
+    def fake_ppt_plan(ref):
+        calls.append(("ppt", ref))
+        return {"providerId": 1, "providerName": "prov", "model": "ppt-model", "requestedModel": ref}
+
+    monkeypatch.setattr(octop, "_report_runtime_plan_from_env", fake_report_plan)
+    monkeypatch.setattr(octop, "_ppt_runtime_plan_from_env", fake_ppt_plan)
+    return calls
+
+
+LEGACY_SYMBOLS = (
+    "_report_engine_setting",
+    "_run",
+    "_run_report",
+    "_heartbeat",
+    "_frame_step",
+    "_drive",
+    "_drive_text",
+    "_wait_text",
+    "_wait_text_sync",
+    "_compose_ppt_prompt",
+    "_PPT_WORK_LABEL",
+    "ensure_agent",
+    "octop_get",
+    "octop_post",
+    "_chat",
+    "_send_turn",
+    "_asyncio_run",
+    "_rebind",
+    "_agents",
+    "_agent_mode",
+    "_inbox",
+    "_outbox",
+    "_wait_outbox",
+    "_collect_artifact",
+    "_reuse_agent",
+    "_new_agent",
+    "_cleanup_slides",
+    "_deck_check",
+    "_ppt_dims_text",
+    "BUILD_FALLBACK_PROMPT",
+    "OCTOP_DB",
+    "AGENTS_DIR",
+)
+
+# scripts/sync_octop_kb.py 仍复用旧 Octop 知识库同步的签名助手；它们保留，但报告/PPT 路径不得调用。
+SHARED_KB_SYNC_SYMBOLS = (
+    "OCTOP_URL",
+    "OCTOP_SECRET_B64",
+    "OCTOP_UID",
+    "_b64u",
+    "_raw_token",
+    "_PV_CACHE",
+    "_probe_pv",
+    "mint_token",
+    "_headers",
+)
+
+
 def _forbid_octop_network(monkeypatch):
-    def forbid(name):
-        def _raise(*args, **kwargs):
-            raise AssertionError("prepare must not call " + name)
+    """旧 Octop HTTP / worker 符号已删除；prepare 阶段也不得签发旧令牌或产生任务/线程。"""
+    for name in LEGACY_SYMBOLS:
+        assert not hasattr(octop, name), "旧 Octop 符号仍存在：" + name
+    for name in SHARED_KB_SYNC_SYMBOLS:
+        assert hasattr(octop, name), "知识库同步脚本依赖的助手被删：" + name
 
-        return _raise
+    def _raise(*args, **kwargs):
+        raise AssertionError("report/PPT prepare must not call legacy Octop HTTP helpers")
 
-    for name in ("mint_token", "ensure_agent", "octop_post", "octop_get", "_chat", "_send_turn", "_drive", "_drive_text"):
-        monkeypatch.setattr(octop, name, forbid(name))
+    for name in ("mint_token", "_headers", "_probe_pv", "_raw_token"):
+        monkeypatch.setattr(octop, name, _raise)
+    assert not hasattr(octop, "httpx"), "报告路径不应再依赖顶层 httpx"
 
 
 def _report_body():
@@ -155,17 +283,19 @@ def test_prepare_report_preview_is_local_and_contains_full_prompt(monkeypatch, t
     assert "period=2026-11" in p["prompt"]
     assert "template=template.pptx" in p["prompt"]
     assert "补充要求：突出交付成果" in p["prompt"]
-    assert "inbox/template.pptx" in p["prompt"]
-    assert "outbox/report.docx" in p["prompt"]
+    assert "参考模板：template.pptx" in p["prompt"]
+    assert "outbox/report.docx" not in p["prompt"]
+    assert "query_readonly" not in p["prompt"] and "self-controlled MCP" not in p["prompt"]
+    assert "系统会把你的 Markdown 正文转换为真实的 Word 文档" in p["prompt"]
     assert p["dataDigest"] == DATA_MD
     assert p["dataDigestChars"] == len(DATA_MD)
     assert p["prompt"] != p["dataDigest"]
     assert p["template"] == {"id": 7, "name": "年度模板", "fileName": "template.pptx"}
     assert "src" not in p["template"]
     att = {a["type"]: a for a in p["attachments"]}
-    assert att["data"]["name"] == "inbox/data.md"
+    assert att["data"]["name"] == "工作数据摘要"
     assert att["data"]["chars"] == len(DATA_MD)
-    assert att["template"]["name"] == "inbox/template.pptx"
+    assert att["template"]["name"] == "template.pptx"
     assert "参考模板" in att["template"]["label"]
     assert p["ttlSeconds"] == 37
     assert p["expiresAt"] - p["createdAt"] == 37
@@ -192,7 +322,7 @@ def test_prepare_report_preview_is_local_and_contains_full_prompt(monkeypatch, t
     assert entry["artifact"]["dataMd"] == p["dataDigest"]
 
 
-def test_prepare_ppt_preview_uses_relative_workdir_and_reviewable_payload(monkeypatch, tmp_path):
+def test_prepare_ppt_preview_builds_runtime_outline_prompt_without_running(monkeypatch, tmp_path):
     _patch_sources(monkeypatch, tmp_path)
     _forbid_octop_network(monkeypatch)
     threads = _install_thread_spy(monkeypatch)
@@ -203,19 +333,25 @@ def test_prepare_ppt_preview_uses_relative_workdir_and_reviewable_payload(monkey
     p = res["data"]
     assert p["kind"] == "ppt" and p["format"] == "pptx"
     assert p["promptChars"] == len(p["prompt"])
-    assert "work=" + octop._PPT_WORK_LABEL in p["prompt"]
-    assert "当前专家 agent 的工作目录" in p["prompt"]
-    assert "/data/.octop/agents/" not in p["prompt"]
-    assert "template=inbox/template.pptx" in p["prompt"]
-    assert "extra=保持简洁" in p["prompt"]
-    assert "outbox/result.pptx" in p["prompt"]
-    assert "self-controlled MCP" in p["prompt"]
-    assert p["workHint"] == octop._PPT_WORK_LABEL
+    prompt = p["prompt"]
+    # 预览展示的是确认后发给 Self octop-harness 的大纲提示词，而不是旧 Octop 工作目录提示词。
+    assert "资深研发汇报专家" in prompt
+    assert "只输出 JSON" in prompt
+    assert "【模板结构】" in prompt and "1. 封面" in prompt and "年度工作汇报" in prompt
+    assert "【数据摘要】" in prompt and "123.4" in prompt and "Alpha" in prompt
+    assert "【额外要求】保持简洁" in prompt
+    assert "template=inbox/template.pptx" not in prompt
+    assert "outbox/result.pptx" not in prompt
+    assert "self-controlled MCP" not in prompt
+    assert "workHint" not in p
     assert p["dataDigest"] == DATA_MD
     assert p["template"] == {"id": 7, "name": "年度模板", "fileName": "template.pptx"}
     assert p["expertId"] == "expert-ppt" and p["model"] == "prov/ppt-model"
     assert octop.TASKS == {} and threads == []
     entry = octop._PREVIEWS[p["previewId"]]
+    assert entry["artifact"]["prompt"] == prompt
+    assert entry["artifact"]["dataMd"] == DATA_MD
+    assert entry["ownerId"] == 101 and entry["ownerName"] == "alice"
     assert entry["payload"]["userId"] == 101 and entry["payload"]["username"] == "alice"
     assert entry["payload"]["pages"] == 18 and entry["payload"]["author"] == "刘世豪"
 
@@ -243,12 +379,15 @@ def test_confirm_rejects_missing_expired_and_foreign_previews(monkeypatch, tmp_p
     assert octop.TASKS == {} and threads == []
 
 
-@pytest.mark.parametrize(("kind", "body_factory", "worker_name"), [
-    ("report", _report_body, "_run_report"),
-    ("ppt", _ppt_body, "_run"),
+@pytest.mark.parametrize(("kind", "body_factory", "worker_name", "expected_model"), [
+    ("report", _report_body, "_run_report_runtime", "report-model"),
+    ("ppt", _ppt_body, "_run_ppt_runtime", "ppt-model"),
 ])
-def test_confirm_once_starts_worker_with_same_frozen_prompt_and_data(monkeypatch, tmp_path, kind, body_factory, worker_name):
+def test_confirm_once_starts_worker_with_same_frozen_prompt_and_data(
+    monkeypatch, tmp_path, kind, body_factory, worker_name, expected_model
+):
     _patch_sources(monkeypatch, tmp_path)
+    plan_calls = _patch_runtime_plans(monkeypatch)
     threads = _install_thread_spy(monkeypatch)
     preview = asyncio.run(octop.octop_prepare(body_factory(), USER))["data"]
 
@@ -258,6 +397,7 @@ def test_confirm_once_starts_worker_with_same_frozen_prompt_and_data(monkeypatch
     tid = res["data"]["taskId"]
     assert res["data"]["id"] == tid and tid
     assert len(threads) == 1 and threads[0].started is True
+    assert plan_calls == [(kind, preview["model"])]
     th = threads[0]
     assert th.target is getattr(octop, worker_name)
     assert th.kwargs.get("daemon") is True
@@ -269,10 +409,23 @@ def test_confirm_once_starts_worker_with_same_frozen_prompt_and_data(monkeypatch
     assert prep["template"]["fileName"] == "template.pptx"
     assert payload["userId"] == 101 and payload["username"] == "alice"
     assert payload["expertId"] == preview["expertId"]
+    assert payload["_runtime"] == {
+        "providerId": 1,
+        "providerName": "prov",
+        "model": expected_model,
+        "requestedModel": preview["model"],
+    }
     task = octop.TASKS[tid]
     assert task["status"] == "running" and task["finished"] is False
+    assert task["engine"] == "octop-harness"
+    assert task["providerId"] == 1 and task["providerName"] == "prov"
+    assert task["model"] == expected_model and task["requestedModel"] == preview["model"]
     assert task["prompt"] == preview["prompt"]
     assert task["userId"] == 101
+    if kind == "ppt":
+        assert task["format"] == "pptx" and task["mode"] == "octop"
+    else:
+        assert task["format"] == "docx"
     entry = octop._PREVIEWS[preview["previewId"]]
     assert entry["used"] is True and entry["taskId"] == tid
 
@@ -282,51 +435,52 @@ def test_confirm_once_starts_worker_with_same_frozen_prompt_and_data(monkeypatch
     assert len(octop.TASKS) == 1 and len(threads) == 1
 
 
-@pytest.mark.parametrize(("kind", "body_factory"), [("report", _report_body), ("ppt", _ppt_body)])
-def test_confirmed_worker_consumes_frozen_prompt_and_digest(monkeypatch, tmp_path, kind, body_factory):
+@pytest.mark.parametrize(("kind", "body_factory", "worker_name"), [
+    ("report", _report_body, "_run_report_runtime"),
+    ("ppt", _ppt_body, "_run_ppt_runtime"),
+])
+def test_confirmed_worker_consumes_frozen_prompt_and_digest(
+    monkeypatch, tmp_path, kind, body_factory, worker_name
+):
     _patch_sources(monkeypatch, tmp_path)
+    _patch_runtime_plans(monkeypatch)
     threads = _install_thread_spy(monkeypatch)
     preview = asyncio.run(octop.octop_prepare(body_factory(), USER))["data"]
     res = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))
     assert res["code"] == 0
     tid, payload = threads[0].kwargs["args"]
 
-    # Do not start a real ticker or contact Octop: only exercise the frozen-input setup.
+    # 只运行到 Self runtime 边界：不启动真实 ticker，也不发任何网络请求。
     monkeypatch.setattr(octop, "_start_ticker", lambda task_id: None)
-    agent_id = "aid-" + kind
-    monkeypatch.setattr(
-        octop,
-        "ensure_agent",
-        lambda expert: {"agent_id": agent_id, "name": "测试专家", "expert_id": expert, "config": {}},
-    )
-    monkeypatch.setattr(octop, "mint_token", lambda *a, **k: "test-token")
-    monkeypatch.setattr(octop, "octop_post", lambda *a, **k: {"thread_id": "thread-test"})
-    seen = {}
+    monkeypatch.setattr(octop, "SessionLocal", _WorkerSession)
+    captured = []
 
-    if kind == "report":
-        async def stop_drive(agent, prompt, task_id, outbox, model=""):
-            seen["prompt"] = prompt
-            raise _StopAfterPrompt()
+    async def stop_runtime(**kwargs):
+        captured.append(kwargs)
+        raise _StopAfterPrompt()
+        yield  # pragma: no cover
 
-        monkeypatch.setattr(octop, "_drive_text", stop_drive)
-        with pytest.raises(_StopAfterPrompt):
-            octop._run_report(tid, payload)
-    else:
-        async def stop_drive(agent, prompt, task_id, on_frame, target, model=""):
-            seen["prompt"] = prompt
-            raise _StopAfterPrompt()
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", stop_runtime)
+    # 确认之后任何提示词/摘要重算都是回归：worker 只能用 _prepared 里冻结的内容。
+    def boom(*args, **kwargs):
+        raise AssertionError("frozen preview prompt/digest was recomputed")
 
-        monkeypatch.setattr(octop, "_drive", stop_drive)
-        with pytest.raises(_StopAfterPrompt):
-            octop._run(tid, payload)
+    monkeypatch.setattr(octop, "_build_digest", boom)
+    monkeypatch.setattr(octop, "_compose_report_prompt", boom)
+    monkeypatch.setattr(octop, "_ppt_runtime_preview_outline_prompt", boom)
 
-    inbox = Path(octop.AGENTS_DIR) / agent_id / "inbox"
-    assert seen["prompt"] == preview["prompt"]
-    assert (inbox / "data.md").read_text(encoding="utf-8") == preview["dataDigest"]
-    assert (inbox / "template.pptx").read_bytes() == TEMPLATE_BYTES
+    with pytest.raises(_StopAfterPrompt):
+        getattr(octop, worker_name)(tid, payload)
+
+    assert len(captured) == 1
+    call = captured[0]
+    assert call["messages"][-1] == {"role": "user", "content": preview["prompt"]}
+    assert call["user_content"] == preview["prompt"]
+    assert preview["dataDigest"] in call["messages"][0]["content"]
+    assert call["user_id"] == 101 and call["conversation_id"] == 1
+    assert call["model"] == ("report-model" if kind == "report" else "ppt-model")
     assert octop.TASKS[tid]["prompt"] == preview["prompt"]
-    if kind == "report":
-        assert (inbox / "task.md").read_text(encoding="utf-8") == preview["prompt"]
+    assert octop.TASKS[tid]["engine"] == "octop-harness"
 
 
 def test_progress_and_heartbeat_refresh_persisted_heartbeat_avoid_false_stale(monkeypatch):
@@ -337,13 +491,15 @@ def test_progress_and_heartbeat_refresh_persisted_heartbeat_avoid_false_stale(mo
         "userId": USER.id,
         "username": USER.username,
         "status": "running",
+        "engine": "octop-harness",
+        "kind": "report",
         "steps": [],
         "output": None,
         "error": None,
         "start": old,
         "updated": old,
         "heartbeatAt": old,
-        "frames": 0,
+        "partialChars": 0,
         "finished": False,
     }
     octop.TASKS[tid] = t
@@ -353,6 +509,7 @@ def test_progress_and_heartbeat_refresh_persisted_heartbeat_avoid_false_stale(mo
     assert t["updated"] > old + 400
     assert t["heartbeatAt"] == t["updated"]
     assert any(s["title"].startswith("进度") for s in t["steps"])
+    assert any("已收到 0 字" in s["detail"] for s in t["steps"])
     disk = json.loads(task_file.read_text(encoding="utf-8"))
     assert disk["heartbeatAt"] == t["heartbeatAt"] and disk["updated"] == t["updated"]
     data = asyncio.run(octop.octop_task(tid, db=_DummySession(), user=USER))["data"]
@@ -367,13 +524,17 @@ def test_progress_and_heartbeat_refresh_persisted_heartbeat_avoid_false_stale(mo
     old = time.time() - 500
     t["updated"] = old
     t["heartbeatAt"] = old
-    octop._heartbeat(tid, 321)
-    assert t["frames"] == 321
+    t["partialChars"] = 4321
+    octop._progress(tid, "模型流式输出中")
+    assert t["updated"] > old + 400
+    assert t["heartbeatAt"] == t["updated"]
     disk = json.loads(task_file.read_text(encoding="utf-8"))
-    assert disk["frames"] == 321 and disk["heartbeatAt"] > old + 400
-    assert any("321 帧" in s["title"] for s in t["steps"])
+    assert disk["partialChars"] == 4321 and disk["heartbeatAt"] > old + 400
+    progress_steps = [s for s in t["steps"] if s["title"].startswith("进度")]
+    assert progress_steps and "4321 字" in progress_steps[-1]["detail"]
+    assert "模型流式输出中" in progress_steps[-1]["detail"]
     data = asyncio.run(octop.octop_task(tid, db=_DummySession(), user=USER))["data"]
-    assert data["status"] == "running" and data["frames"] == 321
+    assert data["status"] == "running" and data["partialChars"] == 4321
 
 
 def test_stale_detection_still_fails_old_tasks_and_terminal_state_is_sticky(monkeypatch):
@@ -387,13 +548,14 @@ def test_stale_detection_still_fails_old_tasks_and_terminal_state_is_sticky(monk
             "userId": USER.id,
             "username": USER.username,
             "status": "running",
+            "engine": "octop-harness",
             "steps": [],
             "output": None,
             "error": None,
             "start": old,
             "updated": old,
             "heartbeatAt": old,
-            "frames": 3,
+            "partialChars": 123,
             "finished": False,
         }),
         encoding="utf-8",
@@ -410,10 +572,9 @@ def test_stale_detection_still_fails_old_tasks_and_terminal_state_is_sticky(monk
     t = octop.TASKS[tid]
     before = (t["status"], t["error"], t["finished"], t["updated"], len(t["steps"]))
     octop._progress(tid)
-    octop._heartbeat(tid, 999)
     after = (t["status"], t["error"], t["finished"], t["updated"], len(t["steps"]))
     assert after == before
-    assert t["frames"] == 3
+    assert t["partialChars"] == 123
     data = asyncio.run(octop.octop_task(tid, db=_DummySession(), user=USER))["data"]
     assert data["status"] == "failed" and data["finished"] is True
 
@@ -426,13 +587,14 @@ def test_finished_task_not_overwritten_by_late_ticker(monkeypatch):
         "userId": USER.id,
         "username": USER.username,
         "status": "running",
+        "engine": "octop-harness",
         "steps": [],
         "output": None,
         "error": None,
         "start": now,
         "updated": now,
         "heartbeatAt": now,
-        "frames": 0,
+        "partialChars": 0,
         "finished": False,
     }
     octop.TASKS[tid] = t
@@ -443,9 +605,8 @@ def test_finished_task_not_overwritten_by_late_ticker(monkeypatch):
 
     # A ticker/progress callback that was already in flight must become a no-op.
     octop._progress(tid)
-    octop._heartbeat(tid, 777)
     assert (t["status"], t["finished"], t["updated"], len(t["steps"])) == snapshot
-    assert t["frames"] == 0
+    assert t["partialChars"] == 0
     disk = json.loads((Path(octop.TASK_DIR) / (tid + ".json")).read_text(encoding="utf-8"))
     assert disk["status"] == "done" and disk["finished"] is True
     data = asyncio.run(octop.octop_task(tid, db=_DummySession(), user=USER))["data"]

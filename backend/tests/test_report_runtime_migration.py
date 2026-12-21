@@ -9,6 +9,7 @@ import json
 import os
 import time
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -138,7 +139,6 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("SC_AI_AGENT_ENGINE", "octop_harness")
     monkeypatch.setenv("SC_AI_RUNTIME_TOKEN", "unit-runtime-token")
     monkeypatch.setenv("SC_AI_RUNTIME_URL", "http://runtime.invalid")
-    monkeypatch.delenv("SC_AI_REPORT_ENGINE", raising=False)
     monkeypatch.delenv("OCTOP_PREVIEW_TTL", raising=False)
     monkeypatch.delenv("OCTOP_PREVIEW_MAX", raising=False)
     monkeypatch.delenv("OCTOP_ROUNDS", raising=False)
@@ -152,14 +152,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(octop, "render_fallback_file", fake_render)
     monkeypatch.setattr(octop, "save_report_file", fake_save)
 
-    def _forbid_legacy(name):
-        def _raise(*args, **kwargs):
-            raise AssertionError("runtime report path must not call legacy " + name)
-
-        return _raise
-
     for name in (
-        "mint_token",
         "ensure_agent",
         "octop_post",
         "octop_get",
@@ -168,7 +161,7 @@ def env(tmp_path, monkeypatch):
         "_drive",
         "_drive_text",
     ):
-        monkeypatch.setattr(octop, name, _forbid_legacy(name))
+        assert not hasattr(octop, name), "legacy Octop symbol must be deleted: " + name
 
     return SimpleNamespace(
         Session=Session,
@@ -221,7 +214,8 @@ def test_confirm_uses_octop_harness_frozen_prompt_and_success_artifacts(env, mon
 
     monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", spy_fake)
     preview = asyncio.run(octop.octop_prepare(_report_body("docx"), USER))["data"]
-    assert "outbox/report.docx" in preview["prompt"]
+    assert "outbox/report.docx" not in preview["prompt"]
+    assert "本次最终交付格式" in preview["prompt"]
     assert "# 工作数据摘要" not in preview["prompt"]
     assert preview["dataDigest"] == DATA_MD
 
@@ -286,7 +280,8 @@ def test_confirm_uses_octop_harness_frozen_prompt_and_success_artifacts(env, mon
     assert call["messages"][-1] == {"role": "user", "content": preview["prompt"]}
     system = call["messages"][0]["content"]
     assert call["messages"][0]["role"] == "system"
-    assert DATA_MD in system and "inbox/data.md" in system
+    assert DATA_MD in system and "【工作数据摘要（冻结预览）】" in system
+    assert "inbox/data.md" not in system and "outbox" not in system
     assert "不要调用 write_file" in system
     assert call["user_content"] == preview["prompt"]
 
@@ -360,7 +355,9 @@ def test_runtime_report_md_format_and_direct_endpoint_owner_binding(env, monkeyp
         assert conv.user_id == 101
     # 没走 prepare 的直连也要把数据摘要送进 system 消息
     assert DATA_MD in captured[0]["messages"][0]["content"]
-    assert "outbox/report.md" in captured[0]["messages"][-1]["content"]
+    direct_prompt = captured[0]["messages"][-1]["content"]
+    assert "在最终回答中直接输出完整 Markdown 正文" in direct_prompt
+    assert "outbox/report.md" not in direct_prompt and "query_readonly" not in direct_prompt
 
 
 def test_owner_isolation_expiry_and_runtime_config_do_not_consume_preview(env, monkeypatch):
@@ -596,12 +593,8 @@ def test_report_runtime_artifact_uses_document_quota_ledger(env):
         )
 
 
-def _forbid_old_octop_metadata(*args, **kwargs):
-    raise AssertionError("runtime metadata must not call old Octop")
-
-
 def test_report_runtime_metadata_models_are_self_db_openai_only(env, monkeypatch):
-    monkeypatch.setattr(octop, "octop_get", _forbid_old_octop_metadata)
+    assert not hasattr(octop, "octop_get")
     with env.Session() as db:
         compat = AiProvider(
             name="compat",
@@ -666,7 +659,7 @@ def test_report_runtime_metadata_models_are_self_db_openai_only(env, monkeypatch
 
 
 def test_report_runtime_metadata_experts_are_self_db_enabled_only(env, monkeypatch):
-    monkeypatch.setattr(octop, "octop_get", _forbid_old_octop_metadata)
+    assert not hasattr(octop, "octop_get")
     with env.Session() as db:
         db.add_all(
             [
@@ -725,7 +718,7 @@ def test_report_runtime_metadata_experts_are_self_db_enabled_only(env, monkeypat
 
 
 def test_report_runtime_metadata_health_uses_runtime_config_and_local_counts(env, monkeypatch):
-    monkeypatch.setattr(octop, "octop_get", _forbid_old_octop_metadata)
+    assert not hasattr(octop, "octop_get")
     with env.Session() as db:
         db.add_all(
             [
@@ -763,62 +756,51 @@ def test_report_runtime_metadata_health_uses_runtime_config_and_local_counts(env
         assert no_provider["agents"] == 2
 
 
-def test_report_runtime_metadata_legacy_endpoints_still_use_octop(env, monkeypatch):
+def test_report_engine_switch_is_gone_and_metadata_stays_on_self_runtime(env, monkeypatch):
+    """SC_AI_REPORT_ENGINE=legacy 不再有效：models/experts/health 只读 Self DB 与 Runtime 配置。"""
+    for name in ("_report_engine_setting", "octop_get", "octop_post", "ensure_agent"):
+        assert not hasattr(octop, name), "legacy Octop symbol must be deleted: " + name
     monkeypatch.setenv("SC_AI_REPORT_ENGINE", "legacy")
-    calls = []
-
-    def fake_get(path, timeout=30.0):
-        calls.append(path)
-        if path == "/api/providers/resolved":
-            return [
-                {"provider_name": "oldprov", "model": "old-model", "name": "Old Model"},
-                {"provider_name": "", "model": "skip"},
-            ]
-        if path == "/api/agents?limit=200":
-            return [
-                {
-                    "id": 7,
-                    "name": "旧 Agent",
-                    "description": "旧描述",
-                    "config": {"conversation_mode": "chat"},
-                }
-            ]
-        if path == "/api/experts":
-            return [{"id": "legacy-expert", "label": {"zh": "旧专家"}, "description": {"zh": "旧预设"}}]
-        if path == "/api/agents":
-            return {"items": [{"id": 1}, {"id": 2}]}
-        raise AssertionError("unexpected old Octop path: " + path)
-
-    monkeypatch.setattr(octop, "octop_get", fake_get)
     with env.Session() as db:
         models = asyncio.run(octop.octop_models(db=db))["data"]
         assert models == {
             "items": [
-                {"ref": "oldprov/old-model", "label": "Old Model", "provider": "oldprov", "model": "old-model"}
+                {"ref": "prov/report-model", "label": "report-model", "provider": "prov", "model": "report-model"}
             ]
         }
-
         experts = asyncio.run(octop.octop_experts(db=db))["data"]
-        assert [(e["id"], e["kind"]) for e in experts] == [("agent:7", "agent"), ("legacy-expert", "preset")]
-        assert experts[0]["usable"] is True
-
+        assert experts == []
         health = asyncio.run(octop.octop_health(db=db))["data"]
-        assert health["ok"] is True and health["agents"] == 2 and "url" in health
+        assert health["ok"] is True
+        assert health["engine"] == "octop-harness"
+        assert health["runtimeConfigured"] is True and health["providerReady"] is True
 
-    assert calls.count("/api/providers/resolved") == 1
-    assert calls.count("/api/agents?limit=200") == 1
-    assert calls.count("/api/experts") == 1
-    assert calls.count("/api/agents") == 1
+    # 即使仍设置旧的 legacy 环境变量，确认也只会启动 Self runtime worker。
+    threads = _spy_threads(monkeypatch)
+    preview = asyncio.run(octop.octop_prepare(_report_body("docx"), USER))["data"]
+    confirmed = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))
+    assert confirmed["code"] == 0
+    assert len(threads) == 1 and threads[0].kwargs["target"] is octop._run_report_runtime
 
-    # 两个引擎开关都未设置时也走旧 Octop，保持默认 legacy 不变。
-    monkeypatch.delenv("SC_AI_REPORT_ENGINE", raising=False)
-    monkeypatch.delenv("SC_AI_AGENT_ENGINE", raising=False)
-    assert octop._report_engine_setting() == "legacy"
+    monkeypatch.delenv("SC_AI_RUNTIME_TOKEN", raising=False)
     with env.Session() as db:
-        default_health = asyncio.run(octop.octop_health(db=db))["data"]
-    assert default_health["ok"] is True and default_health["agents"] == 2
-    assert calls.count("/api/agents") == 2
+        missing = asyncio.run(octop.octop_health(db=db))["data"]
+    assert missing["ok"] is False
+    assert missing["engine"] == "octop-harness"
+    assert missing["runtimeConfigured"] is False and missing["providerReady"] is True
 
+
+def test_retired_octop_start_is_explicitly_gone_and_does_not_start_legacy_run(env, monkeypatch):
+    threads = _spy_threads(monkeypatch)
+    before = dict(octop.TASKS)
+    r = asyncio.run(
+        octop.octop_start({"expertId": "expert-report", "title": "旧流程", "prompt": "legacy"}, USER)
+    )
+    assert r["code"] == 410
+    assert "下线" in r["message"] and "confirm" in r["message"]
+    assert octop.TASKS == before == {}
+    assert threads == []
+    assert not list(Path(octop.TASK_DIR).glob("*.json"))
 
 PPT_RUNTIME_BYTES = b"PK-fake-pptx-bytes-for-runtime-ppt"
 
@@ -988,14 +970,8 @@ def test_ppt_runtime_single_outline_then_native_render_success(env, monkeypatch)
         "_build_digest",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("PPT digest was recomputed")),
     )
-    for name in ("mint_token", "ensure_agent", "octop_post", "octop_get", "_drive", "_chat"):
-        monkeypatch.setattr(
-            octop,
-            name,
-            lambda *args, _name=name, **kwargs: (_ for _ in ()).throw(
-                AssertionError("runtime PPT must not call legacy " + _name)
-            ),
-        )
+    for name in ("ensure_agent", "octop_post", "octop_get", "_drive", "_chat"):
+        assert not hasattr(octop, name), "legacy Octop symbol must be deleted: " + name
 
     octop._run_ppt_runtime(tid, payload)
     task = octop.TASKS[tid]
@@ -1032,7 +1008,8 @@ def test_ppt_runtime_single_outline_then_native_render_success(env, monkeypatch)
     system = call["messages"][0]["content"]
     user_prompt = call["messages"][-1]["content"]
     assert call["messages"][0]["role"] == "system" and call["messages"][1]["role"] == "user"
-    assert DATA_MD in system and "inbox/data.md" in system
+    assert DATA_MD in system and "【预览确认时冻结的工作数据摘要】" in system
+    assert "inbox/data.md" not in system
     assert "不要输出 Markdown 正文或代码围栏" in system
     assert "123.4" in user_prompt and "突出交付成果" in user_prompt
     assert '"slides"' in user_prompt and "只输出 JSON" in user_prompt
