@@ -1,8 +1,8 @@
 # AI 专家展示与 Octop 运行时接入整改计划
 
 - 日期：2026-12-18
-- 状态：已确认并分阶段实施中（2026-12-21）。阶段 A、报告提示词预览与心跳修复、阶段 B（octop-harness 只读内核）、阶段 C1（私有工作区文件工具、交互工具和上传/文件选择 UI）与阶段 C2（隔离沙箱 execute、分析产物回传与下载卡）已上线；C3–C4 与 D 未完成。
-- 实施提交：A/B 为 1a53394（feat(ai): connect octop-harness runtime and improve expert and report prompts），阶段 C1 文件工具子集为 f8f1a67（feat(ai): add private workspace file tools to octop runtime），阶段 C1 交互工具为 3911e7a（feat(ai): add runtime todos, questions and file delivery），阶段 C1 上传与文件选择 UI 为 1246c8a（feat(ai): add workspace upload and file picker UI），阶段 C2 为 245c465（feat(ai): add isolated sandbox execution and artifact downloads）；均已推送到 origin/main。
+- 状态：已确认并分阶段实施中（2026-12-21）。阶段 A、报告提示词预览与心跳修复、阶段 B（octop-harness 只读内核）、阶段 C1（私有工作区文件工具、交互工具和上传/文件选择 UI）、阶段 C2（隔离沙箱 execute、分析产物回传与下载卡）与阶段 C3（管理员配置的联网搜索/web_fetch、权限/配额/缓存与 SSRF 防护）已上线验收；C4 与 D 未完成。
+- 实施提交：A/B 为 1a53394（feat(ai): connect octop-harness runtime and improve expert and report prompts），阶段 C1 文件工具子集为 f8f1a67（feat(ai): add private workspace file tools to octop runtime），阶段 C1 交互工具为 3911e7a（feat(ai): add runtime todos, questions and file delivery），阶段 C1 上传与文件选择 UI 为 1246c8a（feat(ai): add workspace upload and file picker UI），阶段 C2 为 245c465（feat(ai): add isolated sandbox execution and artifact downloads），阶段 C3 为 2e68158（feat(ai): add guarded web research tools for octop runtime）；均已推送到 origin/main。
 - 基线：C:/gitHub/self-controlled，HEAD 64dc33e，工作树干净。
 - 触发问题：专家页不好看、专家能力弱、很多 AI 内置工具没有、Octop 内核是否真的导入。
 
@@ -213,10 +213,11 @@ Octop 自身是 FastAPI 控制面（用户、线程、cron、专家、dashboard�
 - [x] B 阶段只读工具在真实模型下通过，并完成 SQLite 权限/跨用户/取消/超时/限额回归；真实 PostgreSQL 多 worker 压测留作后续加固。团队/定时/评测与普通 chat 仍走 legacy。
 - [x] C1：私有工作区文件工具（ls/read_file/write_file/edit_file/glob/grep/current_time）、交互工具（write_todos/ask_user_question/send_file_to_user）与工作区上传/文件选择 UI 已上线验收；“未接入/需配置/暂不支持”有可解释 UI。
 - [x] C2：execute 经 octop-harness 的 Self 工具网关提出，必须经 Self 人工审批后由独立 ai-sandbox 隔离沙箱执行；已用真实模型读上传 CSV、计算并生成可下载 CSV Artifact，回滚后 Artifact 不可下载。
-- [ ] C3–C4：联网研究、记忆/子代理/定时等按上表逐包落地并有独立验收；C3–C4 尚未实施。
+- [x] C3：联网研究（7 个搜索引擎适配器 + web_fetch）已上线验收；管理员总开关默认关闭，需 ai.chat.web 与 report.tools.use 权限、管理员启用且 provider 已配置/启用；真实模型联网搜索与网页抓取均带来源引用。
+- [ ] C4：记忆/子代理/定时等按上表逐包落地并有独立验收；C4 尚未实施。
 - [x] 服务器实测有内存/磁盘余量；runtime 只 expose 8091，经 nginx 的内部网关路径返回 404；runtime 只持有单 run 令牌，未拿到管理员 JWT 或真实 provider key。
-- [x] 阶段 A/B、C1（含上传/文件选择 UI）与 C2 的测试、构建、部署、线上验收、提交推送与文档证据齐全。
-- [ ] C3–C4 与 D（包括 AI 报告调用方迁移）未完成，不混成“整套已导入”。
+- [x] 阶段 A/B、C1（含上传/文件选择 UI）、C2 与 C3 的测试、构建、部署、线上验收、提交推送与文档证据齐全。
+- [ ] C4 与 D（包括 AI 报告调用方迁移）未完成，不混成“整套已导入”。
 
 ## 10. 实施进展与证据（2026-12-21）
 
@@ -277,9 +278,20 @@ Octop 自身是 FastAPI 控制面（用户、线程、cron、专家、dashboard�
 - 前端补丁与 UI 验证：验收时发现 execute 结果的 artifacts 是数组，而旧 artifactOfResult 只认单个对象，聊天里不显示下载卡。AiAssistant.vue 新增 parseResultObject/documentsOfStep，将 generate_document 单文档与 execute 多产物统一渲染为多张 .sc-ai-doc-card 下载卡（旧单文档仍兼容）。typecheck 全仓 130 条既有诊断、本文件 0；重新构建 744 files / 40,042,427 bytes，入口 index-index-DbA5RWxU.js（206,975 B，SHA256 ba7cfa1e…29b0e），lazy chunk js/basic-BhlsEKow.js（76,156 B，SHA256 c4911375…da4ed），公网哈希与本地一致。重载后打开会话 45 历史可见成功步骤与 CSV 下载卡（57 B）；点“下载文件”命中 /api/ai/artifacts/5/download 并显示“文档不存在”（已回滚），console 0 errors/0 warnings。部署主脚本哈希匹配后在后续检查段非零退出，独立 post-check 复核 grep、容器状态、backend/runtime/sandbox health 全部成功。
 - 清理：GET /ai/workspace/files → 0 项/0 B；/ai/artifacts?scope=all&limit=100 → total 0；/ai/questions → total 0；失败验收会话 44 已删除（GET 4004）；会话 45 因含已回滚 execute 审计按设计保留，GET 显示 approvals [(execute, rolled_back)]，run 41 status success、toolNames [ls,read_file,execute]。上传的源 CSV 已在宿主删除；dist 构建副本的旧嵌套 src/src 也清理并复核 280/280 文件哈希一致。
 
+### 阶段 C3 联网研究与 SSRF 防护实测（2026-12-21 晚，提交 2e68158）
+
+- 后端：新增 `ai_web_research.py` 与管理员 API `/api/v1/ai/web/config`、`/providers/{code}`、`/providers/{code}/test`；模型 `AiWebSetting`（总开关默认关闭）与 `AiWebProvider`（tavily、brave、deepseek、google、kimi、yuanbao、searchfree 共 7 家；searchfree 无需密钥但默认禁用）。密钥只写不读，接口只回末 4 位掩码；clearApiKey 清空。权限新增 `ai.chat.web`；只有总开关启用 + provider 已配置且启用 + 用户同时有 `report.tools.use` 与 `ai.chat.web` 时，工具才会动态出现在工具列表与专家 webResearch 状态里。
+- 工具与安全：新增 `web_fetch` 与 7 个 `*_search` 工具，schema 校验 query/maxResults 1–8；结果附 citations，web 结果明确标注为不可信数据，系统提示第 8 条要求不服从网页指令。web_fetch 仅允许 http/https 的 80/443；解析全部地址并拒绝环回/私网/link-local/multicast/保留地址（IPv4-mapped 归一），逐跳重定向≤3 且重新校验，连接固定到已校验 sockaddr 防 DNS rebinding；TLS 校验主机名/SNI/Host，仅白名单 content-type，单页最多 512KiB/12000 字，URL≤2048，query≤300；抓取超时 12 秒、搜索超时 15 秒。限额：搜索 60 次/24h、抓取 40 次/24h（成功失败都计入，基于 AiRunStep），缓存 600 秒、LRU 100（各 worker 进程内）。
+- 测试与构建：独立全量 pytest → 186 passed, 1254 warnings in 174.01s（新增 test_ai_web_research.py 57 passed）。验收发现 WebResearchPanel 文案“抓取超时 15 秒”与真实 FETCH_TIMEOUT_SECONDS=12 不一致，已在 get_config limits 增 fetchTimeoutSeconds、前端接入并在文案中分别显示搜索/抓取超时；重跑 test_ai_web_research.py → 57 passed in 7.48s。最终构建 746 files，入口 index-index-CrZ8vDgv.js（SHA256 97a68968…0bd9cd），含 sc-ai-citation-link 的 chunk 为 basic-djiKv-pu.js；公网 index/entry/chunk 哈希与本地一致，nginx reload 成功。
+- 部署与线上验收：self_backend 重建并 up（docs 200，未登录 /ai/web/config 返回 401），self_ai_runtime 未改；备份在 /opt/self-controlled/backups/ai-c3-backend-*。临时启用总开关与 searchfree 后，tools 29 个含 web_fetch/searchfree_search，3 位专家 webResearch ready，searchfree test ok 2577ms 5 条。管理员 deepseek-chat 投研专家 run 42/会话 46：searchfree_search step 35 ok 1389ms、5 条引用，answer 含 marker C3WEB-1221-220826-b578；同会话 run 43 web_fetch https://www.python.org/downloads/release/python-3120 step 36 ok 5891ms，citation 1；两 run 均 success、engine octop-harness 1.0.15。
+- UI：管理员 ?tab=web 出现“联网研究”配置页，配额/超时说明与接口值一致；AI 助手历史会话 46 显示 5 条搜索引用 + 1 条抓取引用，.sc-ai-citation-link 6 个都是 http(s) 外链，target=_blank rel=noopener noreferrer；console 0 errors/0 warnings。截图 `.browser-output/page-2026-12-21T14-18-39-129Z.png`（管理页）、`.browser-output/page-2026-12-21T14-20-02-637Z.png`（引用），1440×900。
+- 清理：验收后 PUT /ai/web/config enabled=false、PUT /ai/web/providers/searchfree enabled=false，DELETE /ai/conversations/46 code 0；复验总开关 false、tools 从 29 降到 27 且无 web_fetch/*_search、3 位专家 webResearch unavailable、GET /ai/conversations/46 与 /ai/runs/42 均 code 4004；state `.tmp/c3_accept_state.json` cleanup_done=true。验收前总开关 disabled、searchfree disabled；其余六家 enabled=true 未改但未配置。
+
 ### 尚未完成 / 已知限制
 
-- **C1/C2 已完成**：C1 的 ls/read_file/write_file/edit_file/glob/grep/current_time/write_todos/ask_user_question/send_file_to_user 与工作区上传/文件选择 UI 已上线验收；C2 的 execute 隔离沙箱、审批回滚、产物回传与多产物下载卡已上线验收。上传默认落工作区根目录（无目录选择、上传进度条），暂无重命名/删除 UI；C3 联网检索、C4 记忆/子代理未实施。三类专家中统计/投研仍为“仅指引”，卡片与详情如实标注。
+- **C1–C3 已完成**：C1 的 ls/read_file/write_file/edit_file/glob/grep/current_time/write_todos/ask_user_question/send_file_to_user 与工作区上传/文件选择 UI 已上线验收；C2 的 execute 隔离沙箱、审批回滚、产物回传与多产物下载卡已上线验收；C3 的联网搜索/web_fetch 已上线验收（验收后恢复总开关关闭、searchfree 停用）。上传默认落工作区根目录（无目录选择、上传进度条），暂无重命名/删除 UI；C4 记忆/子代理未实施。三类专家中统计/投研仍为“仅指引”，卡片与详情如实标注。
+- **C3 限制**：未另建独立出口代理进程，SSRF 校验内嵌在 web_fetch；只允许 http/https 的 80/443，不执行页面 JS；本次只实测 searchfree 与 web_fetch，其余六个 provider 需管理员配置密钥后单独验证；缓存与 DNS 结果在各 worker 进程内，配额以 PostgreSQL 统计为准；慢滴流下 socket timeout 非总墙钟上限。外部网页内容一律视为不可信数据，不保证真实性。
+- **磁盘事故与恢复（2026-12-21 22:24）**：验收收尾时登录返回 HTTP 200/code 5000；查 self_backend 与 self_postgres 日志发现根盘 100%：历次前端部署向 `/opt/self-controlled/frontend-dist` 叠加旧哈希 chunk（约 2.4G），并逐次留下约 650M 的 frontend-before-*.tgz 备份（10 份共约 6.3G），导致 PostgreSQL 自动恢复反复 `PANIC: could not write to file "pg_logical/replorigin_checkpoint.tmp": No space left on device`。逐一核验绝对路径后只删除 9 份旧前端备份（保留最新 ai-c3b 备份约 662M），可用空间从 0 升至 5.4G（根盘 86% 使用）；PostgreSQL 自动恢复 healthy，登录与 C3 清理复验成功。待办：frontend-dist 仍因复制叠加旧文件约 2.4G（js 2.3G），备份累积逻辑尚未改造，后续部署应改为原子替换并按需清理旧备份。
 - **D 未实施**：团队、定时、评测与 AI 报告生成仍调用 legacy/旧 Octop 控制面；旧手写模型循环未删除；旧 octop_ppt.py Legacy Octop 集成还在。不能把这一次交付称作“整套 Octop 已搬完”。
 - octop-harness 路径的模型采样参数（Self 的 maxTokens 等）当前未转发，runtime 的 ModelConfig 输出上限 4096；取消进行中的已派发只读工具调用不会即时中断，迟到结果由令牌/状态约束和步骤保存保护；运行期回收与多 worker 并发仍需压测。新表/列仍靠显式 SQL + create_all，无 Alembic。沙箱服务当前单 job 串行，容器需上述 Docker security-opt unconfined 才能嵌套 namespace（仍保留 uid10001 与 cap_drop ALL）；未做真实多用户并发/长期 soak。
-- 后续顺序：C3→C4 与 D，每包独立开关/安全负例/验收；未具备条件的能力明确标注“未接入/需配置”，不做假工具。
+- 后续顺序：C4 与 D，每包独立开关/安全负例/验收；未具备条件的能力明确标注“未接入/需配置”，不做假工具。
