@@ -2,7 +2,7 @@
 
 - 日期：2026-12-18
 - 状态：已确认并分阶段实施中（2026-12-21）。阶段 A、报告提示词预览与心跳修复、阶段 B（octop-harness 只读内核）、阶段 C1 私有工作区文件工具子集已上线；C1 其余交互工具、C2–C4 与 D 未完成。
-- 实施提交：1a53394（feat(ai): connect octop-harness runtime and improve expert and report prompts），已推送到 origin/main；该提交基于远端 81c1b1f 的 skills 文档同步。
+- 实施提交：A/B 为 1a53394（feat(ai): connect octop-harness runtime and improve expert and report prompts），阶段 C1 文件工具子集为 f8f1a67（feat(ai): add private workspace file tools to octop runtime）；均已推送到 origin/main。
 - 基线：C:/gitHub/self-controlled，HEAD 64dc33e，工作树干净。
 - 触发问题：专家页不好看、专家能力弱、很多 AI 内置工具没有、Octop 内核是否真的导入。
 
