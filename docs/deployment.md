@@ -61,13 +61,20 @@ scp dist.tgz ubuntu@<SERVER_IP>:/tmp/
 
 ### 3.3 替换（注意顺序）
 
+先解包到临时目录并校验，再用 rsync 原地删除同步。不要重命名或替换 `frontend-dist` 目录本身：它是容器 bind mount，inode 变了会 403。
+
 ```bash
 cd /opt/self-controlled
-# 必须保留目录本身，只清空内容，否则 bind mount 会指向旧 inode → 403
-find frontend-dist -mindepth 1 -delete
-tar xzf /tmp/dist.tgz -C frontend-dist
+rm -rf /tmp/dist-extracted && mkdir -p /tmp/dist-extracted
+tar xzf /tmp/dist.tgz -C /tmp/dist-extracted
+test -f /tmp/dist-extracted/index.html
+rsync -a --delete /tmp/dist-extracted/ frontend-dist/
 # nginx 是挂载目录，静态文件替换不需要重启
 ```
+
+不要用 `cp -r /tmp/dist-extracted/. frontend-dist/`：Vite 的哈希文件名每次构建都不同，旧 chunk 不会被覆盖，会不断累积。2026-12-21 曾因多次复制累积到约 2.4G、60474 个文件并占满磁盘，连带 PostgreSQL 无法写 WAL 而触发恢复。替换后用公网 `index.html` 引用的新入口 hash 验证。
+
+备份先用压缩归档（如 `/opt/self-controlled/backups/frontend-dist-<标记>.tgz`），确认新版本可用后轮换旧备份；旧版旧 chunk 很多时，即使压缩归档也可能每份数百 MB，不要长期累积多份。
 
 ## 4. 后端部署
 
