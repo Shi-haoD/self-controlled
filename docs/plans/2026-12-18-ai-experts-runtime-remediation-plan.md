@@ -1,8 +1,8 @@
 # AI 专家展示与 Octop 运行时接入整改计划
 
 - 日期：2026-12-18
-- 状态：已确认并分阶段实施中（2026-12-21）。阶段 A、报告提示词预览与心跳修复、阶段 B（octop-harness 只读内核）、阶段 C1（私有工作区文件工具和交互工具）已上线；C2–C4 与 D 未完成。
-- 实施提交：A/B 为 1a53394（feat(ai): connect octop-harness runtime and improve expert and report prompts），阶段 C1 文件工具子集为 f8f1a67（feat(ai): add private workspace file tools to octop runtime）；均已推送到 origin/main；阶段 C1 交互工具为 3911e7a（feat(ai): add runtime todos, questions and file delivery）。
+- 状态：已确认并分阶段实施中（2026-12-21）。阶段 A、报告提示词预览与心跳修复、阶段 B（octop-harness 只读内核）、阶段 C1（私有工作区文件工具、交互工具和上传/文件选择 UI）已上线；C2–C4 与 D 未完成。
+- 实施提交：A/B 为 1a53394（feat(ai): connect octop-harness runtime and improve expert and report prompts），阶段 C1 文件工具子集为 f8f1a67（feat(ai): add private workspace file tools to octop runtime），阶段 C1 交互工具为 3911e7a（feat(ai): add runtime todos, questions and file delivery），阶段 C1 上传与文件选择 UI 为 1246c8a（feat(ai): add workspace upload and file picker UI）；均已推送到 origin/main。
 - 基线：C:/gitHub/self-controlled，HEAD 64dc33e，工作树干净。
 - 触发问题：专家页不好看、专家能力弱、很多 AI 内置工具没有、Octop 内核是否真的导入。
 
@@ -211,9 +211,11 @@ Octop 自身是 FastAPI 控制面（用户、线程、cron、专家、dashboard�
 - [x] 专家 API 的可用性来自真实 runtime 健康、模型服务商与技能状态；`legacy` 不再被显示为 octop-harness。
 - [x] 阶段 B：管理员的专家 agent 请求经 HarnessAgent 1.0.15 执行，run/SSE 带 engine、engineVersion、traceId；实测调用 project_overview。
 - [x] B 阶段只读工具在真实模型下通过，并完成 SQLite 权限/跨用户/取消/超时/限额回归；真实 PostgreSQL 多 worker 压测留作后续加固。团队/定时/评测与普通 chat 仍走 legacy。
-- [ ] C1/C2/C3/C4 每包按上表落地并有验收；“未接入/需配置/暂不支持”有可解释 UI。**C1 已完成私有工作区文件工具（ls/read_file/write_file/edit_file/glob/grep/current_time）和交互工具（write_todos/ask_user_question/send_file_to_user），尚缺上传/选文件 UI；C2–C4 尚未实施。**
+- [x] C1：私有工作区文件工具（ls/read_file/write_file/edit_file/glob/grep/current_time）、交互工具（write_todos/ask_user_question/send_file_to_user）与工作区上传/文件选择 UI 已上线验收；“未接入/需配置/暂不支持”有可解释 UI。
+- [ ] C2–C4：每包按上表落地并有独立验收；C2–C4 尚未实施。
 - [x] 服务器实测有内存/磁盘余量；runtime 只 expose 8091，经 nginx 的内部网关路径返回 404；runtime 只持有单 run 令牌，未拿到管理员 JWT 或真实 provider key。
-- [ ] 测试、构建、部署、线上验收、提交推送与文档证据齐全；阶段 A/B 与 C1（文件工具+交互工具）已交付并有证据，C2–C4 与 D（包括 AI 报告调用方迁移）未完成，不混成“整套已导入”。
+- [x] 阶段 A/B 与 C1（含上传/文件选择 UI）的测试、构建、部署、线上验收、提交推送与文档证据齐全。
+- [ ] C2–C4 与 D（包括 AI 报告调用方迁移）未完成，不混成“整套已导入”。
 
 ## 10. 实施进展与证据（2026-12-21）
 
@@ -252,9 +254,19 @@ Octop 自身是 FastAPI 控制面（用户、线程、cron、专家、dashboard�
 - 浏览器 UI（15:05 构建后重载，入口 index-index-B_Yr_1xB.js）：历史会话中已答卡显示“验收颜色/ask_user_question/已回答/你的回答 蓝色”；再在同会话发送一次 ask_user_question 请求，pending 卡真实出现（等待回答、橙色/绿色自定义选项、自由输入、提交/跳过、到期倒计时）；点“绿色”→aria-pressed=true→提交后卡片 is-answered，回复为“已收到UI颜色：绿色”。待答时 run 未结束，提交后自动继续并释放占用。
 - 清理：核验后删除本次验收的会话 36/37/38/39/40/41（含两个断流 cancelled 孤儿 run 和一次 busy 空会话），GET /ai/questions 与 /ai/artifacts 返回空；SSH 删除工作区种子 notes/c1-interaction-send-1797849818952.md 后宿主机工作区无测试文件。会话 35 与此前的审批 7 属于已回滚的文件工具审计，按设计保留，API 拒绝删除有写审计的会话。
 
+### 阶段 C1 工作区上传与文件选择 UI 实测（2026-12-21 晚，提交 1246c8a）
+
+- 上传 API：`GET /api/v1/ai/workspace/files`（只返回当前账号文件元数据）与 `POST /api/v1/ai/workspace/files`（multipart，单文件 ≤10MiB）。路径规范化拒绝路径穿越；白名单扩展名，账号 100MiB/200 文件配额，覆盖写保留 `.versions` 快照，原子落盘；上传/列表只作用于当前登录用户的私有工作区。
+- 后端回归：新增 upload/list/quota/owner isolation 测试；全量 `pytest tests -q -p no:cacheprovider` → 125 passed, 1118 warnings in 142.17s；`git diff --check` 通过。后端包 `.sshtmp/backend-ai-c1-upload.tgz` 已备份并重建部署；生产 self_backend、self_ai_runtime、self_frontend 正常，docs 200。
+- 前端：AiAssistant 新增“工作区文件”入口与 el-dialog（上传、用量、搜索、复选框多选、取消、引用所选文件）、composer 已选文件 chips、发送后被接受才清空失败保留；上传/列表经 `api/ai/index.ts`。typecheck 全仓 130 条既有诊断、改动文件 0；build 成功 744 files / 40,042,045 bytes，入口 `index-index-CE1jxAt4.js`（SHA256 f48f281a931b22019dcd0cdb6a80d5f0d9472de2b015dbfa1077511f58b34a69），lazy chunk `js/basic-cdaxKtYh.js`（75,774 bytes，SHA256 8aa35f8be9ae6f5364b4e68bb6c0013125dafd32445d2cff97c616b40e0ec218）包含新 UI；公网哈希一致，nginx reload 成功。
+- 网页验收（管理员，deepseek-chat，小办专家，engine octop-harness 1.0.15）：通过 UI 上传本地 77 字节 `UIC1-1797852728411.txt`，文件弹窗出现该行并自动勾选（存储 151 B / 100.0 MB，已勾选 1 个），点“引用所选文件 (1)”后弹窗关闭且 composer 出现文件 chip。用输入框发送“请读取我引用的工作区文件，只告诉我其中的验收标记和两个数值的和，不要写文件。”后请求自动附加 `[工作区文件]` 路径清单，chips 清空。
+- 真实 run 39 / 会话 43：assistant runStatus success、engine octop-harness；step 29 `read_file` ok=true 4ms，参数 `path=UIC1-1797852728411.txt`，结果返回四行内容；最终答复包含验收标记 UIC1-1797852728411 与数值和 100。
+- 浏览器 console 0 errors / 0 warnings；1440×900 下 dialog 920×760 居中（x260,y45），元素越界 0，文档横向溢出 0；Esc 第一次只关文件弹窗、主对话保留，第二次关主对话后 FAB 恢复。浅色截图记录：`.browser-output/page-2026-12-21T11-35-31-154Z.png`。
+- 清理：DELETE `/ai/conversations/43` 与 `/ai/conversations/42` 均 code 0，GET 返回 4004；GET `/ai/artifacts` 与 `/ai/questions` total 0；SSH 删除两个验收上传（UI 文件 sha256 7380a0f9…e4a08；API 上传的 `uploads/验收数据-1221-191148.csv` sha256 9dbea807…d0f701），工作区无测试文件。会话 35 的已回滚写审批按审计设计保留。
+
 ### 尚未完成 / 已知限制
 
-- **C1 主体完成，仍缺上传/文件选择 UI**：ls/read_file/write_file/edit_file/glob/grep/current_time/write_todos/ask_user_question/send_file_to_user 已接出并线上验收；用户还不能从界面选择/上传文件到私有工作区（目前需工作区已有文件）；C2 沙箱 execute、C3 联网检索、C4 记忆/子代理未实施。三类专家中统计/投研仍为“仅指引”，卡片与详情如实标注。
+- **C1 已完成**：ls/read_file/write_file/edit_file/glob/grep/current_time/write_todos/ask_user_question/send_file_to_user 与工作区上传/文件选择 UI 已上线验收；上传默认落工作区根目录（无目录选择、上传进度条），暂无重命名/删除 UI；C2 沙箱 execute、C3 联网检索、C4 记忆/子代理未实施。三类专家中统计/投研仍为“仅指引”，卡片与详情如实标注。
 - **D 未实施**：团队、定时、评测与 AI 报告生成仍调用 legacy/旧 Octop 控制面；旧手写模型循环未删除；旧 octop_ppt.py Legacy Octop 集成还在。不能把这一次交付称作“整套 Octop 已搬完”。
 - octop-harness 路径的模型采样参数（Self 的 maxTokens 等）当前未转发，runtime 的 ModelConfig 输出上限 4096；取消进行中的已派发只读工具调用不会即时中断，迟到结果由令牌/状态约束和步骤保存保护；运行期回收与多 worker 并发仍需压测。新表/列仍靠显式 SQL + create_all，无 Alembic。
-- 后续顺序：C1 剩余上传/文件选择 UI → C2→C3→C4 与 D，每包独立开关/安全负例/验收；未具备条件的能力明确标注“未接入/需配置”，不做假工具。
+- 后续顺序：C2→C3→C4 与 D，每包独立开关/安全负例/验收；未具备条件的能力明确标注“未接入/需配置”，不做假工具。
