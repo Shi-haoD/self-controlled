@@ -3518,7 +3518,11 @@ async def octop_task(
 # ---------------------------------------------------------------------------
 # 「我的 PPT」逐页图片 / 下载：挂在 /report 前缀下（外网只放行 /api/report|ppt|...）
 # ---------------------------------------------------------------------------
-@router.get("/ppt/doc/{doc_id}/slides", summary="我的 PPT 逐页图片（report 前缀别名）")
+@router.get(
+    "/ppt/doc/{doc_id}/slides",
+    summary="我的 PPT 逐页图片（report 前缀别名）",
+    dependencies=[Depends(require_perm("report.ai.view"))],
+)
 async def doc_slides_alias(
     doc_id: int,
     refresh: int = Query(0),
@@ -3529,7 +3533,11 @@ async def doc_slides_alias(
     return await _impl(doc_id=doc_id, refresh=refresh, db=db, current_user=current_user)
 
 
-@router.get("/ppt/doc/{doc_id}/file", summary="下载我的 PPT（report 前缀别名）")
+@router.get(
+    "/ppt/doc/{doc_id}/file",
+    summary="下载我的 PPT（report 前缀别名）",
+    dependencies=[Depends(require_perm("report.ai.view"))],
+)
 async def doc_file_alias(
     doc_id: int,
     db=Depends(get_db),

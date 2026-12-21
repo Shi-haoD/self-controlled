@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
-from app.core.perms import require_perm
+from app.core.perms import is_superuser, require_perm
 from app.models.biz import BizPptTemplate
 from app.models.user import User
 from app.utils.response import fail_response, success_response
@@ -696,6 +696,9 @@ async def doc_slides(
     row = db.query(BizPptDoc).filter(BizPptDoc.id == doc_id).first()
     if not row or not row.file_url:
         return fail_response(message="这份 PPT 没有原始文件（可能是手写的）", code=4004)
+    owner = (row.username or "").strip()
+    if owner and owner != (current_user.username or "").strip() and not is_superuser(current_user, db):
+        return fail_response(message="无权访问该 PPT", code=4003)
     path = os.path.join(UPLOAD_DIR, row.file_url.replace("/uploads/", ""))
     if not os.path.exists(path):
         return fail_response(message="文件不存在", code=4004)
@@ -735,6 +738,9 @@ async def doc_file(
     row = db.query(BizPptDoc).filter(BizPptDoc.id == doc_id).first()
     if not row or not row.file_url:
         return fail_response(message="文件不存在", code=4004)
+    owner = (row.username or "").strip()
+    if owner and owner != (current_user.username or "").strip() and not is_superuser(current_user, db):
+        return fail_response(message="无权访问该 PPT", code=4003)
     path = os.path.join(UPLOAD_DIR, row.file_url.replace("/uploads/", ""))
     if not os.path.exists(path):
         return fail_response(message="文件不存在", code=4004)

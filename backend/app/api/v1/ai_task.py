@@ -2331,6 +2331,7 @@ def _file_kind_of(url: str) -> str:
 
 def markdown_to_slides(md: str, title: str) -> List[Dict[str, Any]]:
     """把 markdown 报告转成 PPTist 幻灯片 JSON（我的 PPT 编辑器能直接打开）"""
+    import html as _html
     import re as _re
 
     lines = (md or "").splitlines()
@@ -2357,6 +2358,7 @@ def markdown_to_slides(md: str, title: str) -> List[Dict[str, Any]]:
         sections = [{"title": title or "报告", "lines": ["（无内容）"]}]
 
     slides: List[Dict[str, Any]] = []
+    cover_title = _html.escape(str(sections[0]["title"] or title))
     # 首页封面
     slides.append(
         {
@@ -2368,7 +2370,7 @@ def markdown_to_slides(md: str, title: str) -> List[Dict[str, Any]]:
                     "top": 200,
                     "width": 880,
                     "height": 120,
-                    "content": f"<p style='font-size:40px;font-weight:700;color:#fff'>{sections[0]['title'] or title}</p>",
+                    "content": f"<p style='font-size:40px;font-weight:700;color:#fff'>{cover_title}</p>",
                 },
                 {
                     "type": "text",
@@ -2382,8 +2384,10 @@ def markdown_to_slides(md: str, title: str) -> List[Dict[str, Any]]:
         }
     )
     for sec in sections:
+        safe_title = _html.escape(str(sec["title"]))
         body = "".join(
-            f"<p style='font-size:18px;line-height:1.9;margin:0 0 6px'>· {x}</p>" for x in sec["lines"][:9]
+            f"<p style='font-size:18px;line-height:1.9;margin:0 0 6px'>· {_html.escape(str(x))}</p>"
+            for x in sec["lines"][:9]
         )
         slides.append(
             {
@@ -2395,7 +2399,7 @@ def markdown_to_slides(md: str, title: str) -> List[Dict[str, Any]]:
                         "top": 40,
                         "width": 900,
                         "height": 70,
-                        "content": f"<p style='font-size:28px;font-weight:700;color:#0F172A'>{sec['title']}</p>",
+                        "content": f"<p style='font-size:28px;font-weight:700;color:#0F172A'>{safe_title}</p>",
                     },
                     {
                         "type": "text",
