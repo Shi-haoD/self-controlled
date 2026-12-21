@@ -1,8 +1,8 @@
 # AI 专家展示与 Octop 运行时接入整改计划
 
 - 日期：2026-12-18
-- 状态：已确认并分阶段实施中（2026-12-22）。阶段 A、报告提示词预览与心跳修复、阶段 B（octop-harness 只读内核）、阶段 C1（私有工作区文件工具、交互工具和上传/文件选择 UI）、阶段 C2（隔离沙箱 execute、分析产物回传与下载卡）、阶段 C3（管理员配置的联网搜索/web_fetch、权限/配额/缓存与 SSRF 防护）与阶段 C4（用户隔离记忆、单轮只读委派、Self 定时任务工具与记忆管理页）已上线验收；D 未完成。
-- 实施提交：A/B 为 1a53394（feat(ai): connect octop-harness runtime and improve expert and report prompts），阶段 C1 文件工具子集为 f8f1a67（feat(ai): add private workspace file tools to octop runtime），阶段 C1 交互工具为 3911e7a（feat(ai): add runtime todos, questions and file delivery），阶段 C1 上传与文件选择 UI 为 1246c8a（feat(ai): add workspace upload and file picker UI），阶段 C2 为 245c465（feat(ai): add isolated sandbox execution and artifact downloads），阶段 C3 为 2e68158（feat(ai): add guarded web research tools for octop runtime），阶段 C4 为 e282cf8（feat(ai): add C4 memory, delegation and scheduled task agent tools）；均已推送到 origin/main。
+- 状态：已确认并分阶段实施中（2026-12-22）。阶段 A、报告提示词预览与心跳修复、阶段 B（octop-harness 只读内核）、阶段 C1（私有工作区文件工具、交互工具和上传/文件选择 UI）、阶段 C2（隔离沙箱 execute、分析产物回传与下载卡）、阶段 C3（管理员配置的联网搜索/web_fetch、权限/配额/缓存与 SSRF 防护）与阶段 C4（用户隔离记忆、单轮只读委派、Self 定时任务工具与记忆管理页）已上线验收；阶段 D 的共享 runtime 分发与 AI 报告文本生成迁移已上线验收，旧 legacy 循环、旧 PPT 链路与遗留项尚未收口。
+- 实施提交：A/B 为 1a53394（feat(ai): connect octop-harness runtime and improve expert and report prompts），阶段 C1 文件工具子集为 f8f1a67（feat(ai): add private workspace file tools to octop runtime），阶段 C1 交互工具为 3911e7a（feat(ai): add runtime todos, questions and file delivery），阶段 C1 上传与文件选择 UI 为 1246c8a（feat(ai): add workspace upload and file picker UI），阶段 C2 为 245c465（feat(ai): add isolated sandbox execution and artifact downloads），阶段 C3 为 2e68158（feat(ai): add guarded web research tools for octop runtime），阶段 C4 为 e282cf8（feat(ai): add C4 memory, delegation and scheduled task agent tools），阶段 D 为 b50f722（feat(ai): unify team eval scheduler and report generation on runtime）；均已推送到 origin/main。
 - 基线：C:/gitHub/self-controlled，HEAD 64dc33e，工作树干净。
 - 触发问题：专家页不好看、专家能力弱、很多 AI 内置工具没有、Octop 内核是否真的导入。
 
@@ -210,14 +210,15 @@ Octop 自身是 FastAPI 控制面（用户、线程、cron、专家、dashboard�
 - [x] 阶段 A：专家页按能力入口重构，卡片的“开始对话”已实机预选专家并开启只读工具；查看能力抽屉展示真实技能状态。三档屏宽/深色已抽查，仍需按第 10 节记录补齐全量矩阵。
 - [x] 专家 API 的可用性来自真实 runtime 健康、模型服务商与技能状态；`legacy` 不再被显示为 octop-harness。
 - [x] 阶段 B：管理员的专家 agent 请求经 HarnessAgent 1.0.15 执行，run/SSE 带 engine、engineVersion、traceId；实测调用 project_overview。
-- [x] B 阶段只读工具在真实模型下通过，并完成 SQLite 权限/跨用户/取消/超时/限额回归；真实 PostgreSQL 多 worker 压测留作后续加固。团队/定时/评测与普通 chat 仍走 legacy。
+- [x] B 阶段只读工具在真实模型下通过，并完成 SQLite 权限/跨用户/取消/超时/限额回归；真实 PostgreSQL 多 worker 压测留作后续加固。
 - [x] C1：私有工作区文件工具（ls/read_file/write_file/edit_file/glob/grep/current_time）、交互工具（write_todos/ask_user_question/send_file_to_user）与工作区上传/文件选择 UI 已上线验收；“未接入/需配置/暂不支持”有可解释 UI。
 - [x] C2：execute 经 octop-harness 的 Self 工具网关提出，必须经 Self 人工审批后由独立 ai-sandbox 隔离沙箱执行；已用真实模型读上传 CSV、计算并生成可下载 CSV Artifact，回滚后 Artifact 不可下载。
 - [x] C3：联网研究（7 个搜索引擎适配器 + web_fetch）已上线验收；管理员总开关默认关闭，需 ai.chat.web 与 report.tools.use 权限、管理员启用且 provider 已配置/启用；真实模型联网搜索与网页抓取均带来源引用。
 - [x] C4：已上线 memory_search/get/save、agent_list/ask_agent/task 与 cronjob_list/get/create/update/delete；新增 ai.chat.memory/delegate/schedule 权限门控；记忆仅本人可读可删并在「记忆」页可查/搜/删；task/ask_agent 是一次性只读模型委派并写 AiDelegation 审计；cronjob_* 只写 Self 的 AiSchedule，不接 Octop cron。完整 Octop memory/cron 未接，委派也不是完整子代理循环。
 - [x] 服务器实测有内存/磁盘余量；runtime 只 expose 8091，经 nginx 的内部网关路径返回 404；runtime 只持有单 run 令牌，未拿到管理员 JWT 或真实 provider key。
-- [x] 阶段 A/B、C1（含上传/文件选择 UI）、C2、C3 与 C4 的测试、构建、部署、线上验收、提交推送与文档证据齐全。
-- [ ] D（包括 AI 报告调用方迁移）未完成；C4 的记忆、单轮只读委派与 Self 定时工具不等于整套 Octop 已导入。
+- [x] 阶段 A/B、C1（含上传/文件选择 UI）、C2、C3、C4 及 D 的共享 runtime 分发与 AI 报告文本迁移的测试、部署、线上验收与文档证据齐全。
+- [x] D（调用方统一与 AI 报告文本迁移）：普通 chat、团队、评测、定时任务（execute_schedule）共用 `ai_runtime.agent_runner_for`；报告文本 md/docx/pdf 在 octop_harness 开关下经同一 runtime 执行，workspace/权限/审批语义不变。
+- [ ] D 的删除与遗留链路未完成：`ai_agent.py` 手写 legacy loop 保留作回退，PPT 生成仍走旧 Octop 控制面，旧报告链 legacy 与旧 Octop 路由尚未删除。
 
 ## 10. 实施进展与证据（2026-12-21）
 
@@ -228,7 +229,7 @@ Octop 自身是 FastAPI 控制面（用户、线程、cron、专家、dashboard�
 - **AI 报告假超时修复**：_progress/_heartbeat 真正刷新 heartbeatAt/updated 并原子落盘，任务读写加锁，_finish 置 finished 停止心跳；octop_task 用 max(heartbeatAt, updated, start) 判 4 分钟无心跳。
 - **阶段 B 真内核**：新增独立 ai-runtime 容器（Python 3.12-slim、非 root、锁 octop-harness==1.0.15），只在 self_net 内 expose 8091。新增 Self 侧 ai_runtime.py 客户端/事件归一化、run 级模型网关和 MCP 工具网关（/api/v1/ai/internal/runtime/*），用短时 run 令牌，不把用户/管理员 JWT 或真实 provider key 交入 runtime。模型网关只对 OpenAI-compatible provider 开新引擎；其他 protocol 回退 legacy。
 - **数据与开关**：显式幂等 SQL 迁移为 ai_run 新增 engine、engine_version、trace_id（旧行回填 legacy）；新 AiRun 写入真实引擎；run_start/run 详情/会话消息/运行列表可看到引擎。SC_AI_AGENT_ENGINE=octop_harness 已切生产，回退只需改 legacy 并重建 backend。
-- **B 阶段边界**：runtime 只允许 Self 的只读工具安全子集并每次工具调用重查用户状态/角色权限/限额；write、query_readonly、tail_logs 不开放；每用户并发仍复用 AiRunLease。普通 chat、团队、定时、评测仍走 legacy。
+- **B 阶段边界**：runtime 只允许 Self 的只读工具安全子集并每次工具调用重查用户状态/角色权限/限额；write、query_readonly、tail_logs 不开放；每用户并发仍复用 AiRunLease。B 阶段当时普通 chat、团队、定时、评测仍走 legacy（D 阶段已统一，见下文）。
 - **阶段 C1（私有工作区文件工具子集，2026-12-21 追加）**：工具网关新增 ls、read_file、write_file、edit_file、glob、grep、current_time；每用户文件在 backend 的 /app/data/ai_workspace/u{user_id}，生产挂载持久卷 /opt/self-controlled/ai-workspace:/app/data/ai_workspace（uid 1000）。路径规范化拒绝 ..、绝对路径、符号链接逃逸和 .versions；读文件最多 512KiB/400 行，写文件最多 200KiB，edit 前保存版本。write_file/edit_file 继续必须经 AiApproval 人工批准，走 AiWriteAction/租约保护，可回滚。运行和每次工具调用仍重新校验账号/权限/总数上限。工作区文件工具是账号全局权限内的 Agent 基础能力，不被技能 allowed_tools 二次收窄；技能白名单继续约束业务只读工具。前端工具开关统一改称“Agent 工具”。
 - **阶段 C1 交互工具（2026-12-21 追加）**：新增 write_todos、ask_user_question、send_file_to_user。write_todos 校验 1–20 项并以 AiRunStep 持久化；ask_user_question 创建 owner 绑定、180 秒过期的 AiQuestion 并暂停 run，通过 /api/v1/ai/questions 回答/跳过，SSE 新增 question_required/question_resolved，取消或到期自动收尾；send_file_to_user 只把当前用户私有工作区文件登记为 AiArtifact 并复用既有下载权限。三者继续走 run 令牌、每次权限重验、调用总数上限和步骤审计；新增 AiQuestion 表并在删除会话时级联清理；前端新增待回答问题卡（选项/自由输入/跳过）、已答历史卡、答案回填与“Agent 工具”文案。
 
@@ -238,7 +239,7 @@ Octop 自身是 FastAPI 控制面（用户、线程、cron、专家、dashboard�
 - 生产容器：self_ai_runtime healthy；self_backend 环境 SC_AI_AGENT_ENGINE=octop_harness；/healthz 返回 engine=octop-harness、engineVersion=1.0.15；nginx 对 /api/v1/ai/internal/runtime/ 返回 404；后端 docs 200。数据库迁移备份在服务器 backups/ai-runtime-*。
 - 真实模型验收：小办专家 run 28 / 会话 34，run_start 带 engine=octop-harness、engineVersion=1.0.15、traceId=96910d28e2fb4d7bbeb2bc7a1cd523c1；模型调用 project_overview，tool_result ok=true 26 ms，最终回答给出真实库表/接口/数据集统计，run 详情和会话历史均可追溯；验收后已核验内容并删除这条验收会话（其 run 随之不可访问）。
 - 浏览器验收：新专家页实机截图，3 卡全部首屏可见；“开始对话”打开助手并显示“小办 · 办公自动化 / 办公文档工作流·v1”，只读工具开关 is-checked；“查看能力”抽屉显示 octop-harness 1.0.15 和真实技能状态。
-- 报告预览实机：选 Word + octop 专家后只出现待确认预览（811 字完整 prompt、1218 字数据摘要），未创建任务；点击“确认并发送给专家”后生成任务 d463f0ef3c06。任务耗时约 5 分 20 秒成功产出 6195 字报告和 187KB report.docx（页面自动下载），在旧 4 分钟心跳阈值之后仍正常完成，验证假超时已修。这次实机生成仍走旧 Octop 控制面 http://octop:8088，接入新 runtime 属于后续 D 的未完成项。
+- 报告预览实机：选 Word + octop 专家后只出现待确认预览（811 字完整 prompt、1218 字数据摘要），未创建任务；点击“确认并发送给专家”后生成任务 d463f0ef3c06。任务耗时约 5 分 20 秒成功产出 6195 字报告和 187KB report.docx（页面自动下载），在旧 4 分钟心跳阈值之后仍正常完成，验证假超时已修。这次实机生成当时仍走旧 Octop 控制面 http://octop:8088（该预览生成的首版证据）；D 阶段已把报告文本生成迁到新 runtime，见下文。
 
 ### 阶段 C1 文件工具子集实测（2026-12-21）
 
@@ -299,12 +300,27 @@ Octop 自身是 FastAPI 控制面（用户、线程、cron、专家、dashboard�
 - 真实模型定时验收：run 48/会话 51 的 `cronjob_create`（approval 12）创建用户 1 的 schedule id 2（名称 C4定时验收-…，interval 45 分钟，默认暂停、通知开）；run 49/会话 52 先 `cronjob_get` 再 `cronjob_update`（approval 13）改为名称 …-v2、1440 分钟、enabled=true、notify=false，nextRunAt 2026-12-23 00:12:09；回滚 approval 13 后恢复原名/暂停/45 分钟/通知开。run 50/会话 53 的 `cronjob_delete`（approval 14）后 schedule 不存在；回滚恢复为 id 3（同原字段）；随后 `DELETE /ai/schedules/3` 完成清理，`GET /ai/schedules` 为 `total=0`。
 - 清理与保留：`GET /ai/memories`、`GET /ai/schedules` 均清零，`GET /ai/agent/tools` 仍为 38 项；已删除无审批的会话 48/49/50（GET 返回 4004）。会话 47、51、52、53、54 含已执行或已回滚的审批写记录，按审计保护设计保留（approval 11 rolled_back；12 executed；13 rolled_back；14 rolled_back；15 executed，其记忆已在 UI 删除）；`ai_delegation` 的 3 条委派审计也保留。验收前 web 联网研究仍为关闭，本轮未改其开关。
 
+### 阶段 D 共享 runtime 分发与 AI 报告文本迁移实测（2026-12-22 凌晨，提交 b50f722）
+
+- 调用方统一：新增 `ai_runtime.agent_runner_for(provider)`，按 `choose_agent_engine`/provider 分发到 `run_runtime_agent_events` 或 legacy `ai_agent.run_agent_events`（保留开关/非 OpenAI-compatible 回退）。普通 AI 助手 chat、团队 run、评测 case run、`ai_scheduler.execute_schedule` 与报告文本生成均接入；团队整个多成员 run 沿用同一 `run_lease_token`，每个成员各自写 `ai_runs` 的 engine/engineVersion/traceId。定时/团队/评测继续只用已授权 allowed_tool_names 并排除写工具。
+- AI 报告文本迁移：新增 `SC_AI_REPORT_ENGINE`，缺省跟随 `SC_AI_AGENT_ENGINE`；当为 octop_harness 时 `/report/ppt/octop/confirm` 的 report（md/docx/pdf）经 `ai_runtime.run_runtime_agent_events` 执行，冻结的 prompt/data 只发送一次；保留 TTL、owner 绑定、一次性 preview 与校验（provider 已停用/非兼容不会消费预览）；状态/步骤写 task，产物写 AiArtifact + AiDocumentUsage 与 BizPptDoc，run 记 engine。legacy `_run_report` 与旧直接接口保留回退；PPT 生成（kind=ppt）和 `/ppt/octop/experts|models|health` 未迁移。
+- 测试：`tests/test_ai_platform.py` 新增 fake runtime 的团队/评测/定时任务成功与失败分派回归（租约复用与释放、失败传播、无写工具）；新增 `tests/test_report_runtime_migration.py`（8 测，报告确认、一次性预览、运行时选择、产物/正文）。独立全量 `pytest tests -q -p no:cacheprovider` → 209 passed, 1358 warnings in 142.54s，exit 0；`git diff --check` 通过。未改前端，报告页原轮询/下载字段兼容。
+- 部署：只重建 self_backend，备份 `/opt/self-controlled/backups/ai-d-backend-20261222011055/backend-before.tgz`；5 个生产文件（ai.py、ai_platform.py、octop_ppt.py、ai_runtime.py、ai_scheduler.py）本机与服务器 sha256 一致、容器内 py_compile OK；docs=200、未登录 /ai/memories=401，self_backend/self_ai_runtime/self_ai_sandbox/self_frontend 正常，磁盘可用 4.6G（88%）。
+- 线上真实模型验收（管理员，deepseek-chat，engine octop-harness 1.0.15）：
+  - 报告 run52/会话55：月报、格式 md，preview 66285b…（777 字 prompt / 4157 字数据）确认 → task `12d83f565f3a`，约 3 秒 done，6 步 287 字，answer 含 C4D-1222-011252；重放 confirm 返回 4009；run engine octop-harness success；artifact id6 673 B sha256 6ae794…，Bearer 下载 200 且 SHA 匹配，docId 57。
+  - 团队 run53/54，同一会话56：成员甲乙均 success；流含 team_start、member_start×2、run_start×2、member_done×2、team_done、done；两 run 均 engine=octop-harness 1.0.15 success；团队租约复用后成功释放（随后评测可立即运行）。
+  - 评测 case2/attempt2：POST /ai/eval/cases/2/run → attempt success、passed=true、score=1.0，detail.actualTools=[]，与 expectedContains 匹配，run55 engine octop-harness 1.0.15 success（约 0.66 秒）。
+  - 定时任务 schedule4（enabled=false 暂停）POST /ai/schedules/4/run-now → schedule run3 success，run56/会话58 engine octop-harness success，summary 含 C4D-1222-011252；`/schedules/4/runs` 返回该记录。未开启自动触发，不留重复调度。
+- 清理：删除验收团队3、评测 case2、定时任务4（及其 attempt/run）和会话56/57/58，GET 均返回 4004；团队列表只剩内置 team1、评测用例0、schedules 0。AI 报告验收结果（run52/conv55、doc57、artifact6）作为可见证据保留；未改生产开关。state `.tmp/d_accept_state.json` cleanup_done=true。
+
+
 ### 尚未完成 / 已知限制
 
 - **C1–C4 已完成**：C1 的 ls/read_file/write_file/edit_file/glob/grep/current_time/write_todos/ask_user_question/send_file_to_user 与工作区上传/文件选择 UI 已上线验收；C2 的 execute 隔离沙箱、审批回滚、产物回传与多产物下载卡已上线验收；C3 的联网搜索/web_fetch 已上线验收（验收后恢复总开关关闭、searchfree 停用）；C4 的 memory_search/get/save、agent_list/ask_agent/task 与 cronjob_list/get/create/update/delete 已上线验收，记忆管理页支持本人搜索、展开与删除。上传默认落工作区根目录（无目录选择、上传进度条），暂无重命名/删除 UI。三类专家中统计/投研仍为“仅指引”，卡片与详情如实标注。
 - **C3 限制**：未另建独立出口代理进程，SSRF 校验内嵌在 web_fetch；只允许 http/https 的 80/443，不执行页面 JS；本次只实测 searchfree 与 web_fetch，其余六个 provider 需管理员配置密钥后单独验证；缓存与 DNS 结果在各 worker 进程内，配额以 PostgreSQL 统计为准；慢滴流下 socket timeout 非总墙钟上限。外部网页内容一律视为不可信数据，不保证真实性。
-- **C4 限制**：`memory_search` 是账号内子串/关键词权重检索，没有向量检索、跨账号共享或 Octop global memory；`task`/`ask_agent` 是一次性只读模型调用（不调用工具、不继承完整会话，不是完整多步子代理循环）；`cronjob_*` 只映射 Self 的 `AiSchedule`/`ai_scheduler`，执行路径尚未统一到新 runtime（仍属 D）；`AiDelegation` 当前只写 PostgreSQL 审计，没有独立列表 API 或页面。
+- **C4 限制**：`memory_search` 是账号内子串/关键词权重检索，没有向量检索、跨账号共享或 Octop global memory；`task`/`ask_agent` 是一次性只读模型调用（不调用工具、不继承完整会话，不是完整多步子代理循环）；`cronjob_*` 只映射 Self 的 `AiSchedule`/`ai_scheduler`，执行由 `ai_scheduler.execute_schedule` → `agent_runner_for` 分发（生产走 octop_harness）；`AiDelegation` 当前只写 PostgreSQL 审计，没有独立列表 API 或页面。
 - **磁盘事故与恢复（2026-12-21 22:24）**：验收收尾时登录返回 HTTP 200/code 5000；查 self_backend 与 self_postgres 日志发现根盘 100%：历次前端部署向 `/opt/self-controlled/frontend-dist` 叠加旧哈希 chunk（约 2.4G），并逐次留下约 650M 的 frontend-before-*.tgz 备份（10 份共约 6.3G），导致 PostgreSQL 自动恢复反复 `PANIC: could not write to file "pg_logical/replorigin_checkpoint.tmp": No space left on device`。逐一核验绝对路径后只删除 9 份旧前端备份（保留最新 ai-c3b 备份约 662M），可用空间从 0 升至 5.4G（根盘 86% 使用）；PostgreSQL 自动恢复 healthy，登录与 C3 清理复验成功。待办：frontend-dist 仍因复制叠加旧文件约 2.4G（js 2.3G），备份累积逻辑尚未改造，后续部署应改为原子替换并按需清理旧备份。
-- **D 未实施**：团队、定时、评测与 AI 报告生成仍调用 legacy/旧 Octop 控制面；旧手写模型循环未删除；旧 octop_ppt.py Legacy Octop 集成还在。不能把这一次交付称作“整套 Octop 已搬完”。
+- **D 遗留（未删除的旧链）**：生产 `SC_AI_AGENT_ENGINE=octop_harness` 下，普通 chat、团队、评测、定时任务与 AI 报告文本（md/docx/pdf）已走同一 runtime 分发；但 `ai_agent.py` 手写 legacy loop 仍保留，用于 SC_AI_AGENT_ENGINE=legacy、未设置或非 OpenAI-compatible provider 回退。PPT 生成（kind=ppt）和 `/ppt/octop/experts|models|health` 仍走旧 Octop 控制面；旧报告链 legacy 回退也还在。D 中的“观察后删除重复 loop 与旧 Octop 报告链”尚未实施，不能称为整套 Octop 全量替换。
+- **D 报告路径限制**：report runtime 的 allowed_tool_names 未硬性收紧（账号可用写工具仍暴露但必经 Self 审批），报告页没有审批/提问回答 UI，约 180 秒超时不会自动批准；旧 GET /ppt/octop/task/{tid} 和 /tasks 的 owner 过滤是此前就存在的问题，本次未改；新 report runtime 直接写 AiArtifact/AiDocumentUsage，未经过 ai_documents 每轮配额；任务仍是后端进程内 daemon 线程（重启后 240s stale 清理），同账号已有运行中的 AiRun 时报告会按并发租约拒绝；本次线上只验了 md 报告，docx/pdf 渲染复用原函数、未单独线上验收。验收产生的 run52/conv55/doc57/artifact6 留在生产作为可见证据。
 - octop-harness 路径的模型采样参数（Self 的 maxTokens 等）当前未转发，runtime 的 ModelConfig 输出上限 4096；取消进行中的已派发只读工具调用不会即时中断，迟到结果由令牌/状态约束和步骤保存保护；运行期回收与多 worker 并发仍需压测。新表/列仍靠显式 SQL + create_all，无 Alembic。沙箱服务当前单 job 串行，容器需上述 Docker security-opt unconfined 才能嵌套 namespace（仍保留 uid10001 与 cap_drop ALL）；未做真实多用户并发/长期 soak。
-- 后续顺序：D（团队、定时任务的模型执行、评测与 AI 报告调用方统一到新 runtime，并删除重复 loop 与旧 Octop 报告链），每包独立开关/安全负例/验收；未具备条件的能力明确标注“未接入/需配置”，不做假工具。
+- 后续顺序：D 收尾（观察后删除 legacy 手写 loop 和旧 Octop 报告/PPT 链，补报告路径的审批问答 UI、配额、owner 过滤与 docx/pdf 线上验收），每包独立开关/安全负例/验收；未具备条件的能力明确标注“未接入/需配置”，不做假工具。
