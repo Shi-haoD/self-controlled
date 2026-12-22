@@ -23,7 +23,7 @@ from app.models.ai import (
     AiSkill, AiSkillVersion, AiTeam,
 )
 from app.models.user import User
-from app.services import ai_agent, ai_octop_catalog
+from app.services import ai_agent, ai_octop_catalog, ai_provider_catalog
 from app.services import ai_scheduler
 from app.services import ai_runtime
 from app.utils.response import fail_response, success_response
@@ -1652,9 +1652,13 @@ def _validate_schedule_provider(db: Session, value: Any) -> Optional[int]:
     if value in (None, "", 0, "0"):
         return None
     pid = _int_opt(value, "providerId")
-    if pid is not None and db.get(AiProvider, pid) is None:
-        raise ValueError("服务商不存在")
-    return pid
+    if pid is None:
+        return None
+    try:
+        provider = ai_provider_catalog.resolve_provider(db, pid)
+    except ai_provider_catalog.ProviderUnavailableError as exc:
+        raise ValueError(str(exc)) from exc
+    return provider.id if provider is not None else None
 
 
 def _get_schedule(db: Session, user: User, schedule_id: int) -> Optional[AiSchedule]:

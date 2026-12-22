@@ -283,24 +283,13 @@ const aiForm = reactive({
   multiDim: true,
   online: false,
 });
-const models = ref<string[]>([]);
 const aiProviderId = ref<number | null>(null);
 
-async function openAi() {
+function openAi() {
   aiForm.year = activeYear.value;
   aiItems.value = [];
   selected.value = {};
   aiOpen.value = true;
-  try {
-    const res: any = await requestClient.get('/ai/providers');
-    const list = res?.items || res || [];
-    models.value = list
-      .filter((p: any) => p.enabled !== 0)
-      .map((p: any) => `${p.name} · ${p.model}`)
-      .slice(0, 30);
-  } catch {
-    models.value = [];
-  }
 }
 
 async function runAi() {

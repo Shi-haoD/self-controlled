@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.models.ai import AiExpert, AiExpertVersion, AiProvider, AiRunContext, AiSkill
 from app.services.ai_octop_catalog import OCTOP_EXPERTS, OCTOP_EXPERTS_BY_CODE, skill_metadata
-from app.services import ai_web_research
+from app.services import ai_provider_catalog, ai_web_research
 
 # 阶段 A：专家编辑/目录能力真话。当前执行仍是 ai_agent 里的旧版 Python 工具循环；
 # 主线 B/C 接入 octop-harness 并有构造/运行证据前，这里绝不改报新内核或新版本。
@@ -178,8 +178,8 @@ def expert_runtime_status() -> Dict[str, Any]:
 
 
 def _provider_ready(db: Session) -> bool:
-    """与 AI 对话取服务商同一条件：至少一个启用中的服务商（并未做在线探测）。"""
-    return db.query(AiProvider.id).filter(AiProvider.enabled == 1).first() is not None
+    """与 AI 对话取服务商同一条件：至少一个已启用且配置完整的服务商（未做在线探测）。"""
+    return bool(ai_provider_catalog.available_providers(db))
 
 
 def _tools_allowed(db: Session, current_user: Optional[Any]) -> bool:

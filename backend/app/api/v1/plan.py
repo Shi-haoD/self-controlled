@@ -15,6 +15,7 @@ from app.core.perms import require_perm
 from app.models.biz import BizDaily, BizPlan
 from app.models.user import User
 from app.utils.record_scope import work_record_clause
+from app.services.ai_provider_catalog import ProviderUnavailableError
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -253,6 +254,8 @@ async def plan_ai(
                 if isinstance(data, list):
                     items = [d for d in data if isinstance(d, dict) and d.get("title")][:10]
                     by_ai = bool(items)
+    except ProviderUnavailableError as e:
+        return fail_response(message=str(e), code=4003)
     except Exception as e:  # noqa: BLE001
         print("计划 AI 失败，使用规则建议：", e)
 
@@ -378,70 +381,26 @@ async def plan_ai_generate(
     try:
         from app.api.v1.ai import _build_payload, _get_config, _pick_provider, _upstream_chat
 
-        import httpx
-
-        from app.models.ai import AiProvider
-
         messages = [
             {"role": "system", "content": "你是严谨的工作规划助手，只输出 JSON 数组。"},
             {"role": "user", "content": prompt},
         ]
-        enabled = db.query(AiProvider).filter(AiProvider.enabled == 1).all()
-        chain: List[Any] = []
-        if body.get("providerId"):
-            chain += [p for p in enabled if p.id == int(body["providerId"])]
-        chain += [p for p in enabled if getattr(p, "is_default", 0) == 1]
-        chain += [p for p in enabled if p not in chain]
-
-        errors: List[str] = []
-        text = ""
-        for provider in chain:
-            base = (provider.base_url or "").rstrip("/")
-            urls = [base + "/v1/chat/completions", base + "/chat/completions"]
-            payload = {
-                "model": body.get("model") or provider.model or "qwen3-8b",
-                "messages": messages,
-                "temperature": 0.5,
-                "max_tokens": 2500,
-                "stream": False,
-            }
-            for url in urls:
-                try:
-                    async with httpx.AsyncClient(timeout=150) as client:
-                        resp = await client.post(
-                            url,
-                            headers={
-                                "Content-Type": "application/json",
-                                "Authorization": f"Bearer {provider.api_key}",
-                            },
-                            json=payload,
-                        )
-                        if resp.status_code >= 400:
-                            errors.append(f"{provider.name} HTTP {resp.status_code}")
-                            if resp.status_code in (404, 405):
-                                continue
-                            break
-                        data = resp.json()
-                        text = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
-                        if text.strip():
-                            print(f"[plan-ai] 使用 {provider.name} / {payload['model']}")
-                            break
-                        errors.append(f"{provider.name} 返回空内容")
-                        break
-                except Exception as pe:  # noqa: BLE001
-                    errors.append(f"{provider.name} {pe.__class__.__name__}")
-                    continue
-            if text and text.strip():
-                break
-        ai_error = "；".join([e for e in errors if e])[:300]
-        if text:
-            raw = (text or "").strip()
-            start_i, end_i = raw.find("["), raw.rfind("]")
-            if start_i >= 0 and end_i > start_i:
-                data = json.loads(raw[start_i : end_i + 1])
-                if isinstance(data, list):
-                    items = [d for d in data if isinstance(d, dict) and d.get("title")]
-                    by_ai = bool(items)
+        provider = _pick_provider(db, body.get("providerId"))
+        if not provider:
+            raise ValueError("还没有可用的 AI 服务商，请到模型服务商设置中配置")
+        cfg = _get_config(db)
+        payload = _build_payload(cfg, provider, messages, {"temperature": 0.5}, False)
+        payload["model"] = body.get("model") or provider.model
+        text, _usage = await _upstream_chat(provider, payload)
+        raw = (text or "").strip()
+        start_i, end_i = raw.find("["), raw.rfind("]")
+        if start_i >= 0 and end_i > start_i:
+            data = json.loads(raw[start_i : end_i + 1])
+            if isinstance(data, list):
+                items = [d for d in data if isinstance(d, dict) and d.get("title")]
+                by_ai = bool(items)
+    except ProviderUnavailableError as e:
+        return fail_response(message=str(e), code=4003)
     except Exception as e:  # noqa: BLE001
         ai_error = f"{e.__class__.__name__}: {e}"
 

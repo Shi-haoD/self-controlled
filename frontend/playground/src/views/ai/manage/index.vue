@@ -4,6 +4,7 @@ import { onMounted, reactive, ref } from 'vue';
 import { message, Modal } from 'ant-design-vue';
 
 import { aiApi, type AiProvider } from '#/api/ai';
+import { invalidateAvailableModels } from '#/components/model-picker/use-available-models';
 
 const providers = ref<AiProvider[]>([]);
 const loading = ref(false);
@@ -72,6 +73,7 @@ async function saveProvider() {
     } else {
       await aiApi.createProvider(body);
     }
+    invalidateAvailableModels();
     message.success('保存成功');
     showForm.value = false;
     await loadProviders();
@@ -86,6 +88,7 @@ async function removeProvider(p: AiProvider) {
     content: `确定删除服务商「${p.name}」吗？`,
     onOk: async () => {
       await aiApi.deleteProvider(p.id);
+      invalidateAvailableModels();
       message.success('已删除');
       await loadProviders();
     },
@@ -94,6 +97,7 @@ async function removeProvider(p: AiProvider) {
 
 async function setDefault(p: AiProvider) {
   await aiApi.setDefaultProvider(p.id);
+  invalidateAvailableModels();
   await loadProviders();
 }
 

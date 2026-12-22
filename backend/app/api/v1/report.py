@@ -26,6 +26,7 @@ from app.core.perms import is_superuser, require_perm
 from app.models.ai import AiConfig, AiProvider
 from app.models.biz import BizDaily, BizIssue, BizMaintain, BizPlan, BizProject, BizStudy
 from app.models.user import User
+from app.services import ai_provider_catalog
 from app.utils.record_scope import is_rest_only
 from app.utils.response import fail_response, success_response
 
@@ -473,22 +474,18 @@ async def _ai_write(
     LAST_AI_MODEL = ""
     LAST_AI_USAGE = {}
 
-    enabled = db.query(AiProvider).filter(AiProvider.enabled == 1).all()
-    if not enabled:
-        LAST_AI_ERROR = "没有可用的 AI 服务商（请到 API Key 管理里配置）"
-        return None
-
-    chain = []
     if provider_id:
-        chain += [p for p in enabled if p.id == provider_id]
-    chain += [p for p in enabled if p.is_default == 1]
-    chain += [p for p in enabled if p not in chain]
-    # 去重保序
-    seen, providers = set(), []
-    for p in chain:
-        if p.id not in seen:
-            seen.add(p.id)
-            providers.append(p)
+        try:
+            chosen = ai_provider_catalog.resolve_provider(db, provider_id)
+        except ai_provider_catalog.ProviderUnavailableError as exc:
+            LAST_AI_ERROR = str(exc)
+            return None
+        providers = [chosen] if chosen is not None else []
+    else:
+        providers = ai_provider_catalog.available_providers(db)
+    if not providers:
+        LAST_AI_ERROR = "没有可用的 AI 服务商（请到模型服务商设置里配置）"
+        return None
 
     errors = []
     for provider in providers:
@@ -598,6 +595,7 @@ async def generate_report(
             "period": digest["period"],
             "markdown": markdown,
             "aiUsed": used_ai,
+            "aiError": "" if used_ai else LAST_AI_ERROR,
             "digest": digest,
         }
     )

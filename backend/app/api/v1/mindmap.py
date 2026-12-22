@@ -11,6 +11,7 @@ from app.core.deps import get_current_user, get_db
 from app.core.perms import require_perm
 from app.models.biz import BizDaily, BizMindmap, BizPlan, BizProject
 from app.models.user import User
+from app.services.ai_provider_catalog import ProviderUnavailableError
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -171,6 +172,8 @@ async def mindmap_ai(
             payload["model"] = body.get("model") or provider.model
             text, _usage = await _upstream_chat(provider, payload)
             ai_text = text or ""
+    except ProviderUnavailableError as e:
+        return fail_response(message=str(e), code=4003)
     except Exception as e:  # noqa: BLE001
         ai_text = ""
         print("AI 生成失败，退回本地数据：", e)

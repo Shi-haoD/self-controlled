@@ -569,35 +569,40 @@ _REPORT_RUNTIME_PROMPT = (
 
 def _resolve_report_runtime_plan(db: Any, model_ref: str, label: str = "报告") -> Dict[str, Any]:
     """从 Self 的 ai_provider 表选出本次 run 的 OpenAI 兼容服务商（不访问旧 Octop）。"""
-    providers = (
-        db.query(AiProvider)
-        .filter(AiProvider.enabled == 1)
-        .order_by(AiProvider.id.asc())
-        .all()
-    )
-    if not providers:
-        raise ValueError(f"未配置可用的 AI 服务商（ai_provider），无法使用 octop-harness 生成{label}")
+    from app.services.ai_provider_catalog import provider_availability
+
+    rows = db.query(AiProvider).order_by(AiProvider.id.asc()).all()
     ref = str(model_ref or "").strip()
-    prefix, _, suffix = ref.partition("/")
-    prefix, suffix = prefix.strip(), suffix.strip()
     chosen = None
     model = ""
-    if prefix:
-        for row in providers:
-            if str(row.name or "").strip().casefold() == prefix.casefold():
-                chosen = row
-                model = suffix or str(row.model or "").strip()
-                break
-    if chosen is None and ref:
-        for row in providers:
-            if str(row.model or "").strip() == ref:
-                chosen = row
-                model = ref
-                break
-    if chosen is None:
-        # 预览里的旧 Octop 模型引用在 Self 侧没有同名服务商：退到默认的 OpenAI 兼容服务商，
-        # 并在任务步骤里写明实际使用的服务商/模型（worker 中产生 warn 步骤）。
-        openai_rows = [r for r in providers if (str(r.protocol or "openai").strip().lower() or "openai") == "openai"]
+    matched = None
+    if ref:
+        prefix, _, suffix = ref.partition("/")
+        prefix, suffix = prefix.strip(), suffix.strip()
+        if prefix:
+            for row in rows:
+                if str(row.name or "").strip().casefold() == prefix.casefold():
+                    matched = row
+                    model = suffix or str(row.model or "").strip()
+                    break
+        if matched is None:
+            for row in rows:
+                if str(row.model or "").strip() == ref:
+                    matched = row
+                    model = ref
+                    break
+        if matched is None:
+            raise ValueError(f"所选模型引用「{ref}」不可用，请重新选择模型")
+        ok, reason = provider_availability(matched)
+        if not ok:
+            raise ValueError(reason)
+        chosen = matched
+    else:
+        openai_rows = [
+            r for r in rows
+            if provider_availability(r)[0]
+            and ((str(r.protocol or "openai").strip().lower() or "openai") == "openai")
+        ]
         if not openai_rows:
             raise ValueError(f"没有 OpenAI 兼容协议的可用 AI 服务商，无法使用 octop-harness 生成{label}")
         chosen = next((r for r in openai_rows if int(r.is_default or 0) == 1), openai_rows[0])
@@ -1915,12 +1920,8 @@ async def octop_report(body: Dict[str, Any] = Body(default_factory=dict), user=D
 @router.get("/ppt/octop/models", summary="AI 服务商可选模型（provider/model）", dependencies=[Depends(require_perm("report.ai.view"))])
 async def octop_models(db=Depends(get_db)):
     # Self 运行时：只列能被 _resolve_report_runtime_plan 精确解析回本行的 OpenAI 兼容服务商。
-    rows = (
-        db.query(AiProvider)
-        .filter(AiProvider.enabled == 1)
-        .order_by(AiProvider.id.asc())
-        .all()
-    )
+    from app.services.ai_provider_catalog import available_providers
+    rows = sorted(available_providers(db), key=lambda row: row.id)
     items = []
     for row in rows:
         pn = str(row.name or "").strip()

@@ -9,8 +9,8 @@ import { message } from 'ant-design-vue';
 import { MdPreview } from 'md-editor-v3';
 import 'md-editor-v3/lib/style.css';
 
-import { aiApi } from '#/api/ai';
 import ModelPicker from '#/components/model-picker/index.vue';
+import { useAvailableModels } from '#/components/model-picker/use-available-models';
 import { requestClient } from '#/api/request';
 import { pptApi } from '#/api/ppt';
 import type { OctopPromptPreview } from '#/api/ppt';
@@ -481,30 +481,44 @@ watch(type, (k) => applyTypeRange(k));
 const providerId = ref<number | null>(null);
 const model = ref('');
 
-const defModel = ref<{ providerId: null | number; providerName: string; model: string }>({
-  providerId: null,
-  providerName: '',
-  model: '',
+const {
+  providers: availableProviders,
+  defaultProviderId,
+  defaultModel: availableDefaultModel,
+  load: loadAvailableModels,
+} = useAvailableModels({ autoLoad: false });
+
+const defModel = computed<{ providerId: null | number; providerName: string; model: string }>(() => {
+  if (!availableDefaultModel.value) {
+    return { providerId: null, providerName: '', model: '' };
+  }
+  const provider = availableProviders.value.find((p) => p.id === defaultProviderId.value);
+  return {
+    providerId: defaultProviderId.value,
+    providerName: provider?.name || '',
+    model: availableDefaultModel.value,
+  };
 });
 
 const modelLabel = computed(() => {
   if (model.value) return model.value;
   if (defModel.value.model) {
-    return `${defModel.value.providerName} · ${defModel.value.model}（默认）`;
+    return `${defModel.value.providerName || '默认服务商'} · ${defModel.value.model}（默认）`;
   }
   return '默认模型（后端配置）';
 });
 
 const usingDefault = computed(() => !model.value && !!defModel.value.model);
 
-/** 读后端真正的默认模型：换了默认服务商，这里立刻跟着变 */
+/** 从服务端可用目录读取默认模型（目录刷新时由 computed 自动跟随） */
 async function loadDefaultModel() {
-  try {
-    const d: any = await aiApi.defaultModel();
-    if (d) defModel.value = { providerId: d.providerId, providerName: d.providerName || '', model: d.model || '' };
-  } catch {
-    /* 拿不到就用占位文案 */
-  }
+  await loadAvailableModels();
+}
+
+/** 清空自定义选择，回到服务端默认模型 */
+function useDefaultModel() {
+  providerId.value = null;
+  model.value = '';
 }
 
 const statCards = computed(() => {
@@ -1624,10 +1638,10 @@ onMounted(async () => {
           <div v-show="advOpen" class="border-t px-2 pb-2 dark:border-gray-700">
             <template v-if="engine !== 'octop'">
             <label class="mb-1 mt-2 block text-xs text-gray-500">模型（谁写）</label>
-            <ModelPicker v-model:provider-id="providerId" v-model:model="model" placeholder="不选就用 API Key 里的默认模型" />
+            <ModelPicker v-model:provider-id="providerId" v-model:model="model" placeholder="不选就用服务端默认模型" />
             <div class="mt-1 text-[11px] text-gray-400">
               当前：{{ modelLabel }}
-              <span v-if="usingDefault" class="ml-1 text-emerald-500">（跟随默认，去 API Key 管理里改默认）</span>
+              <span v-if="usingDefault" class="ml-1 text-emerald-500">（跟随默认，默认模型由服务端配置决定）</span>
               <el-button v-if="model" size="small" link type="primary" class="ml-1" @click="useDefaultModel">改回默认</el-button>
             </div>
             </template>

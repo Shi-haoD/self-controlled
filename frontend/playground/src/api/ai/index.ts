@@ -72,6 +72,30 @@ export interface AiPublicProvider {
   remark?: string;
 }
 
+/** 可用模型目录中的单个模型（后端已过滤停用/未配置的服务商）。 */
+export interface AiAvailableModel {
+  id: string;
+  name: string;
+  context: null | number;
+  tags: string[];
+}
+
+export interface AiAvailableProvider {
+  id: number;
+  name: string;
+  protocol: 'anthropic' | 'openai';
+  model: string;
+  isDefault: boolean;
+  models: AiAvailableModel[];
+}
+
+export interface AiAvailableCatalog {
+  catalogVersion: string;
+  providers: AiAvailableProvider[];
+  defaultProviderId: null | number;
+  defaultModel: string;
+}
+
 export interface AiConfig {
   systemPrompt: string;
   model: string;
@@ -257,6 +281,9 @@ export interface AiWorkspaceFileUploadResult extends AiWorkspaceFile {
 export const aiApi = {
   // 服务商 / Key
   listProviders: () => requestClient.get<AiProvider[]>('/ai/providers'),
+  /** 服务端过滤后的可选服务商/模型目录（所有模型选择入口的唯一来源）。 */
+  availableProviders: () =>
+    requestClient.get<AiAvailableCatalog>('/ai/providers/available'),
   /** 普通登录用户可用的服务商/模型列表（不含密钥） */
   publicProviders: () =>
     requestClient.get<AiPublicProvider[]>('/apikey/providers'),

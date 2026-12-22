@@ -26,6 +26,7 @@ from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
 from app.models.ai import AiApproval, AiApprovalLease, AiArtifact, AiConfig, AiConversation, AiExpert, AiMessage, AiProvider, AiQuestion, AiRun, AiRunContext, AiRunStep, AiUsage, AiWriteAction
 from app.models.user import User
+from app.services import ai_provider_catalog
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -59,6 +60,10 @@ def _provider_dict(p: AiProvider) -> Dict[str, Any]:
         "model": p.model,
         "enabled": bool(p.enabled),
         "isDefault": bool(p.is_default),
+        "models": ai_provider_catalog.provider_model_items(p),
+        "modelsPreset": ai_provider_catalog.provider_preset_names(p),
+        "available": ai_provider_catalog.provider_availability(p)[0],
+        "availabilityReason": ai_provider_catalog.provider_availability(p)[1],
         "remark": p.remark,
         "createTime": p.create_time.strftime("%Y-%m-%d %H:%M:%S")
         if p.create_time
@@ -107,19 +112,8 @@ def _config_dict(c: AiConfig) -> Dict[str, Any]:
 def _pick_provider(
     db: Session, provider_id: Optional[int]
 ) -> Optional[AiProvider]:
-    """选服务商：指定 > 默认 > 第一个启用的"""
-    if provider_id:
-        p = db.query(AiProvider).filter(AiProvider.id == provider_id).first()
-        if p:
-            return p
-    p = (
-        db.query(AiProvider)
-        .filter(AiProvider.is_default == 1, AiProvider.enabled == 1)
-        .first()
-    )
-    if p:
-        return p
-    return db.query(AiProvider).filter(AiProvider.enabled == 1).first()
+    """选服务商：指定 > 默认 > 第一个可用。已绑定但停用的服务商抛错，绝不换别家。"""
+    return ai_provider_catalog.resolve_provider(db, provider_id)
 
 
 def _build_payload(
@@ -217,6 +211,14 @@ def list_providers(
     return success_response(data=[_provider_dict(p) for p in rows])
 
 
+@router.get("/providers/available", summary="当前用户可用的模型服务商与模型目录")
+def list_available_providers(
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+):
+    """唯一可用模型来源：服务端过滤停用/配置不完整的服务商，前端不再自行猜。"""
+    return success_response(data=ai_provider_catalog.available_catalog(db))
+
+
 @router.post("/providers", summary="新增服务商 / API Key", dependencies=[Depends(require_perm("ai.manage.create"))])
 def create_provider(
     body: Dict[str, Any],
@@ -245,6 +247,7 @@ def create_provider(
     db.add(row)
     db.commit()
     db.refresh(row)
+    _MODEL_CACHE.clear()
     return success_response(data=_provider_dict(row), message="新增成功")
 
 
@@ -279,6 +282,7 @@ def update_provider(
 
     db.commit()
     db.refresh(row)
+    _MODEL_CACHE.clear()
     return success_response(data=_provider_dict(row), message="修改成功")
 
 
@@ -293,6 +297,7 @@ def delete_provider(
         return fail_response(message="服务商不存在", code=4004)
     db.delete(row)
     db.commit()
+    _MODEL_CACHE.clear()
     return success_response(message="删除成功")
 
 
@@ -357,18 +362,28 @@ async def list_provider_models(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """查询上游 /v1/models。ARK 只认 Bearer，Anthropic 只认 x-api-key，两种都试。"""
+    """查询上游 /v1/models 仅作补充；停用服务商直接拒绝，回退只用保存的模型清单。"""
     import time as _time
 
     now = _time.time()
-    if not refresh and provider_id in _MODEL_CACHE:
-        expire, payload = _MODEL_CACHE[provider_id]
-        if expire > now:
-            return success_response(data=payload)
-
-    row = db.query(AiProvider).filter(AiProvider.id == provider_id).first()
+    row = db.get(AiProvider, provider_id)
     if not row:
         return fail_response(message="服务商不存在", code=4004)
+    ok, reason = ai_provider_catalog.provider_availability(row)
+    if not ok:
+        return fail_response(message=reason, code=4003)
+
+    version = ai_provider_catalog.catalog_version(db)
+    cached = _MODEL_CACHE.get(provider_id)
+    if (
+        not refresh
+        and isinstance(cached, tuple)
+        and len(cached) == 2
+        and cached[0] > now
+        and isinstance(cached[1], dict)
+        and cached[1].get("version") == version
+    ):
+        return success_response(data=cached[1].get("payload"))
 
     base = row.base_url.rstrip("/")
     header_variants = [
@@ -391,29 +406,29 @@ async def list_provider_models(
             except Exception as e:  # noqa: BLE001
                 error_text = str(e)[:120]
 
-    if not models:
-        protocol = (row.protocol or "openai").lower()
-        fallback = {
-            "anthropic": ["glm-5-3-flash-260828", "deepseek-v4-1-flash-261017", "doubao-seed-evolving"],
-            "openai": ["deepseek-chat", "deepseek-reasoner"],
-        }
+    fallback_flag = not bool(models)
+    if fallback_flag:
         models = [
-            {"id": m, "name": m, "context": None, "domain": "", "tags": ["预设"]}
-            for m in fallback.get(protocol, [])
+            {**item, "tags": ["已保存"]}
+            for item in ai_provider_catalog.provider_model_items(row)
         ]
-        if row.model and row.model not in [m["id"] for m in models]:
-            models.insert(0, {"id": row.model, "name": row.model, "context": None, "domain": "", "tags": ["预设"]})
+    elif row.model and row.model not in [m["id"] for m in models]:
+        models.insert(
+            0,
+            {"id": row.model, "name": row.model, "context": None, "domain": "", "tags": ["默认"]},
+        )
 
     payload = {
         "models": models,
         "default": row.model,
         "protocol": row.protocol or "openai",
         "count": len(models),
-        "fallback": bool(error_text) and all("预设" in (m.get("tags") or []) for m in models[:1]),
+        "fallback": fallback_flag,
+        "catalogVersion": version,
+        "error": error_text[:120] if fallback_flag else "",
     }
-    _MODEL_CACHE[provider_id] = (now + _MODEL_TTL, payload)
+    _MODEL_CACHE[provider_id] = (now + _MODEL_TTL, {"version": version, "payload": payload})
     return success_response(data=payload)
-
 
 @router.post("/providers/{provider_id}/default", summary="设为默认服务商", dependencies=[Depends(require_perm("ai.manage.update"))])
 def set_default_provider(
@@ -427,6 +442,7 @@ def set_default_provider(
     db.query(AiProvider).update({AiProvider.is_default: 0})
     row.is_default = 1
     db.commit()
+    _MODEL_CACHE.clear()
     return success_response(message="已设为默认")
 
 
@@ -643,7 +659,10 @@ async def _agent_chat_stream(
     from app.services import ai_runtime
 
     cfg = _get_config(db)
-    provider = _pick_provider(db, body.get("providerId"))
+    try:
+        provider = _pick_provider(db, body.get("providerId"))
+    except ai_provider_catalog.ProviderUnavailableError as exc:
+        return fail_response(message=str(exc), code=4003)
     if not provider:
         return fail_response(message="还没有配置可用的服务商，请先到 AI 管理添加", code=4002)
 
@@ -806,7 +825,10 @@ async def chat(
     current_user: User = Depends(get_current_user),
 ):
     cfg = _get_config(db)
-    provider = _pick_provider(db, body.get("providerId"))
+    try:
+        provider = _pick_provider(db, body.get("providerId"))
+    except ai_provider_catalog.ProviderUnavailableError as exc:
+        return fail_response(message=str(exc), code=4003)
     if not provider:
         return fail_response(message="还没有配置可用的服务商，请先到 AI 管理添加", code=4002)
 
@@ -891,7 +913,10 @@ async def chat_stream(
         return await _agent_chat_stream(body, db, current_user)
 
     cfg = _get_config(db)
-    provider = _pick_provider(db, body.get("providerId"))
+    try:
+        provider = _pick_provider(db, body.get("providerId"))
+    except ai_provider_catalog.ProviderUnavailableError as exc:
+        return fail_response(message=str(exc), code=4003)
     if not provider:
         return fail_response(message="还没有配置可用的服务商，请先到 AI 管理添加", code=4002)
 

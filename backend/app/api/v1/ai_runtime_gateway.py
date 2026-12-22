@@ -25,7 +25,7 @@ from app.core import ai_client
 from app.core.database import SessionLocal
 from app.models.ai import AiApproval, AiProvider, AiQuestion, AiRun, AiRunStep
 from app.models.user import User
-from app.services import ai_agent, ai_documents, ai_runtime
+from app.services import ai_agent, ai_documents, ai_provider_catalog, ai_runtime
 
 router = APIRouter()
 
@@ -76,9 +76,11 @@ def _authenticate_run(request: Request) -> Dict[str, Any]:
         allowed_names = list(dict.fromkeys(allowed_names))
 
         provider = db.get(AiProvider, int(claims["provider_id"]))
+        provider_available = bool(
+            provider is not None and ai_provider_catalog.provider_availability(provider)[0]
+        )
         provider_ok = bool(
-            provider is not None
-            and int(provider.enabled or 0) == 1
+            provider_available
             and str(provider.protocol or "openai").strip().lower() == "openai"
         )
         snapshot = ai_agent.snapshot_provider(provider) if provider_ok else None

@@ -1,14 +1,14 @@
 <script lang="ts" setup>
 /**
- * 统一的「模型选择器」——和 AI 对话页那个下拉一致：
- * 按服务商分组、可搜索、带上下文长度、可刷新模型列表
+ * 统一的「模型选择器」——选项只来自后端过滤后的可用模型目录
+ * （GET /ai/providers/available）：按服务商分组、可搜索、带上下文长度。
+ * 不使用 localStorage 缓存；每次挂载/刷新/目录失效都会重新请求后端。
  */
-import { onMounted, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 
 import { message } from 'ant-design-vue';
 
-import { aiApi } from '#/api/ai';
-import { MODEL_CACHE_KEY } from './cache';
+import { useAvailableModels } from './use-available-models';
 
 const props = withDefaults(
   defineProps<{
@@ -35,32 +35,17 @@ const emit = defineEmits<{
   (e: 'change', v: { providerId: number | null; model: string }): void;
 }>();
 
-interface ModelItem {
-  id: string;
-  name?: string;
-  context?: null | number;
-  tags?: string[];
-}
+const {
+  catalog,
+  groups,
+  loading,
+  error,
+  hasModel,
+  defaultSelection,
+  refresh: refreshCatalog,
+} = useAvailableModels();
 
-const providers = ref<any[]>([]);
-const groups = ref<Array<{ id: number; name: string; models: ModelItem[] }>>([]);
-const loading = ref(false);
 const key = ref('');
-
-const CACHE_KEY = MODEL_CACHE_KEY;
-
-/**
- * 服务商配了「常用模型」(modelsPreset) 就只列这些，
- * 没配就列拉取到的全部候选模型。
- */
-function pickModels(p: any, all: ModelItem[]): ModelItem[] {
-  const preset: string[] = Array.isArray(p?.modelsPreset) ? p.modelsPreset : [];
-  if (!preset.length) return all;
-  const byId = new Map(all.map((m) => [m.id, m]));
-  const out: ModelItem[] = [];
-  for (const id of preset) out.push(byId.get(id) || { id });
-  return out;
-}
 
 function formatCtx(n?: null | number) {
   if (!n) return '';
@@ -69,84 +54,64 @@ function formatCtx(n?: null | number) {
   return String(n);
 }
 
-function readCache() {
-  try {
-    const raw = localStorage.getItem(CACHE_KEY);
-    if (!raw) return null;
-    const obj = JSON.parse(raw);
-    if (Date.now() - obj.ts > 5 * 60 * 1000) return null;
-    return obj.groups;
-  } catch {
-    return null;
+const placeholderText = computed(() => {
+  if (groups.value.length > 0) return props.placeholder;
+  if (loading.value) return '正在加载模型…';
+  if (error.value) return '模型加载失败，请重试';
+  return '暂无可用模型';
+});
+
+const noDataText = computed(() => {
+  if (loading.value) return '正在加载可用模型…';
+  if (error.value) return `加载失败：${error.value}`;
+  return '暂无可用模型，请联系管理员启用服务商';
+});
+
+function syncKey() {
+  if (props.providerId !== null && props.providerId !== undefined && props.model) {
+    key.value = `${props.providerId}::${props.model}`;
+  } else {
+    key.value = '';
   }
+}
+
+/** 清掉已失效的选择，并同步通知父组件的 v-model。 */
+function clearSelection() {
+  key.value = '';
+  emit('update:providerId', null);
+  emit('update:model', '');
+  emit('change', { providerId: null, model: '' });
+}
+
+/** 未选择时自动选中后端给出的默认模型（或第一个有模型的服务商）。 */
+function applyDefault() {
+  if (!props.autoDefault) return;
+  const def = defaultSelection();
+  if (!def) return;
+  key.value = `${def.providerId}::${def.model}`;
+  emit('update:providerId', def.providerId);
+  emit('update:model', def.model);
+  emit('change', { providerId: def.providerId, model: def.model });
 }
 
 /**
- * 未选择时自动选中模型：
- * 1) 优先「默认服务商」(isDefault) 的默认模型；
- * 2) 否则取第一个有模型的服务商。
- * 这样在 API Key 管理里「设为默认」之后，报告页会跟着变。
+ * 每次目录更新（首次加载、手动刷新、管理端保存后的自动刷新）都校验当前选择：
+ * 若服务商或模型已不在服务端返回的可用目录里，就清空选择并通知父组件。
  */
-function applyDefault() {
-  if (!props.autoDefault) return;
-  if (props.providerId && props.model) return;
-  const def = groups.value.find((x: any) => x.isDefault && x.models.length > 0);
-  const g = def || groups.value.find((x) => x.models.length > 0);
-  if (!g) return;
-  const dm = ((g as any).defaultModel || '').trim();
-  const m = (dm && g.models.some((x) => x.id === dm) ? dm : g.models[0]?.id) || '';
-  emit('update:providerId', g.id);
-  emit('update:model', m);
-  emit('change', { providerId: g.id, model: m });
-}
-
-function writeCache(g: any) {
-  try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), groups: g }));
-  } catch {
-    /* ignore */
+function handleCatalogChange() {
+  const pid = props.providerId ?? null;
+  const mid = props.model || '';
+  const hasSelection = pid !== null || !!mid;
+  if (hasSelection && !hasModel(pid, mid)) {
+    clearSelection();
+    if (props.autoDefault) applyDefault();
+    return;
   }
-}
-
-async function loadAll(force = false) {
-  loading.value = true;
-  try {
-    if (!force) {
-      const cached = readCache();
-      if (cached?.length) {
-        groups.value = cached;
-        syncKey();
-        applyDefault();
-        return;
-      }
-    }
-    const results = await Promise.all(
-      providers.value.map(async (p) => {
-        try {
-          const res: any = await aiApi.providerModels(p.id, force);
-          return { id: p.id, name: p.name, models: res.models || [] };
-        } catch {
-          return {
-            id: p.id,
-            name: p.name,
-            models: p.model ? [{ id: p.model, name: p.model }] : [],
-          };
-        }
-      }),
-    );
-    groups.value = results.filter((g) => g.models.length > 0);
-    writeCache(groups.value);
-    syncKey();
+  if (!hasSelection && props.autoDefault) {
     applyDefault();
-    if (force) message.success('模型列表已刷新');
-  } finally {
-    loading.value = false;
+    return;
   }
-}
-
-function syncKey() {
-  if (props.providerId && props.model) key.value = `${props.providerId}::${props.model}`;
-  else key.value = '';
+  syncKey();
 }
 
 function onChange(v: string) {
@@ -159,19 +124,21 @@ function onChange(v: string) {
 }
 
 async function refresh() {
-  localStorage.removeItem(CACHE_KEY);
-  await loadAll(true);
+  const ok = await refreshCatalog();
+  if (ok) message.success('模型列表已刷新');
+  else message.error('模型列表刷新失败，请重试');
+}
+
+function onVisibleChange(visible: boolean) {
+  // 下拉每次重新打开都拉取目录：弹窗中的选择器通常不会重新挂载。
+  if (visible) void refreshCatalog();
 }
 
 watch(() => [props.providerId, props.model], syncKey);
+watch(catalog, handleCatalogChange);
 
-onMounted(async () => {
-  try {
-    providers.value = (await aiApi.listProviders()) || [];
-  } catch {
-    providers.value = [];
-  }
-  await loadAll();
+onMounted(() => {
+  // 首次加载完成后由上面的 catalog watcher 校验/补默认值；这里只需同步展示值。
   syncKey();
 });
 </script>
@@ -184,9 +151,11 @@ onMounted(async () => {
     filterable
     clearable
     :disabled="disabled"
-    :placeholder="placeholder"
+    :placeholder="placeholderText"
+    :no-data-text="noDataText"
     style="width: 100%"
     @change="onChange"
+    @visible-change="onVisibleChange"
   >
     <template #prefix>
       <span class="text-xs text-gray-400">模型</span>
@@ -211,10 +180,17 @@ onMounted(async () => {
       </el-option>
     </el-option-group>
     <template #footer>
-      <div class="flex items-center justify-between px-2 py-1">
-        <span class="text-xs text-gray-400">{{ groups.length }} 个服务商</span>
+      <div class="flex items-center justify-between gap-2 px-2 py-1">
+        <span
+          v-if="error"
+          class="truncate text-xs text-red-500"
+          :title="error"
+        >
+          加载失败：{{ error }}
+        </span>
+        <span v-else class="text-xs text-gray-400">{{ groups.length }} 个服务商</span>
         <el-button link size="small" type="primary" :loading="loading" @click.stop="refresh">
-          刷新模型
+          {{ error ? '重试' : '刷新模型' }}
         </el-button>
       </div>
     </template>

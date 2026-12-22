@@ -1,16 +1,15 @@
 <script lang="ts" setup>
 /**
- * 公用 AI 服务商面板
- * 三条公用 API（本地 Qwen / 火山 doubao / DeepSeek）在这里统一维护：
- * 选模型、拉模型列表、设默认、启停、测试连通性。
- * AI 助手「我的 Key」和 系统管理「API Key 管理」两个页面共用本组件。
+ * 运行时 AI 服务商（AiProvider）管理面板
+ * 这里维护的是实际参与 AI 路由的服务商：选模型、拉模型、设默认、启停、测试连通性。
+ * 「我的 Key」页下方的 AiApiKey 是旧版归档数据，仅作参考，不参与这里的路由。
  */
 import { onMounted, ref } from 'vue';
 
 import { ElMessage } from 'element-plus';
 
 import { requestClient } from '#/api/request';
-import { clearModelCatalogCache } from '#/components/model-picker/cache';
+import { invalidateAvailableModels } from '#/components/model-picker/use-available-models';
 
 const props = withDefaults(defineProps<{ readonly?: boolean }>(), { readonly: false });
 
@@ -39,8 +38,8 @@ async function save(p: any, patch: Record<string, any>, tip = '已保存') {
   try {
     const res: any = await requestClient.put(`/apikey/providers/${p.id}`, patch);
     if (res) Object.assign(p, res);
-    // 默认模型 / 模型名变了，模型选择器的 5 分钟缓存要立刻失效
-    clearModelCatalogCache();
+    // 启停 / 默认模型 / 模型清单变了，通知已挂载的模型选择器重新拉取服务端可用目录
+    invalidateAvailableModels();
     ElMessage.success(tip);
     await load();
   } catch (e: any) {
@@ -60,6 +59,7 @@ async function pullModels(p: any) {
     } else {
       ElMessage.warning(res?.message || '没拉到模型');
     }
+    invalidateAvailableModels();
     await load();
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.message || '拉取失败');
@@ -87,9 +87,9 @@ onMounted(load);
 <template>
   <div class="rounded-lg border bg-white p-3 dark:border-gray-700 dark:bg-gray-900">
     <div class="mb-2 flex items-center gap-2">
-      <span class="font-medium">公用 AI 服务</span>
+      <span class="font-medium">运行时 AI 服务商（AiProvider）</span>
       <span class="text-xs text-gray-400">
-        AI 助手 / 自动化 / AI 报告 / 报表生成都用这几条；可改模型、设默认
+        实际参与 AI 路由的服务商；启停、默认或模型变更后立即刷新可用模型目录
       </span>
       <el-button class="ml-auto" size="small" :loading="loading" @click="load">刷新</el-button>
     </div>
@@ -137,7 +137,7 @@ onMounted(load);
             collapse-tags-tooltip
             size="small"
             class="mt-1 w-full"
-            :placeholder="row.models?.length ? '常用模型（勾选的才会出现在报告/助手下拉里）' : '先点「拉模型」'"
+            :placeholder="row.models?.length ? '常用模型（勾选的才会出现在可用模型目录里）' : '先点「拉模型」'"
             @change="(v: string[]) => save(row, { modelsPreset: v }, '常用模型已保存')"
           >
             <el-option v-for="m in defaultModel(row)" :key="m" :label="m" :value="m" />

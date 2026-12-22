@@ -6,7 +6,8 @@ import { ElMessageBox } from 'element-plus';
 
 import { useAccessStore } from '@vben/stores';
 
-import { aiApi, type AiProvider } from '#/api/ai';
+import { aiApi } from '#/api/ai';
+import { useAvailableModels } from '#/components/model-picker/use-available-models';
 
 interface Msg {
   role: 'assistant' | 'user';
@@ -22,8 +23,17 @@ const accessStore = useAccessStore();
 const apiBase = (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
 
 const conversations = ref<any[]>([]);
-const providers = ref<AiProvider[]>([]);
-const providerId = ref<number | undefined>();
+const {
+  catalog: modelCatalog,
+  providers,
+  groups: modelGroups,
+  loading: modelsLoading,
+  error: modelsError,
+  hasModel,
+  defaultSelection,
+  refresh: refreshAvailableModels,
+} = useAvailableModels();
+const providerId = ref<number | null>(null);
 const model = ref('');
 const conversationId = ref<number | undefined>();
 const messages = ref<Msg[]>([]);
@@ -89,105 +99,77 @@ function htmlOf(m: Msg) {
   return md2html(m.content);
 }
 
-async function loadProviders() {
-  providers.value = await aiApi.listProviders();
-  const def = providers.value.find((p) => p.isDefault) || providers.value[0];
-  if (def) {
-    providerId.value = def.id;
-    model.value = def.model;
-  }
-}
-
-interface ModelItem {
-  id: string;
-  name?: string;
-  context?: number | null;
-  tags?: string[];
-}
-
-const modelsLoading = ref(false);
-const modelGroups = ref<Array<{ id: number; name: string; models: ModelItem[] }>>([]);
 /** 组合键 `${providerId}::${modelId}` */
-const modelKey = ref('');
+const modelKey = computed<string>({
+  get() {
+    return providerId.value !== null && model.value
+      ? `${providerId.value}::${model.value}`
+      : '';
+  },
+  set(v) {
+    const [pid, mid] = String(v ?? '').split('::');
+    providerId.value = pid ? Number(pid) : null;
+    model.value = mid || '';
+  },
+});
 
-function formatCtx(n: number) {
+function formatCtx(n?: null | number) {
   if (!n) return '';
   if (n >= 1_000_000) return `${Math.round(n / 1_000_000)}M`;
   if (n >= 1000) return `${Math.round(n / 1000)}K`;
   return String(n);
 }
 
-const CACHE_KEY = 'ai-model-catalog-v1';
+const modelCatalogInitialized = ref(false);
 
-function readCache() {
-  try {
-    const raw = localStorage.getItem(CACHE_KEY);
-    if (!raw) return null;
-    const obj = JSON.parse(raw);
-    if (Date.now() - obj.ts > 5 * 60 * 1000) return null;
-    return obj.groups;
-  } catch {
-    return null;
-  }
-}
-
-function writeCache(groups: any) {
-  try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), groups }));
-  } catch {
-    /* ignore */
-  }
-}
-
-/** 拉取所有服务商的模型，组成分组 */
-async function loadAllModels(force = false) {
-  modelsLoading.value = true;
-  try {
-    if (!force) {
-      const cached = readCache();
-      if (cached?.length) {
-        modelGroups.value = cached;
-        syncModelKey();
-        return;
-      }
+/**
+ * 目录每次刷新后校验当前选择：已停用/消失的服务商或模型立即清空，
+ * 首次加载时采用后端给出的默认服务商/默认模型。
+ */
+function applyCatalogSelection() {
+  if (!modelCatalog.value) return;
+  const hasSelection = providerId.value !== null || !!model.value;
+  if (hasSelection && !hasModel(providerId.value, model.value)) {
+    providerId.value = null;
+    model.value = '';
+  } else if (!hasSelection && !modelCatalogInitialized.value) {
+    const def = defaultSelection();
+    if (def) {
+      providerId.value = def.providerId;
+      model.value = def.model;
     }
-    const results = await Promise.all(
-      providers.value.map(async (p) => {
-        try {
-          const res = await aiApi.providerModels(p.id, force);
-          return { id: p.id, name: p.name, models: res.models || [] };
-        } catch {
-          return { id: p.id, name: p.name, models: p.model ? [{ id: p.model, name: p.model }] : [] };
-        }
-      }),
-    );
-    modelGroups.value = results.filter((g) => g.models.length > 0);
-    writeCache(modelGroups.value);
-    syncModelKey();
-    if (force) message.success('模型列表已刷新');
-  } finally {
-    modelsLoading.value = false;
   }
+  modelCatalogInitialized.value = true;
 }
 
-/** 把当前 providerId+model 同步到组合键 */
-function syncModelKey() {
-  if (!providerId.value || !model.value) return;
-  modelKey.value = `${providerId.value}::${model.value}`;
-}
+watch(modelCatalog, applyCatalogSelection);
 
-/** 选择模型 → 同时切换服务商 */
-function onModelChange(key: string) {
-  const [pid, mid] = String(key).split('::');
-  providerId.value = Number(pid);
-  model.value = mid || '';
-}
+const modelPlaceholder = computed(() => {
+  if (modelGroups.value.length > 0) return '选择模型';
+  if (modelsError.value) return '模型加载失败，请重试';
+  if (modelsLoading.value || !modelCatalog.value) return '正在加载模型…';
+  return '暂无可用模型';
+});
+
+const modelNoDataText = computed(() => {
+  if (modelsError.value) return `加载失败：${modelsError.value}`;
+  if (modelsLoading.value || !modelCatalog.value) return '正在加载可用模型…';
+  return '暂无可用模型，请联系管理员启用服务商';
+});
+
+const modelSummary = computed(() => {
+  if (currentProvider.value && model.value) return `${currentProvider.value.name} · ${model.value}`;
+  if (modelCatalog.value && modelGroups.value.length === 0) return '暂无可用模型';
+  if (modelsError.value && modelGroups.value.length === 0) return '模型目录加载失败';
+  if (!modelCatalogInitialized.value) return '正在加载模型…';
+  return '未指定模型（使用后端默认）';
+});
 
 async function refreshModels() {
-  localStorage.removeItem(CACHE_KEY);
-  await loadAllModels(true);
+  const ok = await refreshAvailableModels();
+  if (ok) message.success('模型列表已刷新');
+  else message.error('模型列表刷新失败，请重试');
 }
-
 
 async function loadConversations() {
   try {
@@ -391,8 +373,7 @@ function useSuggestion(s: string) {
 }
 
 onMounted(async () => {
-  await Promise.all([loadProviders(), loadConversations()]);
-  await loadAllModels();
+  await loadConversations();
 });
 </script>
 
@@ -463,8 +444,8 @@ onMounted(async () => {
           class="ml-2 model-picker"
           size="small"
           filterable
-          placeholder="选择模型"
-          @change="onModelChange"
+          :placeholder="modelPlaceholder"
+          :no-data-text="modelNoDataText"
         >
           <template #prefix>
             <span class="text-xs text-gray-400">模型</span>
@@ -494,11 +475,20 @@ onMounted(async () => {
           size="small"
           :loading="modelsLoading"
           circle
-          title="刷新模型列表"
+          :title="modelsError ? '重试刷新模型列表' : '刷新模型列表'"
           @click="refreshModels"
         >
           ↻
         </el-button>
+        <span v-if="modelsError" class="text-xs text-red-500" :title="modelsError">
+          模型目录加载失败，点 ↻ 重试
+        </span>
+        <span
+          v-else-if="!modelsLoading && modelCatalog && modelGroups.length === 0"
+          class="text-xs text-gray-400"
+        >
+          暂无可用模型
+        </span>
 
         <label class="ml-auto flex cursor-pointer items-center gap-1 text-xs text-gray-500">
           <input v-model="useStream" type="checkbox" /> 流式
@@ -598,7 +588,7 @@ onMounted(async () => {
           ></textarea>
           <div class="flex items-center justify-between">
             <span class="text-xs text-gray-400">
-              {{ currentProvider?.name }} · {{ model }}
+              {{ modelSummary }}
             </span>
             <div class="flex gap-2">
               <button

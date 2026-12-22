@@ -15,7 +15,6 @@ import {
   type AiExpert,
   type AiExpertSummary,
   type AiMessageStep,
-  type AiPublicProvider,
   type AiWorkspaceFile,
 } from '#/api/ai';
 import {
@@ -28,6 +27,7 @@ import {
   type AiSkill,
   type AiSkillSummary,
 } from '#/api/ai/platform';
+import { useAvailableModels } from '#/components/model-picker/use-available-models';
 import {
   type AiDocumentArtifactInfo,
   artifactOfResult,
@@ -92,15 +92,21 @@ const EXPERT_MISMATCH_NOTE =
 const assistantStore = useAiAssistantStore();
 const { open, pendingExpertRequest } = storeToRefs(assistantStore);
 const { openAssistant } = assistantStore;
-const loaded = ref(false);
 const sidebarOpen = ref(true);
 const mobileHistoryOpen = ref(false);
-const providers = ref<AiPublicProvider[]>([]);
-const defaultInfo = ref<{
-  providerId: null | number;
-  providerName: string;
-  model: string;
-} | null>(null);
+const {
+  catalog: modelCatalog,
+  providers: catalogProviders,
+  groups: catalogGroups,
+  loading: catalogLoading,
+  error: catalogError,
+  hasModel,
+  defaultProviderId,
+  defaultModel,
+  load: loadAvailableModels,
+  refresh: refreshAvailableModels,
+} = useAvailableModels({ autoLoad: false });
+const conversationsLoaded = ref(false);
 const modelKey = ref('');
 const conversations = ref<AiConversation[]>([]);
 const conversationId = ref<number | undefined>();
@@ -227,34 +233,63 @@ const canUse = computed(() => {
 });
 
 const modelGroups = computed<ModelGroup[]>(() =>
-  providers.value
-    .filter((p) => p.enabled !== 0 && (p.enabled as any) !== false)
-    .map((p) => {
-      const names = Array.from(
-        new Set(
-          [p.model, ...(p.models || []), ...(p.modelsPreset || [])].filter(
-            Boolean,
-          ) as string[],
-        ),
-      );
-      return {
-        provider: p.name || '服务商 ' + p.id,
-        models: names.map((m) => ({
-          label: m,
-          value: p.id + '::' + m,
-        })),
-      };
-    })
-    .filter((g) => g.models.length > 0),
+  catalogGroups.value.map((p) => ({
+    provider: p.name || '服务商 ' + p.id,
+    models: p.models.map((m) => ({
+      label: m.name || m.id,
+      value: p.id + '::' + m.id,
+    })),
+  })),
 );
 
 const defaultLabel = computed(() => {
-  const d = defaultInfo.value;
-  if (d?.model) {
-    return '默认模型（' + (d.providerName || '默认服务商') + ' · ' + d.model + '）';
+  if (defaultModel.value) {
+    const provider = catalogProviders.value.find(
+      (p) => p.id === defaultProviderId.value,
+    );
+    return (
+      '默认模型（' +
+      (provider?.name || '默认服务商') +
+      ' · ' +
+      defaultModel.value +
+      '）'
+    );
   }
   return '默认模型';
 });
+
+const modelPlaceholder = computed(() => {
+  if (catalogLoading.value) return '正在加载可用模型…';
+  if (catalogError.value) return '模型目录加载失败';
+  if (!modelGroups.value.length) return '暂无可用模型';
+  return '默认模型';
+});
+
+const modelNoDataText = computed(() => {
+  if (catalogLoading.value) return '正在加载可用模型…';
+  if (catalogError.value) return `模型目录加载失败：${catalogError.value}`;
+  return '暂无可用模型，请联系管理员启用服务商';
+});
+
+/** 服务端目录刷新后清掉已停用/已移除的选择，重新交给后端默认模型。 */
+function validateModelSelection() {
+  const key = modelKey.value;
+  if (!key) return;
+  const idx = key.indexOf('::');
+  const providerId = idx < 0 ? Number.NaN : Number(key.slice(0, idx));
+  const model = idx < 0 ? '' : key.slice(idx + 2);
+  if (!Number.isFinite(providerId) || !model || !hasModel(providerId, model)) {
+    modelKey.value = '';
+  }
+}
+
+watch(modelCatalog, validateModelSelection);
+
+async function reloadModels() {
+  const ok = await refreshAvailableModels();
+  if (ok) ElMessage.success('模型列表已刷新');
+  else if (catalogError.value) ElMessage.error(catalogError.value);
+}
 
 const fabVisible = computed(() => !open.value && !otherOverlayOpen.value);
 const historyTitle = computed(() => {
@@ -1612,19 +1647,17 @@ async function loadConversations() {
 }
 
 async function ensureLoaded() {
-  if (loaded.value) return;
-  loaded.value = true;
-  try {
-    const [list, def] = await Promise.all([
-      aiApi.publicProviders(),
-      aiApi.defaultModel().catch(() => null),
-    ]);
-    providers.value = list || [];
-    defaultInfo.value = def || null;
-    await loadConversations();
-  } catch (e: unknown) {
-    loaded.value = false;
-    ElMessage.error(errorMessage(e, '加载 AI 助手失败'));
+  // 可用模型目录不做长期缓存：每次打开都重新向服务端确认，管理员停用后立即生效。
+  const [catalogOk] = await Promise.all([
+    loadAvailableModels(),
+    conversationsLoaded.value
+      ? Promise.resolve()
+      : loadConversations().then(() => {
+          conversationsLoaded.value = true;
+        }),
+  ]);
+  if (!catalogOk && catalogError.value) {
+    ElMessage.error(catalogError.value || '加载 AI 助手失败');
   }
 }
 
@@ -2887,12 +2920,18 @@ onBeforeUnmount(() => {
                 v-model="modelKey"
                 size="small"
                 class="sc-ai-model-select"
-                placeholder="默认模型"
+                :placeholder="modelPlaceholder"
                 aria-label="选择模型"
                 popper-class="sc-ai-assist-popper"
+                :loading="catalogLoading"
+                :no-data-text="modelNoDataText"
                 @change="ensureExpertModeConsistent"
               >
-                <el-option :label="defaultLabel" value="" />
+                <el-option
+                  v-if="defaultModel"
+                  :label="defaultLabel"
+                  value=""
+                />
                 <el-option-group
                   v-for="g in modelGroups"
                   :key="g.provider"
@@ -2905,6 +2944,30 @@ onBeforeUnmount(() => {
                     :value="m.value"
                   />
                 </el-option-group>
+                <template #footer>
+                  <div
+                    class="flex items-center justify-between gap-2 px-2 py-1 text-xs"
+                  >
+                    <span
+                      v-if="catalogError"
+                      class="truncate text-red-500"
+                      :title="catalogError"
+                    >
+                      加载失败：{{ catalogError }}
+                    </span>
+                    <span v-else class="text-gray-400">
+                      {{ catalogGroups.length }} 个可用服务商
+                    </span>
+                    <button
+                      type="button"
+                      class="shrink-0 underline disabled:opacity-50"
+                      :disabled="catalogLoading"
+                      @click.stop="reloadModels"
+                    >
+                      {{ catalogError ? '重试' : '刷新模型' }}
+                    </button>
+                  </div>
+                </template>
               </el-select>
 
               <el-select

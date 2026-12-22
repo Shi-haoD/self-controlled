@@ -1118,6 +1118,7 @@ def test_model_gateway_masks_upstream_errors_and_enforces_provider(rt, client, m
 
     with rt.session() as db:
         provider = db.get(AiProvider, rt.provider_id)
+        original_base_url = provider.base_url
         provider.enabled = 0
         db.commit()
     response = client.post(MODEL_PATH, json=_model_payload(), headers=_auth(token))
@@ -1135,6 +1136,17 @@ def test_model_gateway_masks_upstream_errors_and_enforces_provider(rt, client, m
     with rt.session() as db:
         provider = db.get(AiProvider, rt.provider_id)
         provider.protocol = "openai"
+        db.commit()
+    with rt.session() as db:
+        provider = db.get(AiProvider, rt.provider_id)
+        provider.base_url = ""
+        db.commit()
+    response = client.post(MODEL_PATH, json=_model_payload(), headers=_auth(token))
+    assert response.status_code == 403
+    assert "模型服务不可用" in response.text
+    with rt.session() as db:
+        provider = db.get(AiProvider, rt.provider_id)
+        provider.base_url = original_base_url
         db.commit()
     # no auth / malformed body
     assert client.post(MODEL_PATH, json=_model_payload()).status_code == 401

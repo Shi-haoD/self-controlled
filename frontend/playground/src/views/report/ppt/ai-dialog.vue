@@ -2,7 +2,7 @@
 /**
  * 「用 AI 按这个模板生成」弹窗
  *  - 年份可选（默认当年），也可以直接给一个年份区间
- *  - 模型可选（不选就走 API Key 里的默认模型）
+ *  - 模型可选（不选就走服务端默认模型，选项来自可用模型目录）
  *  - 生成过程显示步骤，完成后可直接下载 / 去预览
  */
 import { computed, ref, watch } from 'vue';
@@ -295,7 +295,7 @@ function close() {
           <ModelPicker
             v-model:provider-id="providerId"
             v-model:model="model"
-            placeholder="不选就用 API Key 里的默认模型"
+            placeholder="不选就用服务端默认模型"
           />
         </div>
       </div>

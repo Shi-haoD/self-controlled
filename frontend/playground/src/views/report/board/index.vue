@@ -31,7 +31,6 @@ const pptForm = ref<{ name: string; templateId: number | null; model: string }>(
 });
 const templates = ref<any[]>([]);
 const pptProviderId = ref<number | null>(null);
-const models = ref<string[]>([]);
 
 const instances: Record<string, any> = {};
 /** 热力图容器高度（按格子大小自适应） */
@@ -575,16 +574,10 @@ async function openPptDialog() {
   pptForm.value.name = `${new Date().getFullYear()} 年度工作汇报`;
   pptOpen.value = true;
   try {
-    const [tplRes, provRes] = await Promise.all([
-      requestClient.get('/biz/pptTemplates', { params: { page: 1, pageSize: 200 } }),
-      requestClient.get('/ai/providers'),
-    ]);
+    const tplRes = await requestClient.get('/biz/pptTemplates', {
+      params: { page: 1, pageSize: 200 },
+    });
     templates.value = (tplRes as any)?.items || [];
-    const rows = (provRes as any)?.items || provRes || [];
-    models.value = rows
-      .filter((p: any) => p.enabled !== 0)
-      .map((p: any) => `${p.name} · ${p.model}`)
-      .slice(0, 30);
   } catch {
     /* 忽略 */
   }

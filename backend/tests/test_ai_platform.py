@@ -2498,3 +2498,178 @@ def test_runtime_runner_failure_propagates_and_releases_team_and_scheduler(env, 
         run = db.get(AiRun, row.run_id)
         assert run.engine == "octop-harness" and run.status == "error"
         assert db.query(AiRun).count() == 3 and db.query(AiRunLease).count() == 0
+
+
+
+def test_r1_provider_availability_contract_and_catalog_hide_disabled(env):
+    """One availability contract: disabled/broken providers are absent and secrets never leak."""
+    from app.services import ai_provider_catalog as catalog
+    from app.services import ai_experts
+
+    with env.Session() as db:
+        p = db.get(AiProvider, env.ids.provider)
+        p.models_preset = json.dumps(["test-model", "alt-model"])
+        disabled = AiProvider(
+            name="disabled-default", base_url="http://unit.invalid",
+            api_key="sk-disabled-catalog-secret", protocol="openai",
+            model="volcano-disabled-model", enabled=0, is_default=1,
+        )
+        db.add(disabled)
+        db.commit()
+        rows = catalog.available_providers(db)
+        assert [r.id for r in rows] == [env.ids.provider]
+        full = catalog.available_catalog(db)
+        assert full["defaultProviderId"] == env.ids.provider and full["defaultModel"] == "test-model"
+        assert [x["id"] for x in full["providers"]] == [env.ids.provider]
+        assert "volcano-disabled-model" not in json.dumps(full)
+        assert "sk-disabled-catalog-secret" not in json.dumps(full)
+        assert [m["id"] for m in catalog.provider_model_items(p)] == ["test-model", "alt-model"]
+        broken = AiProvider(
+            name="broken", base_url="http://unit.invalid", protocol="weird",
+            model="x", enabled=1,
+        )
+        assert "协议" in catalog.provider_availability(broken)[1]
+        broken.protocol = "openai"
+        broken.base_url = ""
+        assert "Base URL" in catalog.provider_availability(broken)[1]
+        broken.base_url = "http://unit.invalid"
+        broken.model = ""
+        assert "默认模型" in catalog.provider_availability(broken)[1]
+        with pytest.raises(catalog.ProviderUnavailableError, match="已停用"):
+            catalog.resolve_provider(db, disabled.id)
+        assert catalog.resolve_provider(db).id == env.ids.provider
+        assert "sk-" not in catalog.catalog_version(db)
+        assert ai_experts._provider_ready(db) is True
+        p.enabled = 0
+        db.commit()
+        assert ai_experts._provider_ready(db) is False
+        p.enabled = 1
+        db.commit()
+        assert ai_experts._provider_ready(db) is True
+
+    env.use("full")
+    data = ok(env.get("/providers/available"))
+    assert [p["id"] for p in data["providers"]] == [env.ids.provider]
+    assert "volcano-disabled-model" not in json.dumps(data)
+    assert "apiKey" not in json.dumps(data) and "baseUrl" not in json.dumps(data)
+
+
+def test_r1_disabled_provider_models_and_chat_rejected_without_fallback(env, monkeypatch):
+    from app.api.v1 import ai as ai_api
+    from app.services import ai_provider_catalog
+
+    env.use("admin")
+    ai_api._MODEL_CACHE.clear()
+    calls = []
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"id": "test-model"}, {"id": "alt-model"}]}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, headers=None):
+            calls.append(url)
+            return FakeResp()
+
+    monkeypatch.setattr(ai_api.httpx, "AsyncClient", FakeClient)
+    first = ok(env.get("/providers/%d/models" % env.ids.provider))
+    assert first["fallback"] is False
+    assert [m["id"] for m in first["models"]] == ["test-model", "alt-model"]
+    assert first["count"] == 2 and len(calls) == 1
+    ok(env.get("/providers/%d/models" % env.ids.provider))
+    assert len(calls) == 1
+
+    upd = ok(env.put("/providers/%d" % env.ids.provider, json={"enabled": False}))
+    assert upd["enabled"] is False and upd["available"] is False
+    assert "已停用" in upd["availabilityReason"]
+    assert ai_api._MODEL_CACHE == {}
+    denied = bad(env.get("/providers/%d/models" % env.ids.provider), 4003)
+    assert "已停用" in denied["message"]
+    assert len(calls) == 1
+
+    upstream_calls = {"n": 0}
+
+    async def forbidden_upstream(*args, **kwargs):
+        upstream_calls["n"] += 1
+        raise AssertionError("disabled provider must never call upstream")
+
+    monkeypatch.setattr(ai_api, "_upstream_chat", forbidden_upstream)
+    body = {"content": "你好", "providerId": env.ids.provider}
+    assert bad(env.post("/chat", json=body), 4003)["message"].count("已停用")
+    assert bad(env.post("/chat/stream", json={**body, "mode": "chat"}), 4003)["message"].count("已停用")
+    assert bad(env.post("/chat/stream", json={**body, "mode": "agent"}), 4003)["message"].count("已停用")
+    assert upstream_calls["n"] == 0
+    with env.Session() as db:
+        with pytest.raises(ai_provider_catalog.ProviderUnavailableError):
+            ai_api._pick_provider(db, env.ids.provider)
+
+    ok(env.put("/providers/%d" % env.ids.provider, json={"enabled": True}))
+    again = ok(env.get("/providers/%d/models" % env.ids.provider))
+    assert again["count"] == 2 and len(calls) == 2
+
+
+def test_r1_disabled_provider_blocks_eval_team_schedule_report_and_runtime(env, monkeypatch):
+    from app.api.v1 import automation, octop_ppt
+    from app.api.v1 import report as report_api
+    from app.services import ai_provider_catalog
+
+    env.use("full")
+    case = ok(env.post("/eval/cases", json={"name": "停用模型评测", "prompt": "请回答"}))
+    team = ok(env.post("/teams", json={
+        "name": "停用模型团队", "members": [
+            {"name": "甲", "role": "分析", "allowedTools": ["list_issues"]},
+        ],
+    }))
+    with env.Session() as db:
+        db.get(AiProvider, env.ids.provider).enabled = 0
+        db.commit()
+
+    denied = bad(env.post("/schedules", json={
+        "name": "停用服务商定时", "prompt": "汇报", "scheduleType": "interval",
+        "intervalMinutes": 5, "providerId": env.ids.provider, "enabled": False,
+    }), 4000)
+    assert "已停用" in denied["message"]
+    with env.Session() as db:
+        assert db.query(AiSchedule).count() == 0
+
+    attempt = ok(env.post("/eval/cases/%d/run" % case["id"], json={"providerId": env.ids.provider}))
+    assert attempt["status"] == "error" and attempt["passed"] is False
+    assert "已停用" in attempt["detail"]["reason"]
+    denied_team = bad(env.post("/teams/%d/run" % team["id"], json={
+        "content": "开始分析", "providerId": env.ids.provider,
+    }), 4000)
+    assert "已停用" in denied_team["message"]
+
+    seen = {"ai_call": 0}
+
+    async def forbidden_ai_call(*args, **kwargs):
+        seen["ai_call"] += 1
+        raise AssertionError("disabled provider must never call upstream")
+
+    monkeypatch.setattr(report_api, "_ai_call", forbidden_ai_call)
+    with env.Session() as db:
+        assert asyncio.run(report_api._ai_write("写报告", {"rows": []}, db, provider_id=env.ids.provider)) is None
+        assert "已停用" in report_api.LAST_AI_ERROR
+    assert seen["ai_call"] == 0
+    with env.Session() as db:
+        with pytest.raises(ValueError, match="已停用"):
+            automation._ai_chat(db, "你好", provider_id=env.ids.provider)
+        with pytest.raises(ValueError, match="已停用"):
+            octop_ppt._resolve_report_runtime_plan(db, "stub-provider/test-model")
+        with pytest.raises(ValueError, match="不可用"):
+            octop_ppt._resolve_report_runtime_plan(db, "missing-provider/nope")
+        with pytest.raises(ValueError, match="没有 OpenAI"):
+            octop_ppt._resolve_report_runtime_plan(db, "")
+        with pytest.raises(ai_provider_catalog.ProviderUnavailableError):
+            ai_provider_catalog.resolve_provider(db, env.ids.provider)

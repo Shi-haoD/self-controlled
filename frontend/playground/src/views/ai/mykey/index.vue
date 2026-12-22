@@ -1,7 +1,8 @@
 <script lang="ts" setup>
 /**
- * API Key 管理（管理员：公共 Key；个人：我的私有 Key）
- * 参照 ccswitch 的配置面板：名称 / 备注 / 官网链接 / Key / 请求地址 / 测试连接 / 获取模型
+ * 旧版 API Key 归档（AiApiKey；管理员：公共 Key，个人：我的私有 Key）
+ * 仅保留作参考，不参与 AI 路由；运行时服务商由上方 ProviderPanel 管理。
+ * 名称 / 备注 / 官网链接 / Key / 请求地址 / 测试连接 / 获取模型 的档案维护能力保持兼容。
  */
 import { computed, onMounted, reactive, ref } from 'vue';
 
@@ -276,15 +277,21 @@ defineExpose({ reload: load });
     <div
       class="flex flex-wrap items-center gap-2 rounded-lg border bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900"
     >
-      <span class="text-sm font-medium">{{ scope === 'private' ? '我的 Key' : 'API Key 管理' }}</span>
+      <span class="text-sm font-medium">{{ scope === 'private' ? '我的 Key（旧版归档）' : 'API Key 管理（旧版归档）' }}</span>
       <span class="text-xs text-gray-400">
-        {{ scope === 'private' ? '仅自己可见，加密存储' : '公共 Key，所有用户可用；脱敏展示' }}
+        {{ scope === 'private' ? '仅自己可见，加密存储' : '公共归档，脱敏展示' }}
       </span>
       <div class="ml-auto flex gap-2">
         <el-button size="small" @click="load">刷新</el-button>
         <el-button size="small" @click="openAudit">审计日志</el-button>
         <el-button size="small" type="primary" @click="openCreate">+ 新增 Key</el-button>
       </div>
+    </div>
+
+    <div
+      class="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-800 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+    >
+      本节为旧版 AiApiKey 归档，仅作参考，不参与 AI 路由；停用或删除这里的 Key 不会改变可用模型。实际参与 AI 路由的服务商请在上方「运行时 AI 服务商」中启用、配置。
     </div>
 
     <div v-loading="loading" class="min-h-0 flex-1 overflow-auto rounded-lg border bg-white dark:border-gray-700 dark:bg-gray-900">

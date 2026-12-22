@@ -17,6 +17,7 @@ from app.models.base import Base
 from app.models.biz import BizDaily, BizLedger, BizPlan, BizProject, BizSiteContent, BizLearn
 from app.models.notification import SysMessage
 from app.models.user import User
+from app.services import ai_provider_catalog
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -463,14 +464,14 @@ def _ai_chat(db: Session, prompt: str, provider_id: int = 0) -> str:
     """调用已配置的 AI 服务商（依次尝试）"""
     import httpx
 
-    from app.models.ai import AiProvider
-
-    enabled = db.query(AiProvider).filter(AiProvider.enabled == 1).all()
-    chain = []
     if provider_id:
-        chain += [p for p in enabled if p.id == provider_id]
-    chain += [p for p in enabled if getattr(p, "is_default", 0) == 1]
-    chain += [p for p in enabled if p not in chain]
+        try:
+            chosen = ai_provider_catalog.resolve_provider(db, provider_id)
+        except ai_provider_catalog.ProviderUnavailableError as exc:
+            raise ValueError(str(exc)) from exc
+        chain = [chosen] if chosen is not None else []
+    else:
+        chain = ai_provider_catalog.available_providers(db)
     for provider in chain:
         base = (provider.base_url or "").rstrip("/")
         for url in (base + "/v1/chat/completions", base + "/chat/completions"):

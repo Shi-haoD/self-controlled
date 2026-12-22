@@ -29,7 +29,7 @@ from app.models.ai import (
     AiSkill,
     AiUsage,
 )
-from app.services import ai_scheduler
+from app.services import ai_provider_catalog, ai_scheduler
 
 # ---- 长期记忆
 MEMORY_LIMIT_PER_USER = 200
@@ -391,16 +391,15 @@ def _resolve_delegation_target(db: Session, user_id: int):
         conversation = db.get(AiConversation, run.conversation_id)
         if conversation is not None and conversation.provider_id:
             provider = db.get(AiProvider, conversation.provider_id)
-            if provider is not None and int(provider.enabled or 0) != 1:
-                # 与运行时模型网关一致：已停用的服务商不能继续被委派调用，也不能静默换厂商。
-                raise ValueError("会话使用的模型服务商已停用，无法委派")
+            if provider is None:
+                raise ValueError("会话使用的模型服务商不存在，无法委派且不会静默换厂商")
+            ok, reason = ai_provider_catalog.provider_availability(provider)
+            if not ok:
+                # 与运行时模型网关一致：不可用的服务商不能继续被委派调用，也不能静默换厂商。
+                raise ValueError("会话使用的模型服务商不可用：%s" % reason)
     if provider is None:
-        provider = (
-            db.query(AiProvider)
-            .filter(AiProvider.enabled == 1)
-            .order_by(AiProvider.is_default.desc(), AiProvider.id.asc())
-            .first()
-        )
+        rows = ai_provider_catalog.available_providers(db)
+        provider = rows[0] if rows else None
     if provider is None:
         raise ValueError("尚未配置可用的模型服务商，无法委派")
     if not (getattr(provider, "base_url", None) and getattr(provider, "api_key", None)):

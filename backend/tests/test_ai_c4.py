@@ -570,6 +570,13 @@ def test_agent_list_and_delegation_audit_without_tools(env, monkeypatch):
         ai_c4.task(db, user, {"description": "must not reach a disabled provider"})
     assert len(calls) == 2
     provider_row.enabled = 1
+    original_base_url = provider_row.base_url
+    provider_row.base_url = ""
+    db.commit()
+    with pytest.raises(ValueError, match="配置不完整"):
+        ai_c4.task(db, user, {"description": "incomplete provider must not reach a fallback vendor"})
+    assert len(calls) == 2
+    provider_row.base_url = original_base_url
     db.commit()
 
 

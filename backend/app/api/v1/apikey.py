@@ -14,6 +14,7 @@ from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
 from app.models.ai import AiApiKey, AiConfig, AiKeyAudit, AiProvider
 from app.models.user import User
+from app.services import ai_provider_catalog
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -392,8 +393,14 @@ def _prov_preset(p: AiProvider) -> List[str]:
     return []
 
 
+def _invalidate_model_cache() -> None:
+    from app.api.v1 import ai as ai_api
+    ai_api._MODEL_CACHE.clear()
+
+
 def _prov_row(p: AiProvider) -> Dict[str, Any]:
     plain = p.api_key or ""
+    available, availability_reason = ai_provider_catalog.provider_availability(p)
     return {
         "id": p.id,
         "name": p.name,
@@ -404,6 +411,8 @@ def _prov_row(p: AiProvider) -> Dict[str, Any]:
         "modelsPreset": _prov_preset(p),
         "enabled": int(p.enabled or 0),
         "isDefault": int(p.is_default or 0),
+        "available": available,
+        "availabilityReason": availability_reason,
         "keyMask": mask_key(plain),
         "hasKey": bool(plain),
         "remark": p.remark,
@@ -489,12 +498,8 @@ def default_provider(
     优先级与 _ai_write 一致：enabled=1 且 is_default=1 的那条最先，
     否则取第一条启用的；模型名取服务商自己的 model 字段。
     """
-    p = (
-        db.query(AiProvider)
-        .filter(AiProvider.enabled == 1)
-        .order_by(AiProvider.is_default.desc(), AiProvider.id.asc())
-        .first()
-    )
+    available = ai_provider_catalog.available_providers(db)
+    p = available[0] if available else None
     if not p:
         return success_response(data={"providerId": None, "providerName": "", "model": ""})
     return success_response(
@@ -557,6 +562,7 @@ def update_provider(
 
     db.commit()
     db.refresh(p)
+    _invalidate_model_cache()
     return success_response(data=_prov_row(p), message="已保存")
 
 
@@ -578,6 +584,7 @@ async def fetch_provider_models(
         p.models_json = json.dumps(models, ensure_ascii=False)
         p.update_time = datetime.now()
         db.commit()
+        _invalidate_model_cache()
     return success_response(data={"ok": ok, "message": msg, "models": models})
 
 

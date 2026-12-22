@@ -1,14 +1,25 @@
 <script lang="ts" setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 
 import { message } from 'ant-design-vue';
 
-import { aiApi, type AiConfig, type AiProvider } from '#/api/ai';
+import { aiApi, type AiAvailableProvider, type AiConfig } from '#/api/ai';
+import { useAvailableModels } from '#/components/model-picker/use-available-models';
 
 const loading = ref(false);
 const saving = ref(false);
-const providers = ref<AiProvider[]>([]);
-const providerId = ref<number | undefined>();
+const {
+  catalog,
+  groups: availableProviders,
+  loading: catalogLoading,
+  error: catalogError,
+  defaultProviderId,
+  defaultModel,
+  hasModel,
+  defaultSelection,
+  load: loadCatalog,
+} = useAvailableModels({ autoLoad: false });
+const providerId = ref<null | number>(null);
 const cfg = ref<AiConfig>({
   systemPrompt: '你是一个乐于助人的助手。',
   model: 'qwen3-8b',
@@ -28,8 +39,21 @@ const testResult = ref<any>(null);
 const testError = ref('');
 
 const currentProvider = computed(() =>
-  providers.value.find((p) => p.id === providerId.value),
+  availableProviders.value.find((p) => p.id === providerId.value),
 );
+const modelOptions = computed(() => currentProvider.value?.models ?? []);
+const providerPlaceholder = computed(() => {
+  if (loading.value || catalogLoading.value) return '正在加载可用服务商…';
+  if (catalogError.value) return '可用模型目录加载失败';
+  if (availableProviders.value.length > 0) return '请选择服务商';
+  return '暂无可用服务商';
+});
+const modelPlaceholder = computed(() => {
+  if (loading.value || catalogLoading.value) return '正在加载可用模型…';
+  if (catalogError.value) return '模型目录加载失败';
+  if (!currentProvider.value) return '请先选择可用的服务商';
+  return modelOptions.value.length > 0 ? '请选择模型' : '该服务商暂无可用模型';
+});
 
 const payloadPreview = computed(() =>
   JSON.stringify(
@@ -53,17 +77,68 @@ const payloadPreview = computed(() =>
   ),
 );
 
-async function load() {
+/** 目录刷新后只保留仍由服务端提供的选择，绝不回退到已停用/消失的模型。 */
+function reconcileSelection() {
+  if (!catalog.value) return;
+  const mid = cfg.value.model || '';
+  if ((providerId.value !== null || mid) && !hasModel(providerId.value, mid)) {
+    providerId.value = null;
+    cfg.value.model = '';
+  }
+}
+
+watch(catalog, reconcileSelection);
+
+/** 已保存的模型仍在可选目录里时沿用，否则采用服务端给出的默认选择。 */
+function pickConfigSelection(preferredModel: string) {
+  const mid = (preferredModel || '').trim();
+  if (mid) {
+    const ownsModel = (p?: AiAvailableProvider) =>
+      !!p && p.models.some((m) => m.id === mid);
+    const current = availableProviders.value.find(
+      (p) => p.id === providerId.value,
+    );
+    const target =
+      (ownsModel(current) ? current : undefined) ||
+      availableProviders.value.find(
+        (p) => p.id === defaultProviderId.value && ownsModel(p),
+      ) ||
+      availableProviders.value.find((p) => ownsModel(p));
+    if (target) {
+      providerId.value = target.id;
+      cfg.value.model = mid;
+      return;
+    }
+  }
+  const def = defaultSelection();
+  providerId.value = def?.providerId ?? null;
+  cfg.value.model = def?.model ?? '';
+}
+
+function onProviderChange() {
+  const p = currentProvider.value;
+  if (!p) {
+    cfg.value.model = '';
+    return;
+  }
+  if (hasModel(p.id, cfg.value.model)) return;
+  const preferred =
+    p.id === defaultProviderId.value ? defaultModel.value : p.model || '';
+  const next = p.models.find((m) => m.id === preferred) || p.models[0];
+  cfg.value.model = next?.id || '';
+}
+
+async function load(force = true) {
   loading.value = true;
   try {
-    const [list, config] = await Promise.all([
-      aiApi.listProviders(),
-      aiApi.getConfig(),
-    ]);
-    providers.value = list;
+    const config = await aiApi.getConfig();
     cfg.value = { ...cfg.value, ...config };
-    const def = list.find((p) => p.isDefault) || list[0];
-    providerId.value = def?.id;
+    const preferredModel = String(cfg.value.model || '');
+    if (!(await loadCatalog(force))) {
+      message.error(catalogError.value || '可用模型目录加载失败');
+      return;
+    }
+    pickConfigSelection(preferredModel);
   } catch (e: any) {
     message.error(e?.message || '加载配置失败');
   } finally {
@@ -85,8 +160,12 @@ async function save() {
 }
 
 async function runTest() {
-  if (!providerId.value) {
-    message.warning('请先在 AI 管理里添加一个服务商');
+  if (!providerId.value || !cfg.value.model) {
+    message.warning('请先选择可用的服务商和模型');
+    return;
+  }
+  if (!hasModel(providerId.value, cfg.value.model)) {
+    message.warning('所选服务商或模型已不可用，请重新选择');
     return;
   }
   testing.value = true;
@@ -104,7 +183,7 @@ async function runTest() {
   }
 }
 
-onMounted(load);
+onMounted(() => void load());
 </script>
 
 <template>
@@ -122,14 +201,38 @@ onMounted(load);
       <select
         v-model="providerId"
         class="mb-3 w-full rounded-md border bg-transparent p-2 text-sm dark:border-gray-600"
+        :disabled="!availableProviders.length"
+        @change="onProviderChange"
       >
-        <option v-for="p in providers" :key="p.id" :value="p.id">
+        <option v-if="providerId === null" :value="null" disabled>
+          {{ providerPlaceholder }}
+        </option>
+        <option v-for="p in availableProviders" :key="p.id" :value="p.id">
           {{ p.name }}（{{ p.model }}）
         </option>
-        <option v-if="providers.length === 0" :value="undefined">
-          暂无服务商，请先到「AI 管理」添加
-        </option>
       </select>
+      <p
+        v-if="catalogError"
+        class="mb-3 text-xs text-red-600 dark:text-red-400"
+      >
+        可用模型目录加载失败：{{ catalogError }}
+        <button
+          type="button"
+          class="ml-1 underline disabled:opacity-50"
+          :disabled="loading"
+          @click="load()"
+        >
+          重试
+        </button>
+      </p>
+      <p
+        v-else-if="
+          !loading && !catalogLoading && catalog && !availableProviders.length
+        "
+        class="mb-3 text-xs text-amber-600 dark:text-amber-400"
+      >
+        暂无可用服务商，请先到「AI 管理」启用并完成配置。
+      </p>
 
       <label class="mb-1 block text-xs text-gray-500">系统提示词</label>
       <textarea
@@ -139,10 +242,18 @@ onMounted(load);
       ></textarea>
 
       <label class="mb-1 block text-xs text-gray-500">模型</label>
-      <input
+      <select
         v-model="cfg.model"
         class="mb-3 w-full rounded-md border bg-transparent p-2 text-sm dark:border-gray-600"
-      />
+        :disabled="!currentProvider || !modelOptions.length"
+      >
+        <option v-if="modelOptions.length === 0" :value="''" disabled>
+          {{ modelPlaceholder }}
+        </option>
+        <option v-for="m in modelOptions" :key="m.id" :value="m.id">
+          {{ m.name || m.id }}
+        </option>
+      </select>
 
       <div class="grid grid-cols-2 gap-3">
         <div v-for="item in [
@@ -183,7 +294,7 @@ onMounted(load);
           type="button"
           class="rounded-md border px-4 py-1.5 text-sm disabled:opacity-50 dark:border-gray-600"
           :disabled="loading"
-          @click="load"
+          @click="load()"
         >
           重新加载
         </button>
@@ -245,8 +356,9 @@ onMounted(load);
       </div>
 
       <div class="mt-6 border-t pt-4 text-xs text-gray-500 dark:border-gray-700">
-        <div>当前服务商：{{ currentProvider?.baseUrl || '-' }}</div>
-        <div class="mt-1">Key：{{ currentProvider?.apiKeyMask || '-' }}</div>
+        <div>当前服务商：{{ currentProvider?.name || '-' }}</div>
+        <div class="mt-1">协议：{{ currentProvider?.protocol || '-' }}</div>
+        <div class="mt-1">当前模型：{{ cfg.model || '-' }}</div>
       </div>
     </div>
   </div>
