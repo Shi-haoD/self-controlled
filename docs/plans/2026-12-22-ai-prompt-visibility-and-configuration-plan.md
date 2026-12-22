@@ -1,7 +1,7 @@
 # Self Controlled：AI 可信使用、运行可视化与系统重构计划（v3）
 
 日期：2026-12-22  
-状态：**计划稿 v3（2026-12-22；在 v2 的执行过程实测基础上，补入你这次要求的 Octop 流程可视化、五大 AI 页面重构、本地 AI 调参/调模/训练、学习与新知识、Octop 上游同步审计、项目信息和年度计划优化）；待确认；还没有改代码、配置或停用任何东西。**  
+状态：**已批准执行 v3（2026-12-22）。批次 1 / R1 已完成并上线（提交 `34dde8a`）；后续 R2–R11 按 §13 逐包推进，每包完成后再记录实测证据。**
 基线：`dc33c26`（上一阶段收尾提交；写本计划前工作区干净）  
 前置计划：`docs/plans/2026-12-18-ai-experts-runtime-remediation-plan.md`
 
@@ -476,9 +476,22 @@ R10 更新的「哪些值得迁」清单我会在第 0 步之后拿给你选，�
 - **重点风险**：提示词预览与执行必须同一份字符串（hash）；停用服务商与缓存要一起处理；技能工具并集不能扩权；多阶段报告有成本/时长，要上限、取消、重试和预算；模板真正套用、重启/刷新后的任务与 trace 恢复，必须有文档/数据库证据，不靠口头完成。
 - **滚动治理**：不是用 `overflow:hidden` 把内容藏掉，而是把壳固定、只让设计中的 pane 滚动；任何页面/弹层都可通过键盘和鼠标滚到最末。
 
-**这次交付仍只有这份计划**：未改任何代码、设置、数据库、缓存或部署；没有停用或启用任何服务商；没有在你的 Octop 仓库做提交、拉取或迁移；没有启动本地 AI 服务。
+**计划 v3 最初交付时（执行前）的边界**：当时只有这份计划，未改任何代码、设置、数据库、缓存或部署；用户于 2026-12-22 确认开始执行，实际完成与验收证据见 §15 执行记录。
 
 ## 14. 修订记录
 
 - **v2（2026-12-22）**：按“执行过程显示的也不全、计划写得也不全”的指正，重新只读核对线上最新文字报告、PPT 任务、`/ai/runs/{id}`、历史页面和前端代码，补上 §0.4 逐项对应、§0.5 的 8 个有证据缺口（6 条粗步骤、无 prompt/system、AiRunStep 为空、文字报告完成/历史看不到、PPT 步骤不可展开、0 秒 0 字假进度、历史割裂、文案超出实现）、R5.1 的未替换占位符与统一 trace 要求、R5.3/验收的专项测试。更正 v1 把验收短样例说成真实成稿质量证据：最新生产报告实际 8,854 字/18.5 秒/10,722 tokens；也明确“能改模板”必须先修变量替换，否则不能作为完整方案。
 - **v3（2026-12-22）**：按追加的原话把「可视化」改成真正的 Octop 流程控制/每一步操作/思考/工作区/harness 证据链；范围从 6 个包扩到 11 个，新增 R7（AI 对话/FAB/报告/MCP/Skills 重构、AI 运行中心、fixed 与滚动治理）、R8（本地 AI 参数调试/调模/训练及每步解释）、R9（学习中心与知识闭环）、R10（上游已同步 Octop 先审计再迁移）、R11（项目信息/年度计划）；重写 R6、扩展 R5/§12 审计，并新增 §0.6 逐项对应和重写 §13 执行批次/验收/确认项。此前 v2 的线上证据仍保留。
+## 15. 执行记录（v3）
+
+### 2026-12-22：批次 1 / R1 可用模型单一来源 — 已完成并上线（代码提交 `34dde8a`）
+
+- 后端新增 `backend/app/services/ai_provider_catalog.py`：`provider_availability`、`available_providers`、`available_catalog`、`catalog_version`、`resolve_provider`；只有 enabled=1、协议受支持（openai/anthropic）、base_url 与 model 完整的 AiProvider 才进入目录。新增 GET /api/v1/ai/providers/available（登录可读，仅返回 id/name/protocol/model/isDefault/models，不泄露 api_key/base_url）。管理员 GET /ai/providers 保留全量并带 available/availabilityReason；停用火山 id=2 已从可用目录消失。
+- 所有选模型路径统一收口：chat/agent/stream、团队、评测、定时、C4 委派/专家、runtime 模型网关门控、report._ai_write、automation、plan AI、mindmap、报告/PPT 的 runtime plan 都拒绝停用/无效/非 OpenAI 配置且不会悄悄换厂商；schedule 创建/修改 providerId 无效直接 4000；报告运行显式停用→报错，普通报告无显式时只用 available。GET /ai/providers/{id}/models 在缓存前先查 available，停用返回 4003 且不请求上游；缓存值绑定 catalog_version，所有写入口/供应商更新的失效 _MODEL_CACHE，同时 apikey 表更改会反向失效。删除了上游失败时补回豆包等硬编码 fallback，改为已保存模型并标「已保存」。
+- 前端新增共享 `components/model-picker/use-available-models.ts`（每个 mount/刷新都请求服务端目录，仅 in-flight 去重，无 localStorage 长期缓存；invalidate 广播重拉）。ModelPicker、/ai/chat、AI 设置、FAB AI Assistant、报告页默认模型、报告看板、年度计划均改走 available 目录；已选 provider/model 失效时清空并回报；mykey/provider-panel 标为真正生效的 AiProvider；AiApiKey 旧 Key 区标「旧版归档」、不再参与路由，数据保留；删除 model-picker/cache.ts。
+- 新增 3 个后端 R1 覆盖（目录隐藏停用/显式拒绝、/models 与 chat/stream 停用拒绝不调用上游、无 fallback；缓存失效；eval/team/schedule/report/automation/runtime gateway/专家就绪/委派停用负例）。全量 pytest：229 passed, 1510 warnings, 169.86s，exit 0（基线 226，不退步）。前端 vue-tsc 仍为仓库既有 127 errors；本次改动文件仅剩 9 条诊断，都在未改动的旧行（chat/index.vue:347、report/ai/index.vue:1143/1978/2087、report/board/index.vue:477/478、work/plan/index.vue:51/225），无新增类型错误；构建退出 0。
+- 前端产物（fe-build sync 282/282 sha256 DIFF=0，bundled Node vite build）：748 files / 40,086,257 bytes；入口 index-index-C_ZVpmgN.js 206,975 bytes sha256 a21b7fa16750962b2bd21dbf9fa122c2c95291e6353040733336d2121eb6e24b；新 chunk js/use-available-models-C4sgHzdg.js（1538b64449ef266377c80a595392f02938cff8ce8c20cb27019c689eb154da3f）；API chunk js/index-CRi572cd.js（7764bf63bd2f152158fbfc5363a9229acefaab6859af9cd5e0adba6564579397）；index.html sha256 6c6afde200a99a00dec07fdae74c79881037eee9042011be822e39c6513861d3。
+- 部署：备份 /opt/self-controlled/backups/ai-model-catalog-backend-20261222193655（backend-before.tgz）；前端备份 backups/frontend-dist-before-ai-model-catalog-20261222193743.tgz；rsync -a --delete 替换后 manifest 全等（748 files，43M）；公网 index/entry/chunk sha 验证与 nginx -t/reload 成功；docs 200，providers/available 未登录 401，OpenAPI 有路由，engine=octop_harness。磁盘 40G 用 30G，余 8.0G（79%）。
+- 线上 R1 验收（.tmp/r1_accept.py → .tmp/r1_accept_state.json，stamp 1222-193814）：部署后 /ai/providers/available ids [3,1]（version 7a77cbe94a7dc8fdc9f0），defaultProviderId=3/deepseek-chat，火山 id2 不在其中；禁用 enabled=true 但非 default 的 id1 本地 Qwen3-8B 后，目录隐藏（version 7c2e03f323508f490a72），/ai/providers/1/models 返回 code4003 含停用，POST /ai/chat/stream providerId=1 回 HTTP200 application/json code4003「该服务商已停用，请选择可用模型」且非 SSE、无上游调用；finally 已 PUT enabled true 并断言审计后恢复：目录 ids [3,1]（version a2c0f97d67214d546323），defaultProviderId=3，name/isDefault 未变，restored=true。
+- 线上浏览器（管理员已登录，?_v=ai-model-catalog-ui 强制重载）/#/ai/chat 模型下拉只显示 deepseek-chat、deepseek-flash、qwen3-8b（DeepSeek 2个、本地 Qwen3-8B 1个），全页无火山/doubao；Network 显示 GET /api/ai/providers/available 200，未调用全量管理员 providers。FAB AI 助手打开后默认模型下拉 visible 项为「默认模型（DeepSeek · deepseek-chat）/deepseek-chat/deepseek-flash/qwen3-8b」，无火山；console total 0 / errors 0 / warnings 0。截图：.browser-output/page-2026-12-22T11-39-31-963Z.png（chat 下拉）、page-2026-12-22T11-40-37-503Z.png（FAB 下拉）。普通用户 API 由自动化测试覆盖，**未另建或登录生产普通账号做 UI**。
+- 后续：R2/R3 提示词注册表、完整发送前确认（含 system/专家/技能/数据/hash 快照）——当前尚未实施。
