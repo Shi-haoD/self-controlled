@@ -129,7 +129,13 @@ def _seed_one_builtin_expert(db: Session, data: Dict[str, Any]) -> AiExpert:
 
 def ensure_builtin_experts(db: Session) -> List[AiExpert]:
     """幂等确保 3 位内置专家存在并补齐版本快照；已有快照历史永不覆写。"""
-    return [_seed_one_builtin_expert(db, data) for data in BUILTIN_EXPERTS]
+    experts = [_seed_one_builtin_expert(db, data) for data in BUILTIN_EXPERTS]
+    # R4：把旧的 default_skill_code 首次迁移成独立绑定；已有绑定（含空绑定）绝不覆盖。
+    from app.services import ai_skill_bindings
+
+    if ai_skill_bindings.ensure_missing_default_bindings(db):
+        db.commit()
+    return experts
 
 
 def _expert_public_skill(db: Session, expert: AiExpert, skill: AiSkill) -> Dict[str, Any]:
@@ -301,6 +307,36 @@ def expert_public_dict(
             "reason": reason,
             "skillCode": skill.get("code") or "",
         })
+    # R4：真正决定专家对话的是独立绑定解析结果；旧 skills 字段保留为目录兼容视图。
+    from app.services import ai_skill_bindings
+
+    skill_binding = ai_skill_bindings.resolve_expert_skill_plan(db, expert, current_user)
+    for entry in list(skill_binding.get("effectiveSkills") or []) + list(skill_binding.get("boundSkills") or []):
+        state, reason = _skill_effective_state(
+            entry, runtime_ready=runtime_ready, provider_ready=provider_ready,
+            tools_allowed=tools_allowed,
+        )
+        entry["state"] = state
+        entry["stateReason"] = reason
+    skill_binding["skillCount"] = len(skill_binding.get("boundSkills") or [])
+    skill_binding["packageCount"] = len(skill_binding.get("boundPackages") or [])
+    skill_binding["effectiveSkillCount"] = len(skill_binding.get("effectiveSkills") or [])
+    # R4：配置了绑定的专家，可用状态必须由真正会生效的技能决定，而不是由旧目录里
+    # 恰好仍处于启用状态的技能决定。未绑定专家保留旧行为（按账号授权使用普通工具）。
+    if skill_binding.get("configured"):
+        availability = _expert_availability(
+            list(skill_binding.get("effectiveSkills") or []),
+            runtime,
+            provider_ready=provider_ready,
+        )
+        if not skill_binding.get("effectiveSkills"):
+            block_reason = ai_skill_bindings.plan_block_reason(skill_binding)
+            if block_reason and block_reason not in availability["reasons"]:
+                availability["reasons"].insert(0, block_reason)
+    else:
+        availability = _expert_availability(
+            skills, runtime, provider_ready=provider_ready
+        )
     return {
         "id": expert.id,
         "code": expert.code,
@@ -316,8 +352,9 @@ def expert_public_dict(
         "defaultSkillCode": expert.default_skill_code,
         "skills": skills,
         "runtime": runtime,
-        "availability": _expert_availability(skills, runtime, provider_ready=provider_ready),
+        "availability": availability,
         "capabilities": capabilities,
+        "skillBinding": skill_binding,
         "webResearch": ai_web_research.web_research_for_user(db, current_user),
         "version": expert.version,
         "source": expert.source or "",
@@ -342,7 +379,7 @@ def expert_summary(expert: AiExpert) -> Dict[str, Any]:
     }
 
 
-def run_context_dict(ctx: Optional[AiRunContext]) -> Optional[Dict[str, Any]]:
+def run_context_dict(ctx: Optional[AiRunContext], manifest: Optional[Any] = None) -> Optional[Dict[str, Any]]:
     """把持久化的 run 快照映射为前端可读 context；旧 run 返回 None。"""
     if ctx is None:
         return None
@@ -363,8 +400,15 @@ def run_context_dict(ctx: Optional[AiRunContext]) -> Optional[Dict[str, Any]]:
             "title": ctx.skill_name,
             "version": ctx.skill_version,
         }
-    return {
+    payload = {
         "expert": expert,
         "skill": skill,
         "allowedTools": list(ctx.allowed_tools or []),
     }
+    if manifest is not None:
+        from app.services import ai_skill_bindings
+
+        binding = ai_skill_bindings.manifest_public(manifest)
+        if binding is not None:
+            payload["skillBinding"] = binding
+    return payload

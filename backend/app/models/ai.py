@@ -274,6 +274,105 @@ class AiSkillVersion(Base):
     create_time = Column(DateTime, default=datetime.now)
 
 
+class AiSkillPackage(Base):
+    """真实技能包：一组成员按 sort_order 排列，不允许嵌套包。"""
+
+    __tablename__ = "ai_skill_package"
+
+    id = Column(Integer, primary_key=True, index=True)
+    code = Column(String(80), nullable=False, unique=True, index=True)
+    name = Column(String(200), nullable=False)
+    description = Column(Text, default="")
+    version = Column(Integer, default=1)
+    enabled = Column(Boolean, default=True)
+    create_time = Column(DateTime, default=datetime.now)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiSkillPackageItem(Base):
+    __tablename__ = "ai_skill_package_item"
+    __table_args__ = (UniqueConstraint("package_id", "skill_id", name="uq_ai_skill_package_item"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    package_id = Column(Integer, ForeignKey("ai_skill_package.id"), nullable=False, index=True)
+    skill_id = Column(Integer, ForeignKey("ai_skill.id"), nullable=False, index=True)
+    sort_order = Column(Integer, default=0)
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiExpertSkill(Base):
+    """专家绑定的单个技能。与目录 default_skill_code 解耦，种子不会覆盖。"""
+
+    __tablename__ = "ai_expert_skill"
+    __table_args__ = (UniqueConstraint("expert_id", "skill_id", name="uq_ai_expert_skill"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    expert_id = Column(Integer, ForeignKey("ai_expert.id"), nullable=False, index=True)
+    skill_id = Column(Integer, ForeignKey("ai_skill.id"), nullable=False, index=True)
+    sort_order = Column(Integer, default=0)
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiExpertSkillPackage(Base):
+    __tablename__ = "ai_expert_skill_package"
+    __table_args__ = (UniqueConstraint("expert_id", "package_id", name="uq_ai_expert_skill_package"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    expert_id = Column(Integer, ForeignKey("ai_expert.id"), nullable=False, index=True)
+    package_id = Column(Integer, ForeignKey("ai_skill_package.id"), nullable=False, index=True)
+    sort_order = Column(Integer, default=0)
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiExpertSkillConfig(Base):
+    """专家技能绑定版本。存在但没有绑定表示管理员已清空（必须报无可用技能）。"""
+
+    __tablename__ = "ai_expert_skill_config"
+
+    id = Column(Integer, primary_key=True, index=True)
+    expert_id = Column(Integer, ForeignKey("ai_expert.id"), nullable=False, unique=True, index=True)
+    version = Column(Integer, nullable=False, default=1)
+    updated_by = Column(Integer, nullable=True)
+    create_time = Column(DateTime, default=datetime.now)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiExpertSkillConfigRevision(Base):
+    """绑定版本审计快照；每次 PUT 追加，不从快照里回写当前配置。"""
+
+    __tablename__ = "ai_expert_skill_config_revision"
+    __table_args__ = (UniqueConstraint("expert_id", "version", name="uq_ai_expert_skill_config_revision"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    expert_id = Column(Integer, ForeignKey("ai_expert.id"), nullable=False, index=True)
+    version = Column(Integer, nullable=False)
+    snapshot = Column(_AI_JSON, default=dict)
+    changed_by = Column(Integer, nullable=True)
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiRunSkillManifest(Base):
+    """一次专家运行实际解析的有效技能/包/忽略原因与工具范围。"""
+
+    __tablename__ = "ai_run_skill_manifest"
+
+    id = Column(Integer, primary_key=True, index=True)
+    run_id = Column(Integer, ForeignKey("ai_run.id"), unique=True, nullable=False, index=True)
+    conversation_id = Column(Integer, nullable=True, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    expert_id = Column(Integer, nullable=True)
+    expert_code = Column(String(80), nullable=True)
+    binding_version = Column(Integer, nullable=True)
+    selection_mode = Column(String(40), nullable=True)
+    bound_skills = Column(_AI_JSON, default=list)
+    bound_packages = Column(_AI_JSON, default=list)
+    effective_skills = Column(_AI_JSON, default=list)
+    ignored_skills = Column(_AI_JSON, default=list)
+    ignored_packages = Column(_AI_JSON, default=list)
+    allowed_tools = Column(_AI_JSON, default=list)
+    create_time = Column(DateTime, default=datetime.now)
+
+
 class AiKnowledgeDoc(Base):
     __tablename__ = "ai_knowledge_doc"
 

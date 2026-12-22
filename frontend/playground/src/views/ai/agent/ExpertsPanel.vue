@@ -1,8 +1,18 @@
 <script lang="ts" setup>
 import type { AiCapabilityState, AiExpert } from '#/api/ai';
-import type { AiAgentTool, AiSkillSummary } from '#/api/ai/platform';
+import type {
+  AiAgentTool,
+  AiExpertSkillBinding,
+  AiExpertSkillConfigRevision,
+  AiSkill,
+  AiSkillBindingSkill,
+  AiSkillPackage,
+  AiSkillSummary,
+} from '#/api/ai/platform';
 
 import { computed, nextTick, onMounted, ref } from 'vue';
+
+import { useUserStore } from '@vben/stores';
 
 import { ElMessage } from 'element-plus';
 
@@ -11,7 +21,9 @@ import { aiPlatformApi } from '#/api/ai/platform';
 import { useAiAssistantStore } from '#/store';
 
 import {
+  asItems,
   errText,
+  fmtTime,
   isSkillEnabled,
   quickPromptsOf,
   skillAdapterKind,
@@ -51,6 +63,7 @@ interface ExpertCardView {
   name: string;
   prompts: string[];
   reasons: string[];
+  skillBinding: AiExpertSkillBinding | null;
   skills: ExpertSkillView[];
   state: AiCapabilityState;
   statusLabel: string;
@@ -74,6 +87,19 @@ interface WebResearchView {
   state: AiCapabilityState;
 }
 
+interface ConfigPreviewSkill {
+  id: number;
+  title: string;
+  sources: string[];
+  allowedTools: string[];
+}
+
+interface ConfigPreviewView {
+  effectiveSkills: ConfigPreviewSkill[];
+  allowedTools: string[];
+  warnings: string[];
+}
+
 const STATE_LABELS: Record<AiCapabilityState, string> = {
   ready: '可用',
   limited: '仅指引',
@@ -85,6 +111,11 @@ function isCapabilityState(value: unknown): value is AiCapabilityState {
 }
 
 const assistantStore = useAiAssistantStore();
+const userStore = useUserStore();
+const isAdmin = computed(() => {
+  const roles = userStore.userInfo?.roles;
+  return Array.isArray(roles) && roles.includes('admin');
+});
 const loading = ref(false);
 const error = ref('');
 const rows = ref<AiExpert[]>([]);
@@ -94,6 +125,19 @@ const detailId = ref<null | number>(null);
 const tools = ref<AiAgentTool[]>([]);
 const toolsLoading = ref(false);
 const toolsError = ref('');
+
+const configOpen = ref(false);
+const configLoading = ref(false);
+const configError = ref('');
+const configSaving = ref(false);
+const configExpertId = ref<null | number>(null);
+const configExpertName = ref('');
+const configPlan = ref<AiExpertSkillBinding | null>(null);
+const configRevisions = ref<AiExpertSkillConfigRevision[]>([]);
+const configSkills = ref<AiSkill[]>([]);
+const configPackages = ref<AiSkillPackage[]>([]);
+const configSkillIds = ref<number[]>([]);
+const configPackageIds = ref<number[]>([]);
 
 let lastTrigger: HTMLElement | null = null;
 let skipFocusRestore = false;
@@ -238,39 +282,51 @@ function toCard(expert: AiExpert, index: number): ExpertCardView {
   const rawSkills = Array.isArray(expert.skills) ? expert.skills : [];
   const skills = rawSkills.map((skill, i) => toSkillView(skill, i));
   const availability = resolveAvailability(expert, skills);
+  const skillBinding = expert.skillBinding ?? null;
 
   const serverCaps = Array.isArray(expert.capabilities)
     ? expert.capabilities
     : [];
-  let capTags: CapabilityTag[];
-  if (serverCaps.length > 0) {
+  const capTags: CapabilityTag[] = [];
+  if (skillBinding?.configured) {
+    for (const cap of skillBinding.effectiveSkills ?? []) {
+      if (!isCapabilityState(cap.state) || cap.state === 'unavailable') {
+        continue;
+      }
+      capTags.push({
+        label: cap.title || cap.code || `技能 #${cap.id}`,
+        state: cap.state,
+        reason: cap.stateReason || cap.reason || '',
+      });
+      if (capTags.length >= 4) break;
+    }
+  } else if (serverCaps.length > 0) {
     const seen = new Set<string>();
-    capTags = serverCaps
-      .filter(
-        (cap) => isCapabilityState(cap.state) && cap.state !== 'unavailable',
-      )
-      .filter((cap) => {
-        const key = cap.skillCode || cap.label;
-        if (!key || seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      })
-      .slice(0, 4)
-      .map((cap) => ({
+    for (const cap of serverCaps) {
+      if (!isCapabilityState(cap.state) || cap.state === 'unavailable') {
+        continue;
+      }
+      const key = cap.skillCode || cap.label;
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      capTags.push({
         label: cap.label,
         state: cap.state,
         reason: cap.reason || '',
-      }));
+      });
+      if (capTags.length >= 4) break;
+    }
   } else {
     // 旧后端：只能从技能适配元数据推导可展示的能力标签。
-    capTags = skills
-      .filter((skill) => skill.state !== 'unavailable')
-      .slice(0, 4)
-      .map((skill) => ({
+    for (const skill of skills) {
+      if (skill.state === 'unavailable') continue;
+      capTags.push({
         label: skill.title,
         state: skill.state,
         reason: skill.reason,
-      }));
+      });
+      if (capTags.length >= 4) break;
+    }
   }
 
   return {
@@ -286,6 +342,7 @@ function toCard(expert: AiExpert, index: number): ExpertCardView {
     statusLabel: STATE_LABELS[availability.state],
     statusSummary: statusSummaryOf(availability.state),
     reasons: availability.reasons,
+    skillBinding,
     skills,
     capTags,
     prompts: quickPromptsOf(expert.quickPrompts),
@@ -330,6 +387,15 @@ const drawerOpen = computed<boolean>({
 const defaultSkillName = computed(() => {
   const expert = detail.value?.expert;
   if (!expert) return '未指定';
+  const binding = expert.skillBinding;
+  if (binding?.configured) {
+    const bound = binding.boundSkills?.length ?? 0;
+    const packages = binding.boundPackages?.length ?? 0;
+    const effective =
+      binding.effectiveSkillCount ?? binding.effectiveSkills?.length ?? 0;
+    return `直绑 ${bound} 项 · ${packages} 个技能包 · 生效 ${effective} 项`;
+  }
+  if (binding) return '未绑定（按账号授权工具）';
   if (expert.defaultSkillId !== null && expert.defaultSkillId !== undefined) {
     const matched = expert.skills?.find(
       (skill) => skill.id === expert.defaultSkillId,
@@ -368,6 +434,18 @@ const runtimeSummary = computed(() => {
 const detailLimitations = computed<string[]>(() => {
   const seen = new Set<string>();
   const list: string[] = [];
+  const binding = detail.value?.skillBinding;
+  if (binding?.configured) {
+    for (const skill of binding.effectiveSkills ?? []) {
+      for (const item of skillLimitations(skill)) {
+        if (item && !seen.has(item)) {
+          seen.add(item);
+          list.push(item);
+        }
+      }
+    }
+    return list;
+  }
   for (const skill of detail.value?.skills ?? []) {
     for (const item of skill.limitations) {
       if (item && !seen.has(item)) {
@@ -390,6 +468,22 @@ const toolMap = computed(() => {
 const detailTools = computed<ToolView[]>(() => {
   const seen = new Set<string>();
   const list: ToolView[] = [];
+  const binding = detail.value?.skillBinding;
+  if (binding?.configured) {
+    for (const code of binding.allowedTools ?? []) {
+      if (seen.has(code)) continue;
+      seen.add(code);
+      const meta = toolMap.value.get(code);
+      list.push({
+        code,
+        title: meta?.title || code,
+        description: meta?.description || '',
+        write: meta?.write === true,
+        requiresSuperuser: meta?.requiresSuperuser === true,
+      });
+    }
+    return list;
+  }
   for (const skill of detail.value?.skills ?? []) {
     for (const code of skill.allowedTools) {
       if (seen.has(code)) continue;
@@ -451,6 +545,179 @@ async function loadTools() {
     toolsError.value = errText(error_, '工具说明暂时无法读取');
   } finally {
     toolsLoading.value = false;
+  }
+}
+
+function localConfigReason(skill: AiSkill | AiSkillBindingSkill): string {
+  if ('usable' in skill && skill.usable === false) {
+    return String(skill.reason || '当前账号无权使用该技能').trim();
+  }
+  if (!isSkillEnabled(skill)) return '技能已停用';
+  if (skillAdapterKind(skill) === 'unavailable') {
+    return '依赖的外部运行时尚未接入';
+  }
+  return '';
+}
+
+const configPreview = computed<ConfigPreviewView>(() => {
+  const map = new Map<number, ConfigPreviewSkill>();
+  const warnings: string[] = [];
+  const addWarning = (text: string) => {
+    if (text && !warnings.includes(text)) warnings.push(text);
+  };
+  const addSkill = (
+    skill: AiSkill | AiSkillBindingSkill,
+    source: string,
+  ) => {
+    const existing = map.get(skill.id);
+    if (existing) {
+      if (!existing.sources.includes(source)) existing.sources.push(source);
+      return;
+    }
+    map.set(skill.id, {
+      id: skill.id,
+      title: skill.title || skill.code || `技能 #${skill.id}`,
+      sources: [source],
+      allowedTools: Array.isArray(skill.allowedTools)
+        ? [...skill.allowedTools]
+        : [],
+    });
+  };
+  const skillsById = new Map(
+    configSkills.value.map((skill) => [skill.id, skill]),
+  );
+  const packagesById = new Map(
+    configPackages.value.map((pkg) => [pkg.id, pkg]),
+  );
+  for (const id of configSkillIds.value) {
+    const skill = skillsById.get(id);
+    if (!skill) {
+      addWarning('有一个已选技能当前不可用，已忽略。');
+      continue;
+    }
+    const reason = localConfigReason(skill);
+    if (reason) {
+      addWarning(
+        `技能「${skill.title || skill.code || id}」已忽略：${reason}`,
+      );
+      continue;
+    }
+    addSkill(skill, '专家直绑');
+  }
+  for (const id of configPackageIds.value) {
+    const pkg = packagesById.get(id);
+    if (!pkg) {
+      addWarning('有一个已选技能包当前不可用，已忽略。');
+      continue;
+    }
+    if (pkg.enabled === false) {
+      addWarning(`技能包「${pkg.name}」已停用，已忽略。`);
+      continue;
+    }
+    const members = Array.isArray(pkg.skills) ? pkg.skills : [];
+    let added = 0;
+    for (const member of members) {
+      const reason = localConfigReason(member);
+      if (reason) {
+        addWarning(
+          `技能「${member.title || member.code || member.id}」已忽略：${reason}`,
+        );
+        continue;
+      }
+      addSkill(member, `技能包「${pkg.name}」`);
+      added += 1;
+    }
+    if (added === 0) {
+      addWarning(`技能包「${pkg.name}」没有可用技能，已忽略。`);
+    }
+  }
+  const effectiveSkills = [...map.values()];
+  const allowedSet = new Set<string>();
+  for (const skill of effectiveSkills) {
+    for (const tool of skill.allowedTools) allowedSet.add(tool);
+  }
+  const allowedTools = [...allowedSet];
+  if (effectiveSkills.length === 0) {
+    addWarning(
+      '此专家当前没有可用技能；保存后该专家将不可用，不会退回全部工具。',
+    );
+  } else if (allowedTools.length === 0) {
+    addWarning('生效技能没有声明可用工具，本轮将不携带工具。');
+  }
+  return { effectiveSkills, allowedTools, warnings };
+});
+
+function syncConfigSelection() {
+  configSkillIds.value = (configPlan.value?.boundSkills ?? []).map(
+    (skill) => skill.id,
+  );
+  configPackageIds.value = (configPlan.value?.boundPackages ?? []).map(
+    (pkg) => pkg.id,
+  );
+}
+
+async function loadSkillConfig(expertId: number) {
+  configLoading.value = true;
+  configError.value = '';
+  try {
+    const [bindingRes, skillsRes, packagesRes] = await Promise.all([
+      aiPlatformApi.getExpertSkills(expertId),
+      aiPlatformApi.listSkills({ includeDisabled: 1 }),
+      aiPlatformApi.listSkillPackages({ includeDisabled: 1 }),
+    ]);
+    configPlan.value = bindingRes.skillBinding ?? null;
+    configRevisions.value = Array.isArray(bindingRes.revisions)
+      ? bindingRes.revisions
+      : [];
+    configSkills.value = asItems(skillsRes);
+    configPackages.value = asItems(packagesRes);
+    syncConfigSelection();
+  } catch (error_: unknown) {
+    configError.value = errText(error_, '加载专家技能配置失败');
+  } finally {
+    configLoading.value = false;
+  }
+}
+
+async function reloadSkillConfig() {
+  if (configExpertId.value !== null) {
+    await loadSkillConfig(configExpertId.value);
+  }
+}
+
+async function openSkillConfig(card: ExpertCardView) {
+  configExpertId.value = card.id;
+  configExpertName.value = card.name;
+  configPlan.value = null;
+  configRevisions.value = [];
+  configSkills.value = [];
+  configPackages.value = [];
+  configSkillIds.value = [];
+  configPackageIds.value = [];
+  configError.value = '';
+  configOpen.value = true;
+  await loadSkillConfig(card.id);
+}
+
+async function saveSkillConfig() {
+  if (configExpertId.value === null || configSaving.value) return;
+  configSaving.value = true;
+  try {
+    const res = await aiPlatformApi.saveExpertSkills(configExpertId.value, {
+      skillIds: [...configSkillIds.value],
+      packageIds: [...configPackageIds.value],
+    });
+    configPlan.value = res.skillBinding ?? null;
+    configRevisions.value = Array.isArray(res.revisions)
+      ? res.revisions
+      : [];
+    syncConfigSelection();
+    await load();
+    ElMessage.success('专家技能配置已保存');
+  } catch (error_: unknown) {
+    ElMessage.error(errText(error_, '保存专家技能配置失败'));
+  } finally {
+    configSaving.value = false;
   }
 }
 
@@ -687,6 +954,19 @@ onMounted(() => {
             <span class="aiexpert-web__value">{{ card.webResearch.label }}</span>
           </p>
 
+          <p
+            v-if="card.skillBinding"
+            class="aiexpert-binding-summary"
+            :title="card.skillBinding.warnings?.join('；') || undefined"
+          >
+            <span>技能 <b>{{ card.skillBinding.boundSkills?.length ?? 0 }}</b></span>
+            <span>技能包 <b>{{ card.skillBinding.boundPackages?.length ?? 0 }}</b></span>
+            <span>生效 <b>{{ card.skillBinding.effectiveSkillCount ?? card.skillBinding.effectiveSkills?.length ?? 0 }}</b></span>
+            <span v-if="(card.skillBinding.warnings?.length ?? 0) > 0" class="is-warning">
+              {{ card.skillBinding.warnings?.length }} 条提示
+            </span>
+          </p>
+
           <footer class="aiexpert-card__footer">
             <button
               type="button"
@@ -834,10 +1114,89 @@ onMounted(() => {
           </section>
 
           <section
+            v-if="detail.skillBinding"
+            class="aiexpert-section"
+            aria-labelledby="aiexpert-binding-title"
+          >
+            <div class="aiexpert-binding-head">
+              <div>
+                <h3 id="aiexpert-binding-title">专家默认技能</h3>
+                <p class="aiexpert-section-note">
+                  选择“专家默认”时按这里的绑定生效：先直绑技能，再按顺序加入启用技能包的成员，最后按技能 id 去重。
+                </p>
+              </div>
+              <button
+                v-if="isAdmin"
+                type="button"
+                class="aiexpert-ghost-btn"
+                @click="openSkillConfig(detail)"
+              >
+                配置技能
+              </button>
+            </div>
+
+            <template v-if="detail.skillBinding.configured">
+              <p class="aiexpert-binding-counts">
+                <span>直绑 <b>{{ detail.skillBinding.boundSkills?.length ?? 0 }}</b></span>
+                <span>技能包 <b>{{ detail.skillBinding.boundPackages?.length ?? 0 }}</b></span>
+                <span>生效 <b>{{ detail.skillBinding.effectiveSkillCount ?? detail.skillBinding.effectiveSkills?.length ?? 0 }}</b></span>
+                <span v-if="detail.skillBinding.bindingVersion">绑定 v{{ detail.skillBinding.bindingVersion }}</span>
+              </p>
+
+              <ul v-if="(detail.skillBinding.effectiveSkills?.length ?? 0) > 0" class="aiexpert-binding-list">
+                <li v-for="skill in detail.skillBinding.effectiveSkills" :key="skill.id">
+                  <div class="aiexpert-binding-row">
+                    <span class="aiexpert-binding-name">{{ skill.title || skill.code || `技能 #${skill.id}` }}</span>
+                    <span v-for="source in skill.sources || []" :key="source" class="aiexpert-mini">{{ source }}</span>
+                    <span v-if="skill.state" class="aiexpert-status is-small" :class="`is-${skill.state}`">
+                      <span class="aiexpert-status__dot" aria-hidden="true"></span>
+                      <span>{{ skill.state === 'ready' ? '可执行' : skill.state === 'limited' ? '仅指引' : '不可用' }}</span>
+                    </span>
+                  </div>
+                  <p v-if="skill.stateReason" class="aiexpert-reason">{{ skill.stateReason }}</p>
+                </li>
+              </ul>
+              <p v-else class="aiexpert-reason">当前没有可用技能，专家不可开始对话；不会回退到全部工具。</p>
+
+              <div v-if="(detail.skillBinding.boundPackages?.length ?? 0) > 0" class="aiexpert-binding-sub">
+                <h4>绑定的技能包</h4>
+                <ul class="aiexpert-binding-packages">
+                  <li v-for="pkg in detail.skillBinding.boundPackages" :key="pkg.id">
+                    <span class="aiexpert-binding-name">{{ pkg.name || pkg.code }}</span>
+                    <span class="aiexpert-mini">{{ pkg.enabled === false ? '已停用' : '已启用' }}</span>
+                    <span v-if="pkg.skills?.length" class="aiexpert-binding-pkg-members">{{ pkg.skills.map((item) => item.title || item.code).join('、') }}</span>
+                  </li>
+                </ul>
+              </div>
+
+              <div v-if="(detail.skillBinding.ignoredSkills?.length ?? 0) + (detail.skillBinding.ignoredPackages?.length ?? 0) > 0" class="aiexpert-binding-sub">
+                <h4>已忽略（不可用）</h4>
+                <ul class="aiexpert-binding-ignored">
+                  <li v-for="skill in detail.skillBinding.ignoredSkills" :key="`skill-${skill.id}`">
+                    {{ skill.title || skill.code }}：{{ skill.reason || '不可用' }}
+                  </li>
+                  <li v-for="pkg in detail.skillBinding.ignoredPackages" :key="`pkg-${pkg.id}`">
+                    {{ pkg.name || pkg.code }}：{{ pkg.reason || '不可用' }}
+                  </li>
+                </ul>
+              </div>
+
+              <ul v-if="(detail.skillBinding.warnings?.length ?? 0) > 0" class="aiexpert-binding-warnings">
+                <li v-for="(warning, wi) in detail.skillBinding.warnings" :key="wi">{{ warning }}</li>
+              </ul>
+            </template>
+            <p v-else class="aiexpert-section-note">
+              尚未设置显式技能绑定，当前按旧方式使用账号已授权的 Agent 工具。
+              <template v-if="isAdmin">管理员可点“配置技能”设置专家默认技能。</template>
+            </p>
+          </section>
+
+          <section
+            v-if="!detail.skillBinding?.configured"
             class="aiexpert-section"
             aria-labelledby="aiexpert-skills-title"
           >
-            <h3 id="aiexpert-skills-title">配套技能</h3>
+            <h3 id="aiexpert-skills-title">配套技能目录</h3>
             <p class="aiexpert-section-note">
               状态按当前账号、模型服务商与执行环境实时计算。
             </p>
@@ -874,7 +1233,7 @@ onMounted(() => {
           >
             <h3 id="aiexpert-tools-title">可用工具与权限</h3>
             <p class="aiexpert-section-note">
-              这里列出配套技能声明的工具范围。只有在技能为“可用”、账号有权限且助手工具开关开启时才会调用；
+              这里列出当前专家默认技能声明的工具范围。只有在技能为“可用”、账号有权限且助手工具开关开启时才会调用；
               “仅指引”不会调用工具。
             </p>
             <p v-if="toolsError" class="aiexpert-tools-error">
@@ -909,7 +1268,7 @@ onMounted(() => {
               正在读取工具说明…
             </p>
             <p v-else class="aiexpert-section-note">
-              该专家配套技能未声明工具。
+              该专家当前技能绑定未声明工具。
             </p>
           </section>
 
@@ -1014,6 +1373,134 @@ onMounted(() => {
         </footer>
       </div>
     </el-drawer>
+
+    <el-dialog
+      v-model="configOpen"
+      append-to-body
+      :close-on-click-modal="false"
+      modal-class="aia-dialog-overlay"
+      width="min(780px, 96vw)"
+      :title="`配置技能 · ${configExpertName || '专家'}`"
+    >
+      <div class="aiexpert-config">
+        <p class="aiexpert-section-note">
+          这里配置的是“专家默认”技能绑定，不改动专家人设与系统提示词。保存后影响下一次对话，已有运行快照不会改变。
+        </p>
+        <p v-if="configPlan && !configPlan.configured" class="aiexpert-config__notice">
+          当前尚未显式绑定（旧方式按账号授权工具运行）。若直接保存空选择，该专家会变为不可用，不会退回全部工具。
+        </p>
+
+        <div v-if="configLoading" class="aiexpert-config__state">正在读取技能配置…</div>
+        <div v-else-if="configError" class="aiexpert-config__error">
+          <span>{{ configError }}</span>
+          <button type="button" class="aiexpert-ghost-btn" @click="reloadSkillConfig">重试</button>
+        </div>
+        <template v-else>
+          <div class="aiexpert-config__field">
+            <label for="aiexpert-config-skills">直绑技能（{{ configSkillIds.length }}）</label>
+            <el-select
+              id="aiexpert-config-skills"
+              v-model="configSkillIds"
+              multiple
+              filterable
+              clearable
+              collapse-tags
+              collapse-tags-tooltip
+              placeholder="选择要直接绑定的技能"
+              style="width: 100%"
+            >
+              <el-option
+                v-for="skill in configSkills"
+                :key="skill.id"
+                :label="(skill.title || skill.code || (`技能 #${skill.id}`)) + (isSkillEnabled(skill) ? '' : '（已停用）')"
+                :value="skill.id"
+              />
+            </el-select>
+          </div>
+          <div class="aiexpert-config__field">
+            <label for="aiexpert-config-packages">技能包（{{ configPackageIds.length }}）</label>
+            <el-select
+              id="aiexpert-config-packages"
+              v-model="configPackageIds"
+              multiple
+              filterable
+              clearable
+              collapse-tags
+              collapse-tags-tooltip
+              placeholder="选择要加入的技能包"
+              style="width: 100%"
+            >
+              <el-option
+                v-for="pkg in configPackages"
+                :key="pkg.id"
+                :label="(pkg.name || pkg.code || (`技能包 #${pkg.id}`)) + (pkg.enabled === false ? '（已停用）' : '')"
+                :value="pkg.id"
+              />
+            </el-select>
+          </div>
+
+          <div class="aiexpert-config__preview" aria-live="polite">
+            <div class="aiexpert-config__preview-head">
+              <strong>按当前选择预估</strong>
+              <span class="aiexpert-mini">生效技能 {{ configPreview.effectiveSkills.length }} 项</span>
+            </div>
+            <p class="aiexpert-section-note">
+              保存后会由服务端按当前账号权限和环境重新计算，并把绑定版本写入下一次运行快照。
+            </p>
+
+            <ul v-if="configPreview.effectiveSkills.length > 0" class="aiexpert-binding-list">
+              <li v-for="skill in configPreview.effectiveSkills" :key="skill.id">
+                <div class="aiexpert-binding-row">
+                  <span class="aiexpert-binding-name">{{ skill.title }}</span>
+                  <span v-for="source in skill.sources" :key="source" class="aiexpert-mini">{{ source }}</span>
+                </div>
+              </li>
+            </ul>
+            <p v-else class="aiexpert-reason">当前选择没有可用技能；保存后专家不可用，不会回退全部工具。</p>
+
+            <div class="aiexpert-config__tools">
+              <span class="aiexpert-config__tools-label">合并可用工具（{{ configPreview.allowedTools.length }}）</span>
+              <div v-if="configPreview.allowedTools.length > 0" class="aiexpert-tool-badges">
+                <span v-for="code in configPreview.allowedTools" :key="code" class="aiexpert-tool-badge">
+                  {{ toolMap.get(code)?.title || code }}
+                </span>
+              </div>
+              <span v-else class="aiexpert-section-note">无</span>
+            </div>
+
+            <ul v-if="configPreview.warnings.length > 0" class="aiexpert-binding-warnings">
+              <li v-for="(warning, wi) in configPreview.warnings" :key="wi">{{ warning }}</li>
+            </ul>
+          </div>
+
+          <p v-if="configPlan?.configured && configPlan.bindingVersion" class="aiexpert-section-note">
+            当前已保存绑定：v{{ configPlan.bindingVersion }}
+          </p>
+          <details v-if="configRevisions.length > 0" class="aiexpert-config__revisions">
+            <summary>配置修订记录（{{ configRevisions.length }}）</summary>
+            <ul>
+              <li v-for="rev in configRevisions" :key="rev.id">
+                v{{ rev.version ?? '—' }} · {{ fmtTime(rev.createTime) || '—' }}
+                <template v-if="rev.changedBy"> · 操作者 #{{ rev.changedBy }}</template>
+              </li>
+            </ul>
+          </details>
+        </template>
+      </div>
+      <template #footer>
+        <div class="aiexpert-config__footer">
+          <button type="button" class="aiexpert-ghost-btn" :disabled="configSaving" @click="configOpen = false">取消</button>
+          <button
+            type="button"
+            class="aiexpert-primary"
+            :disabled="configLoading || !!configError || configSaving"
+            @click="saveSkillConfig"
+          >
+            {{ configSaving ? '保存中…' : '保存技能配置' }}
+          </button>
+        </div>
+      </template>
+    </el-dialog>
   </section>
 </template>
 
@@ -2076,4 +2563,225 @@ onMounted(() => {
     transform: none;
   }
 }
+
+/* R4：专家默认技能绑定、分组抽屉与管理员配置弹窗 */
+.aiexpert-binding-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 9px;
+  margin: 9px 0 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--el-fill-color-lighter);
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.aiexpert-binding-summary b {
+  color: var(--el-text-color-primary);
+  font-weight: 650;
+}
+
+.aiexpert-binding-summary .is-warning {
+  color: var(--el-color-warning);
+}
+
+.aiexpert-binding-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.aiexpert-binding-head h3 {
+  margin: 0;
+}
+
+.aiexpert-binding-head .aiexpert-ghost-btn {
+  flex: none;
+}
+
+.aiexpert-binding-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 0;
+}
+
+.aiexpert-binding-counts > span {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--el-fill-color-lighter);
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+
+.aiexpert-binding-list,
+.aiexpert-binding-packages,
+.aiexpert-binding-ignored {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.aiexpert-binding-list > li {
+  padding: 8px 10px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+}
+
+.aiexpert-binding-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.aiexpert-binding-name {
+  color: var(--el-text-color-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.aiexpert-binding-packages > li,
+.aiexpert-binding-ignored > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.aiexpert-binding-pkg-members {
+  flex-basis: 100%;
+  color: var(--el-text-color-secondary);
+  font-size: 11.5px;
+}
+
+.aiexpert-binding-sub {
+  margin-top: 14px;
+}
+
+.aiexpert-binding-sub h4 {
+  margin: 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12.5px;
+}
+
+.aiexpert-binding-warnings {
+  margin: 10px 0 0;
+  padding: 8px 12px 8px 26px;
+  border-radius: 8px;
+  background: var(--el-color-warning-light-9);
+  color: var(--el-text-color-regular);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+.aiexpert-config {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 70vh;
+  padding-right: 4px;
+  overflow: auto;
+}
+
+.aiexpert-config__field label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--el-text-color-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.aiexpert-config__notice {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--el-color-info-light-9);
+  color: var(--el-text-color-regular);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.aiexpert-config__state {
+  padding: 24px 0;
+  color: var(--el-text-color-secondary);
+  text-align: center;
+}
+
+.aiexpert-config__error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--el-color-danger);
+  font-size: 13px;
+}
+
+.aiexpert-config__preview {
+  padding: 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 10px;
+}
+
+.aiexpert-config__preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 3px;
+}
+
+.aiexpert-config__tools {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.aiexpert-config__tools-label {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.aiexpert-config__revisions summary {
+  color: var(--el-text-color-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.aiexpert-config__revisions ul {
+  max-height: 120px;
+  margin: 6px 0 0;
+  padding-left: 18px;
+  overflow: auto;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.aiexpert-config__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@media (max-width: 719.98px) {
+  .aiexpert-binding-head {
+    flex-direction: column;
+  }
+
+  .aiexpert-config {
+    max-height: 68vh;
+  }
+}
+
 </style>

@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
-from app.models.ai import AiApproval, AiApprovalLease, AiArtifact, AiConfig, AiConversation, AiExpert, AiMessage, AiProvider, AiQuestion, AiRun, AiRunContext, AiRunStep, AiUsage, AiWriteAction
+from app.models.ai import AiApproval, AiApprovalLease, AiArtifact, AiConfig, AiConversation, AiExpert, AiMessage, AiProvider, AiQuestion, AiRun, AiRunContext, AiRunSkillManifest, AiRunStep, AiUsage, AiWriteAction
 from app.models.user import User
 from app.services import ai_prompt_preview, ai_prompt_registry, ai_provider_catalog
 from app.utils.response import fail_response, success_response
@@ -620,40 +620,52 @@ def _expert_skill_usable(skill: Any) -> bool:
     return skill_metadata(skill.code or "").get("adapter") != "unavailable"
 
 
-def _resolve_expert_skill(db: Session, expert: AiExpert, current_user: User):
-    """解析专家的可用技能：默认优先，停用/外部运行时则按目录顺序回退。"""
-    from app.models.ai import AiSkill
-    from app.services.ai_octop_catalog import OCTOP_EXPERTS_BY_CODE
-
-    codes: List[str] = []
-    if expert.default_skill_code:
-        codes.append(expert.default_skill_code)
-    catalog_entry = OCTOP_EXPERTS_BY_CODE.get(expert.code) or {}
-    codes.extend(str(code) for code in (catalog_entry.get("skill_codes") or []) if code)
-    # 去重但保留目录顺序；只返回对当前用户可见、已启用且可原生执行的技能。
-    codes = list(dict.fromkeys(codes))
-    if not codes:
-        return None
-    rows = db.query(AiSkill).filter(AiSkill.code.in_(codes)).all()
-    by_code = {row.code: row for row in rows}
-    for code in codes:
-        candidate = by_code.get(code)
-        if not _expert_skill_usable(candidate):
-            continue
-        if (
-            bool(candidate.builtin)
-            or candidate.owner_id == current_user.id
-            or is_superuser(current_user, db)
-        ):
-            return candidate
-    return None
-
-
 class _ChatInputError(Exception):
     def __init__(self, message: str, code: int = 4000):
         super().__init__(message)
         self.message = message
         self.code = code
+
+
+def _resolve_chat_skill_plan(db: Session, current_user: User, expert: Optional[AiExpert], body: Dict[str, Any]):
+    """R4：显式技能严格单选；专家默认走独立绑定（直绑技能 + 技能包）。"""
+    from app.services import ai_skill_bindings
+
+    skill_id_input = body.get("skillId")
+    if skill_id_input not in (None, "", 0, "0"):
+        from app.models.ai import AiSkill
+
+        try:
+            skill_pk = int(skill_id_input)
+        except (TypeError, ValueError):
+            raise _ChatInputError("技能不存在或不可用", 4004)
+        skill = db.get(AiSkill, skill_pk)
+        visible_skill = skill is not None and (
+            bool(skill.builtin) or skill.owner_id == current_user.id or is_superuser(current_user, db)
+        )
+        if not visible_skill or not _expert_skill_usable(skill):
+            raise _ChatInputError("技能不存在或不可用", 4004)
+        return ai_skill_bindings.explicit_skill_plan(skill, current_user, db)
+    if expert is not None:
+        plan = ai_skill_bindings.resolve_expert_skill_plan(db, expert, current_user)
+        blocked = ai_skill_bindings.plan_block_reason(plan)
+        if blocked:
+            raise _ChatInputError(blocked, 4004)
+        return plan
+    return None
+
+
+def _skill_plan_payload(db: Session, plan: Optional[Dict[str, Any]]):
+    """把已解析的技能计划映射为 runner 输入；unbound 专家保持原有全量授权工具。"""
+    if not plan:
+        return None, None, None, []
+    warnings = list(plan.get("warnings") or [])
+    if plan.get("selectionMode") == "unbound" or not plan.get("effectiveSkills"):
+        return None, None, None, warnings
+    from app.services import ai_skill_bindings
+
+    meta = ai_skill_bindings.plan_skill_meta(plan)
+    return list(plan.get("allowedTools") or []), ai_skill_bindings.plan_instructions(db, plan), meta, warnings
 
 
 def _agent_sse_response(
@@ -846,25 +858,7 @@ def _preview_agent_body(body: Dict[str, Any], db: Session, current_user: User) -
         expert_meta = {"id": expert.id, "name": expert.name, "emoji": expert.emoji,
                        "code": expert.code, "version": expert.version}
         expert_hash = expert.source_hash or ""
-    skill = None
-    skill_id_input = body.get("skillId")
-    if skill_id_input not in (None, "", 0, "0"):
-        from app.models.ai import AiSkill
-
-        try:
-            skill_pk = int(skill_id_input)
-        except (TypeError, ValueError):
-            raise _ChatInputError("技能不存在或不可用", 4004)
-        skill = db.get(AiSkill, skill_pk)
-        visible_skill = skill is not None and (
-            bool(skill.builtin) or skill.owner_id == current_user.id or is_superuser(current_user, db)
-        )
-        if not visible_skill or not _expert_skill_usable(skill):
-            raise _ChatInputError("技能不存在或不可用", 4004)
-    elif expert is not None and expert.default_skill_code:
-        skill = _resolve_expert_skill(db, expert, current_user)
-        if skill is None:
-            raise _ChatInputError("技能不存在或不可用", 4004)
+    skill_plan = _resolve_chat_skill_plan(db, current_user, expert, body)
     requested_conv_id = body.get("conversationId")
     existing_conv = None
     if requested_conv_id:
@@ -882,15 +876,12 @@ def _preview_agent_body(body: Dict[str, Any], db: Session, current_user: User) -
     messages = ai_prompt_registry.append_personal_supplement(
         messages, ai_prompt_registry.personal_extra(db, current_user)
     )
-    skill_allowed = list(skill.allowed_tools or []) if skill is not None else None
-    skill_instructions = skill.instructions if skill is not None else None
-    skill_meta = ({"id": skill.id, "title": skill.title, "code": skill.code, "version": skill.version}
-                  if skill is not None else None)
+    skill_allowed, skill_instructions, skill_meta, plan_warnings = _skill_plan_payload(db, skill_plan)
     extra_instructions = skill_instructions
     if expert is not None:
         parts = [str(expert.instructions or "").strip()]
         if skill_instructions and str(skill_instructions).strip():
-            parts.append("【技能指令】\n" + str(skill_instructions).strip())
+            parts.append(str(skill_instructions).strip())
         extra_instructions = "\n\n".join(p for p in parts if p) or None
     prepared = ai_runtime._prepare_messages(messages, extra_instructions)
     system_text, chat_messages = ai_runtime._split_messages(prepared)
@@ -912,8 +903,10 @@ def _preview_agent_body(body: Dict[str, Any], db: Session, current_user: User) -
         "engine": ai_runtime.choose_agent_engine(provider),
     }
     base_names = ai_agent.agent_tool_names(db, current_user)
+    strict_skill_scope = bool(skill_meta and skill_meta.get("selectionMode"))
     if snapshot["engine"] == ai_runtime.RUNTIME_ENGINE:
-        tool_names = ai_runtime._filter_runtime_tool_names(base_names, skill_allowed)
+        tool_names = ai_runtime._filter_runtime_tool_names(
+            base_names, skill_allowed, strict=strict_skill_scope)
     else:
         tool_names = [n for n in base_names if skill_allowed is None or n in set(skill_allowed)]
     from app.api.v1 import ai_tools
@@ -934,9 +927,10 @@ def _preview_agent_body(body: Dict[str, Any], db: Session, current_user: User) -
                    "maxToolCalls": ai_runtime.RUNTIME_MAX_TOOL_CALLS,
                    "timeoutSeconds": ai_runtime.RUNTIME_TIMEOUT_SECONDS},
         "expert": expert_meta, "skill": skill_meta,
-        "warnings": [],
+        "skillBinding": skill_plan,
+        "warnings": list(plan_warnings),
     }
-    if skill is None:
+    if skill_plan is None:
         view["warnings"].append("未选择技能：将按当前账号已授权的 Agent 工具运行。")
     if ai_prompt_registry.user_confirm_chat(db, current_user):
         view["confirmRequired"] = True
@@ -1077,29 +1071,10 @@ async def _agent_chat_stream(
         }
         expert_hash = expert.source_hash or ""
 
-    skill = None
-    skill_id_input = body.get("skillId")
-    if skill_id_input not in (None, "", 0, "0"):
-        from app.models.ai import AiSkill
-
-        try:
-            skill_pk = int(skill_id_input)
-        except (TypeError, ValueError):
-            return fail_response(message="技能不存在或不可用", code=4004)
-        skill = db.get(AiSkill, skill_pk)
-        visible_skill = skill is not None and (
-            bool(skill.builtin)
-            or skill.owner_id == current_user.id
-            or is_superuser(current_user, db)
-        )
-        if not visible_skill or not _expert_skill_usable(skill):
-            return fail_response(message="技能不存在或不可用", code=4004)
-    elif expert is not None and expert.default_skill_code:
-        # 未显式选技能时默认优先；默认被停用或不可用时回退到该专家第一个可用配套，
-        # 全部不可用则拒绝，绝不放宽为全量工具。
-        skill = _resolve_expert_skill(db, expert, current_user)
-        if skill is None:
-            return fail_response(message="技能不存在或不可用", code=4004)
+    try:
+        skill_plan = _resolve_chat_skill_plan(db, current_user, expert, body)
+    except _ChatInputError as exc:
+        return fail_response(message=exc.message, code=exc.code)
 
     # 已有会话以 DB 历史为准；新会话（或 conversationId 无效）才用客户端 history。
     existing_conv = None
@@ -1141,19 +1116,13 @@ async def _agent_chat_stream(
     payload = _build_payload(cfg, provider, messages, body.get("overrides"), True)
     payload["model"] = model
     user_content = messages[-1]["content"]
-    skill_allowed = list(skill.allowed_tools or []) if skill is not None else None
-    skill_instructions = skill.instructions if skill is not None else None
-    skill_meta = (
-        {"id": skill.id, "title": skill.title, "code": skill.code, "version": skill.version}
-        if skill is not None
-        else None
-    )
+    skill_allowed, skill_instructions, skill_meta, _plan_warnings = _skill_plan_payload(db, skill_plan)
     extra_instructions = skill_instructions
     if expert is not None:
         # 专家 persona 仅来自服务端种子；技能补充指令保留在独立段。
         parts = [str(expert.instructions or "").strip()]
         if skill_instructions and str(skill_instructions).strip():
-            parts.append("【技能指令】\n" + str(skill_instructions).strip())
+            parts.append(str(skill_instructions).strip())
         extra_instructions = "\n\n".join(p for p in parts if p) or None
 
     async def event_generator():
@@ -1593,9 +1562,14 @@ def get_conversation(
     context_by_run: Dict[int, Optional[Dict[str, Any]]] = {}
     if run_ids:
         from app.services.ai_experts import run_context_dict
+        from app.models.ai import AiRunSkillManifest
 
+        manifest_by_run = {
+            row.run_id: row for row in
+            db.query(AiRunSkillManifest).filter(AiRunSkillManifest.run_id.in_(run_ids)).all()
+        }
         for ctx in db.query(AiRunContext).filter(AiRunContext.run_id.in_(run_ids)).all():
-            context_by_run[ctx.run_id] = run_context_dict(ctx)
+            context_by_run[ctx.run_id] = run_context_dict(ctx, manifest_by_run.get(ctx.run_id))
 
     from app.api.v1.ai_control import approval_dict
     from app.services.ai_agent import extract_citations, question_dict
@@ -1759,6 +1733,7 @@ def delete_conversation(
             db.query(AiApproval).filter(AiApproval.id.in_(approval_ids)).delete(synchronize_session=False)
         # 新阶段的外键子表必须先删：上下文引用 ai_run；文档产物随所属会话一并清理，
         # 否则旧会话的私有文档没有独立删除入口，PostgreSQL 也会拒绝删除被引用的 run。
+        db.query(AiRunSkillManifest).filter(AiRunSkillManifest.run_id.in_(run_ids)).delete(synchronize_session=False)
         db.query(AiRunContext).filter(AiRunContext.run_id.in_(run_ids)).delete(synchronize_session=False)
         db.query(AiQuestion).filter(AiQuestion.run_id.in_(run_ids)).delete(synchronize_session=False)
         db.query(AiRunStep).filter(AiRunStep.run_id.in_(run_ids)).delete(synchronize_session=False)

@@ -93,6 +93,100 @@ export interface AiSkillPayload {
   enabled?: boolean;
 }
 
+/** R4：专家绑定解析里的一项技能（可来自直绑或技能包）。 */
+export interface AiSkillBindingSkill extends AiSkillAdapterMeta {
+  id: number;
+  code?: string;
+  title?: string;
+  description?: string;
+  version?: number | string;
+  enabled?: boolean;
+  builtin?: boolean;
+  ownerId?: null | number;
+  allowedTools?: string[];
+  usable?: boolean;
+  reason?: string;
+  sources?: string[];
+  state?: AiCapabilityState;
+  stateReason?: string;
+}
+
+/** R4：技能包的顺序成员与合并工具摘要。 */
+export interface AiSkillBindingPackage {
+  id: number;
+  code?: string;
+  name?: string;
+  description?: string;
+  version?: number | string;
+  enabled?: boolean;
+  skillIds?: number[];
+  effectiveSkillIds?: number[];
+  skills?: AiSkillBindingSkill[];
+  reason?: string;
+}
+
+/** R4：专家默认技能绑定的解析结果（按当前账号权限计算）。 */
+export interface AiExpertSkillBinding {
+  expertId?: null | number;
+  expertCode?: null | string;
+  configured?: boolean;
+  bindingVersion?: null | number;
+  selectionMode?: string;
+  boundSkills?: AiSkillBindingSkill[];
+  boundPackages?: AiSkillBindingPackage[];
+  effectiveSkills?: AiSkillBindingSkill[];
+  effectivePackages?: AiSkillBindingPackage[];
+  ignoredSkills?: AiSkillBindingSkill[];
+  ignoredPackages?: AiSkillBindingPackage[];
+  allowedTools?: string[];
+  warnings?: string[];
+  skillCount?: number;
+  packageCount?: number;
+  effectiveSkillCount?: number;
+}
+
+export interface AiSkillPackage {
+  id: number;
+  code?: string;
+  name: string;
+  description?: string;
+  version?: number;
+  enabled?: boolean;
+  skillIds?: number[];
+  skills?: AiSkillBindingSkill[];
+  allowedTools?: string[];
+  createTime?: string;
+  updateTime?: string;
+}
+
+export interface AiSkillPackagePayload {
+  code?: string;
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  skillIds?: number[];
+}
+
+export interface AiExpertSkillConfigRevision {
+  id: number;
+  version?: number;
+  changedBy?: null | number;
+  createTime?: string;
+  snapshot?: Record<string, unknown>;
+}
+
+export interface AiExpertSkillConfigResponse {
+  expertId: number;
+  skillBinding: AiExpertSkillBinding;
+  canEdit: boolean;
+  revisions: AiExpertSkillConfigRevision[];
+}
+
+export interface AiExpertSkillConfigPayload {
+  skillIds: number[];
+  packageIds: number[];
+}
+
 export interface AiKnowledge {
   id: number;
   ownerId?: number;
@@ -439,6 +533,19 @@ export const aiPlatformApi = {
   deleteSkill: (id: number) => requestClient.delete(`/ai/skills/${id}`),
   listSkillVersions: (id: number) =>
     requestClient.get<AiListResult<AiSkillVersion>>(`/ai/skills/${id}/versions`),
+
+  // R4：技能包与专家默认技能绑定
+  listSkillPackages: (params: { includeDisabled?: number | boolean } = {}) =>
+    requestClient.get<AiListResult<AiSkillPackage>>('/ai/skill-packages', { params }),
+  createSkillPackage: (data: AiSkillPackagePayload) =>
+    requestClient.post<AiSkillPackage>('/ai/skill-packages', data),
+  updateSkillPackage: (id: number, data: Partial<AiSkillPackagePayload>) =>
+    requestClient.put<AiSkillPackage>(`/ai/skill-packages/${id}`, data),
+  deleteSkillPackage: (id: number) => requestClient.delete(`/ai/skill-packages/${id}`),
+  getExpertSkills: (expertId: number) =>
+    requestClient.get<AiExpertSkillConfigResponse>(`/ai/experts/${expertId}/skills`),
+  saveExpertSkills: (expertId: number, data: AiExpertSkillConfigPayload) =>
+    requestClient.put<AiExpertSkillConfigResponse>(`/ai/experts/${expertId}/skills`, data),
 
   // 知识库
   listKnowledge: (params: { q?: string; limit?: number; offset?: number } = {}) =>

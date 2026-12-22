@@ -32,6 +32,8 @@ from app.models.ai import (
     AiWebProvider, AiWebSetting,
     AiScheduleRun, AiSkill, AiSkillVersion, AiTeam, AiUsage, AiWriteAction,
     AiPromptPreference, AiPromptPreview, AiPromptRevision,
+    AiExpertSkill, AiExpertSkillConfig, AiExpertSkillConfigRevision,
+    AiExpertSkillPackage, AiRunSkillManifest, AiSkillPackage, AiSkillPackageItem,
 )
 from app.models.base import Base
 from app.models.biz import BizAiTask, BizIssue, BizPrompt, SysDict, SysDictItem
@@ -62,6 +64,10 @@ ALL_TABLES += [
     AiArtifact.__table__, AiDocumentUsage.__table__,
     AiQuestion.__table__,
     AiPromptRevision.__table__, AiPromptPreference.__table__, AiPromptPreview.__table__, BizPrompt.__table__,
+    AiSkillPackage.__table__, AiSkillPackageItem.__table__,
+    AiExpertSkill.__table__, AiExpertSkillPackage.__table__,
+    AiExpertSkillConfig.__table__, AiExpertSkillConfigRevision.__table__,
+    AiRunSkillManifest.__table__,
 ]
 
 BASE_TOOLS = [

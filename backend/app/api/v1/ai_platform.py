@@ -20,10 +20,11 @@ from app.core.perms import is_superuser, require_perm
 from app.models.ai import (
     AiApproval, AiConversation, AiEvalAttempt, AiEvalCase, AiKnowledgeDoc,
     AiMessage, AiProvider, AiRun, AiRunContext, AiRunStep, AiSchedule, AiScheduleRun,
-    AiSkill, AiSkillVersion, AiTeam,
+    AiSkill, AiSkillPackage, AiSkillPackageItem, AiSkillVersion, AiTeam,
 )
 from app.models.user import User
 from app.services import ai_agent, ai_octop_catalog, ai_provider_catalog
+from app.services import ai_skill_bindings
 from app.services import ai_scheduler
 from app.services import ai_runtime
 from app.utils.response import fail_response, success_response
@@ -455,6 +456,7 @@ def delete_skill(
         return fail_response(message="内置技能不可删除", code=4000)
     if not _is_admin(current_user, db) and skill.owner_id != current_user.id:
         return fail_response(message="无权删除该技能", code=4003)
+    ai_skill_bindings.cleanup_skill_dependencies(db, skill.id, current_user.id)
     db.query(AiSkillVersion).filter(AiSkillVersion.skill_id == skill.id).delete(synchronize_session=False)
     db.delete(skill)
     db.commit()
@@ -481,6 +483,96 @@ def list_skill_versions(
         "createTime": _dt_text(v.create_time),
     } for v in rows]
     return success_response(data={"items": items, "total": len(items)})
+
+
+# ---------------------------------------------------------------------------
+# 技能包（有序成员，全局配置；只有管理员可改）
+# ---------------------------------------------------------------------------
+
+
+@router.get("/skill-packages", summary="技能包列表（含顺序成员和合并工具）")
+def list_skill_packages(
+    includeDisabled: int = Query(0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    include_disabled = bool(includeDisabled) and _is_admin(current_user, db)
+    items = ai_skill_bindings.list_packages(db, current_user, include_disabled=include_disabled)
+    return success_response(data={"items": items, "total": len(items)})
+
+
+@router.post("/skill-packages", summary="新建技能包")
+@_value_error_guard
+def create_skill_package(
+    payload: Dict[str, Any] = Body(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    if not _is_admin(current_user, db):
+        return fail_response(message="仅管理员可以管理技能包", code=4003)
+    payload = payload or {}
+    name = _required_text(payload, "name", "技能包名称", 200)
+    description = _optional_text(payload, "description", "描述", 2000)
+    code = payload.get("code")
+    if code is not None and not isinstance(code, str):
+        return fail_response(message="code 必须为字符串", code=4000)
+    code = (code or "").strip() or ("pkg_" + __import__("uuid").uuid4().hex[:12])
+    if len(code) > 80:
+        return fail_response(message="code 不能超过 80 个字符", code=4000)
+    skill_ids = payload.get("skillIds") or []
+    package = ai_skill_bindings.create_package(
+        db, code=code, name=name, description=description,
+        enabled=_flag(payload.get("enabled"), True), skill_ids=skill_ids,
+        actor=current_user,
+    )
+    return success_response(
+        data=ai_skill_bindings.package_public(db, package, current_user), message="创建成功"
+    )
+
+
+@router.put("/skill-packages/{package_id}", summary="修改技能包或成员顺序")
+@_value_error_guard
+def update_skill_package(
+    package_id: int,
+    payload: Dict[str, Any] = Body(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    if not _is_admin(current_user, db):
+        return fail_response(message="仅管理员可以管理技能包", code=4003)
+    package = db.get(AiSkillPackage, package_id)
+    if package is None:
+        return fail_response(message="技能包不存在", code=4004)
+    payload = payload or {}
+    fields: Dict[str, Any] = {}
+    if "name" in payload:
+        fields["name"] = _required_text(payload, "name", "技能包名称", 200)
+    if "description" in payload:
+        fields["description"] = _optional_text(payload, "description", "描述", 2000)
+    if "enabled" in payload:
+        fields["enabled"] = _flag(payload.get("enabled"), bool(package.enabled))
+    skill_ids = payload.get("skillIds") if "skillIds" in payload else None
+    package = ai_skill_bindings.update_package(
+        db, package, fields=fields, skill_ids=skill_ids, actor_id=current_user.id
+    )
+    return success_response(
+        data=ai_skill_bindings.package_public(db, package, current_user), message="保存成功"
+    )
+
+
+@router.delete("/skill-packages/{package_id}", summary="删除技能包并清理专家绑定")
+def delete_skill_package(
+    package_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    if not _is_admin(current_user, db):
+        return fail_response(message="仅管理员可以管理技能包", code=4003)
+    package = db.get(AiSkillPackage, package_id)
+    if package is None:
+        return fail_response(message="技能包不存在", code=4004)
+    ai_skill_bindings.delete_package(db, package, current_user.id)
+    return success_response(data={"id": package_id}, message="已删除")
 
 
 # ---------------------------------------------------------------------------
@@ -796,7 +888,9 @@ def get_run_detail(
     base["answer"] = ai_agent.hide_secrets(answer, secrets)
     ctx = db.query(AiRunContext).filter(AiRunContext.run_id == run.id).first()
     from app.services import ai_experts
-    base["context"] = ai_experts.run_context_dict(ctx) if ctx is not None else None
+    from app.models.ai import AiRunSkillManifest
+    manifest = db.query(AiRunSkillManifest).filter(AiRunSkillManifest.run_id == run.id).first()
+    base["context"] = ai_experts.run_context_dict(ctx, manifest) if ctx is not None else None
     return success_response(data=base)
 
 

@@ -335,15 +335,18 @@ def test_imported_guidance_skill_chat_tools_are_intersection(env, monkeypatch):
     assert detail2["context"]["allowedTools"] == sent_tools2
 
 
-def test_disabled_default_skill_falls_back_for_expert_chat(env, monkeypatch):
+def test_disabled_default_skill_blocks_expert_chat_until_reconfigured(env, monkeypatch):
+    """R4：默认绑定不再按目录顺序回退；全部不可用时必须报配置错，不能放全量工具。"""
     env.use("admin")
     experts = ok(env.get("/experts"))["items"]
     academic = next(e for e in experts if e["code"] == "academic-statistical-analysis")
     default = next(s for s in academic["skills"] if s["id"] == academic["defaultSkillId"])
     assert default["enabled"] is True and default["adapter"] == "guidance"
+    assert academic["skillBinding"]["selectionMode"] == "expert_default"
+    assert [s["id"] for s in academic["skillBinding"]["boundSkills"]] == [default["id"]]
     ok(env.put("/skills/%d" % default["id"], json={"enabled": False}))
 
-    # An explicit request for the disabled skill still fails; only an omitted skillId falls back.
+    # 显式请求已停用技能仍失败。
     explicit = env.post("/chat/stream", json={
         "mode": "agent", "content": "显式选择已停用技能",
         "expertId": academic["id"], "skillId": default["id"],
@@ -353,32 +356,24 @@ def test_disabled_default_skill_falls_back_for_expert_chat(env, monkeypatch):
 
     after = next(e for e in ok(env.get("/experts"))["items"]
                  if e["code"] == "academic-statistical-analysis")
-    enabled = [s for s in after["skills"] if s["enabled"]]
-    assert enabled and all(s["adapter"] != "unavailable" for s in enabled)
-    fallback = enabled[0]
-    assert fallback["id"] != default["id"]
-    assert fallback["allowedTools"] == next(
-        s for s in academic["skills"] if s["id"] == fallback["id"]
-    )["allowedTools"]
+    binding = after["skillBinding"]
+    assert binding["selectionMode"] == "expert_default"
+    assert binding["effectiveSkills"] == []
+    assert [s["id"] for s in binding["boundSkills"]] == [default["id"]]
+    assert any("没有可用技能" in warning for warning in binding["warnings"])
+    assert after["skillBinding"]["effectiveSkillCount"] == 0
 
-    stream = install_stream(env, monkeypatch, [{"text": "已回退到一个仍可用的专家配套技能。"}])
-    events = _post_chat_sse(env, {
+    stream = install_stream(env, monkeypatch, [{"text": "不应被调用"}])
+    blocked = env.post("/chat/stream", json={
         "mode": "agent", "content": "不选择具体技能，请给统计建议",
         "expertId": academic["id"],
     })
-    assert not [e for e in events if e.get("type") == "error"], events
-    run_start = events[0]
-    assert run_start["type"] == "run_start" and run_start["skill"]["code"] == fallback["code"]
-    assert run_start["skill"]["id"] == fallback["id"]
-    assert events[-1]["type"] == "done"
-    sent_tools = [t["function"]["name"] for t in stream.calls[0]["tools"]]
-    with env.Session() as db:
-        available = ai_agent.agent_tool_names(db, db.get(User, env.ids.admin))
-    assert set(sent_tools) == set(fallback["allowedTools"]) & set(available)
-    assert FORBIDDEN_SKILL_TOOLS.isdisjoint(sent_tools)
-    detail = ok(env.get("/runs/%d" % run_start["runId"]))
-    assert detail["context"]["skill"]["code"] == fallback["code"]
-    assert detail["context"]["allowedTools"] == sent_tools
+    assert blocked.status_code == 200
+    payload = blocked.json()
+    assert payload.get("code") == 4004
+    assert "该专家当前没有可用技能" in payload.get("message", "")
+    assert "配置检查结果" in payload.get("message", "")
+    assert stream.calls == []
 
 
 def test_unavailable_adapter_skill_cannot_be_enabled_or_chat_selected(env):

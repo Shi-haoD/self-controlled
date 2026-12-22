@@ -83,6 +83,8 @@ interface ModelGroup {
 }
 
 type SkillOption = AiSkill | AiSkillSummary;
+/** 选择「专家默认」时只省略 skillId，由后端按专家的有效绑定集合解析；不会偷偷退化成无技能。 */
+const EXPERT_DEFAULT_SKILL = -1;
 
 const accessStore = useAccessStore();
 const apiBase =
@@ -215,6 +217,18 @@ const skillOptions = computed<SkillOption[]>(() => {
     options.push(skill);
   }
   return options;
+});
+const selectedExpertSkillCount = computed(() => {
+  const binding = selectedExpert.value?.skillBinding;
+  if (!binding) return 0;
+  const count = Number(binding.effectiveSkillCount);
+  if (Number.isFinite(count)) return count;
+  return Array.isArray(binding.effectiveSkills) ? binding.effectiveSkills.length : 0;
+});
+const expertDefaultSkillLabel = computed(() => {
+  const binding = selectedExpert.value?.skillBinding;
+  if (binding && binding.configured === false) return '专家默认（未绑定）';
+  return `专家默认（${selectedExpertSkillCount.value} 项）`;
 });
 const downloadingArtifactId = ref<number | null>(null);
 const approvalBusyIds = ref<string[]>([]);
@@ -1396,8 +1410,12 @@ function loadSkills(): Promise<void> {
           : [];
       const usable = rows.filter((skill) => isSkillUsable(skill));
       skills.value = usable;
+      if (skillId.value === EXPERT_DEFAULT_SKILL && !selectedExpert.value) {
+        skillId.value = null;
+      }
       if (
         skillId.value !== null &&
+        skillId.value !== EXPERT_DEFAULT_SKILL &&
         !skillOptions.value.some((skill) => skill.id === skillId.value)
       ) {
         skillId.value = null;
@@ -1457,6 +1475,10 @@ function expertDefaultSkillId(expert: AiExpert): null | number {
  */
 function syncSkillForExpert(expert: AiExpert | null) {
   if (!expert) {
+    if (skillId.value === EXPERT_DEFAULT_SKILL) {
+      skillId.value = null;
+      return;
+    }
     if (
       skillId.value !== null &&
       !skillOptions.value.some((skill) => skill.id === skillId.value)
@@ -1465,10 +1487,17 @@ function syncSkillForExpert(expert: AiExpert | null) {
     }
     return;
   }
+  if (skillId.value === EXPERT_DEFAULT_SKILL) return;
   if (
     skillId.value !== null &&
     skillOptions.value.some((skill) => skill.id === skillId.value)
   ) {
+    return;
+  }
+  // R4 的专家默认集合由独立绑定表解析（可含多个技能/技能包）；
+  // 这里用哨兵值表示“交给后端专家默认解析”，不擅自退化成某个单技能或全量工具。
+  if (expert.skillBinding) {
+    skillId.value = EXPERT_DEFAULT_SKILL;
     return;
   }
   const defaultId = expertDefaultSkillId(expert);
@@ -1998,7 +2027,7 @@ function buildAssistantSendRequest(rawText: string): Record<string, any> {
   };
   if (conversationId.value) payload.conversationId = conversationId.value;
   if (expertForRun !== null) payload.expertId = expertForRun;
-  if (mode === 'agent' && skillId.value !== null) {
+  if (mode === 'agent' && skillId.value !== null && skillId.value !== EXPERT_DEFAULT_SKILL) {
     payload.skillId = skillId.value;
   }
   return payload;
@@ -3183,18 +3212,27 @@ onBeforeUnmount(() => {
                 v-model="skillId"
                 size="small"
                 class="sc-ai-model-select sc-ai-skill-select"
-                :placeholder="selectedExpert ? '选择专家配套技能' : '选择技能'"
+                :placeholder="selectedExpert ? expertDefaultSkillLabel : '选择技能'"
                 aria-label="选择技能（Agent 模式）"
                 popper-class="sc-ai-assist-popper"
                 :disabled="sending || loadingConv"
                 :title="
                   skillsError ||
                   (selectedExpert
-                    ? '技能（仅显示该专家配套的可用技能）'
+                    ? '技能（专家默认集合，或选单个技能覆盖）'
                     : '技能（Agent 模式）')
                 "
               >
-                <el-option label="不使用技能" :value="null" />
+                <el-option
+                  v-if="selectedExpert"
+                  :label="expertDefaultSkillLabel"
+                  :value="EXPERT_DEFAULT_SKILL"
+                  :disabled="
+                    selectedExpert.skillBinding?.configured !== false &&
+                    selectedExpertSkillCount === 0
+                  "
+                />
+                <el-option v-else label="不使用技能" :value="null" />
                 <el-option
                   v-for="s in skillOptions"
                   :key="s.id"

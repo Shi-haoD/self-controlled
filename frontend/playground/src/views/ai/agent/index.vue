@@ -13,6 +13,7 @@ import MemoryPanel from './MemoryPanel.vue';
 import PromptPanel from './PromptPanel.vue';
 import RunsPanel from './RunsPanel.vue';
 import SchedulesPanel from './SchedulesPanel.vue';
+import SkillPackagesPanel from './SkillPackagesPanel.vue';
 import SkillsPanel from './SkillsPanel.vue';
 import TeamsPanel from './TeamsPanel.vue';
 import WebResearchPanel from './WebResearchPanel.vue';
@@ -28,6 +29,7 @@ type AgentTab =
   | 'governance'
   | 'knowledge'
   | 'memory'
+  | 'packages'
   | 'prompts'
   | 'runs'
   | 'skills'
@@ -45,6 +47,7 @@ const allTabs: Array<{ key: AgentTab; label: string }> = [
   { key: 'memory', label: '记忆' },
   { key: 'eval', label: '评测集' },
   { key: 'skills', label: '技能' },
+  { key: 'packages', label: '技能包' },
   { key: 'experts', label: '专家' },
   { key: 'prompts', label: '提示词' },
   { key: 'knowledge', label: '知识库' },
@@ -138,6 +141,10 @@ function refreshCurrent() {
         />
         <EvalPanel v-else-if="activeTab === 'eval'" :key="'eval-' + refreshKey" />
         <SkillsPanel v-else-if="activeTab === 'skills'" :key="'skills-' + refreshKey" />
+        <SkillPackagesPanel
+          v-else-if="activeTab === 'packages'"
+          :key="'packages-' + refreshKey"
+        />
         <ExpertsPanel v-else-if="activeTab === 'experts'" :key="'experts-' + refreshKey" />
         <PromptPanel v-else-if="activeTab === 'prompts'" :key="'prompts-' + refreshKey" />
         <KnowledgePanel

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, Query, UploadFile
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
@@ -13,7 +13,7 @@ from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
 from app.models.ai import AiArtifact, AiExpert
 from app.models.user import User
-from app.services import ai_documents, ai_experts, ai_workspace_files
+from app.services import ai_documents, ai_experts, ai_skill_bindings, ai_workspace_files
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -66,6 +66,63 @@ def list_experts(
     )
     items = [ai_experts.expert_public_dict(db, e, current_user) for e in rows]
     return success_response(data={"items": items, "total": len(items)})
+
+
+@router.get("/experts/{expert_id}/skills", summary="专家默认技能绑定（当前用户可见的有效集）")
+def get_expert_skills(
+    expert_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    from app.api.v1 import ai_platform
+
+    ai_platform.ensure_builtins(db)
+    ai_experts.ensure_builtin_experts(db)
+    expert = db.get(AiExpert, expert_id)
+    admin = bool(is_superuser(current_user, db))
+    if expert is None or (not expert.enabled and not admin):
+        return fail_response(message="专家不存在或不可用", code=4004)
+    plan = ai_skill_bindings.resolve_expert_skill_plan(db, expert, current_user)
+    return success_response(data={
+        "expertId": expert.id,
+        "skillBinding": plan,
+        "canEdit": admin,
+        "revisions": ai_skill_bindings.revisions_public(db, expert.id) if admin else [],
+    })
+
+
+@router.put("/experts/{expert_id}/skills", summary="管理员配置专家默认技能与技能包")
+def put_expert_skills(
+    expert_id: int,
+    payload: Dict[str, Any] = Body(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    from app.api.v1 import ai_platform
+
+    if not is_superuser(current_user, db):
+        return fail_response(message="仅管理员可以配置专家技能", code=4003)
+    ai_platform.ensure_builtins(db)
+    ai_experts.ensure_builtin_experts(db)
+    expert = db.get(AiExpert, expert_id)
+    if expert is None:
+        return fail_response(message="专家不存在", code=4004)
+    payload = payload or {}
+    try:
+        plan = ai_skill_bindings.replace_expert_binding(
+            db, expert,
+            skill_ids=payload.get("skillIds") or [],
+            package_ids=payload.get("packageIds") or [],
+            actor=current_user,
+        )
+    except ValueError as exc:
+        return fail_response(message=str(exc), code=4000)
+    return success_response(data={
+        "expertId": expert.id,
+        "skillBinding": plan,
+        "canEdit": True,
+        "revisions": ai_skill_bindings.revisions_public(db, expert.id),
+    }, message="专家技能配置已保存")
 
 
 @router.get("/artifacts", summary="我的文档产物（管理员可看 all）",

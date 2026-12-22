@@ -473,6 +473,7 @@ def _filter_runtime_tool_names(
     allowed_tool_names: Optional[List[str]],
     *,
     excluded_tool_names: Optional[List[str]] = None,
+    strict: bool = False,
 ) -> List[str]:
     """运行级工具白名单：工作区、沙箱、联网与 C4 能力工具始终保留已授权的名称。
 
@@ -482,18 +483,23 @@ def _filter_runtime_tool_names(
     """
     blocked = set(ai_agent.GATED_TOOL_NAMES) | set(ai_agent.DISABLED_TOOL_NAMES)
     wanted = set(allowed_tool_names) if allowed_tool_names is not None else None
-    filtered = list(dict.fromkeys(
-        n for n in allowed_names
-        if n not in blocked
-        and (
-            wanted is None
-            or n in wanted
-            or n in ai_agent.WORKSPACE_TOOL_NAMES
-            or n in ai_agent.SANDBOX_TOOL_NAMES
-            or n in ai_agent.WEB_TOOL_NAMES
-            or n in ai_agent.C4_TOOL_NAMES
-        )
-    ))
+    if strict and wanted is not None:
+        # R4 已配置技能（专家默认/显式单选）只可携带技能声明的工具；
+        # 能力工具不会再被无条件并回，否则会绕过技能边界。
+        filtered = list(dict.fromkeys(n for n in allowed_names if n not in blocked and n in wanted))
+    else:
+        filtered = list(dict.fromkeys(
+            n for n in allowed_names
+            if n not in blocked
+            and (
+                wanted is None
+                or n in wanted
+                or n in ai_agent.WORKSPACE_TOOL_NAMES
+                or n in ai_agent.SANDBOX_TOOL_NAMES
+                or n in ai_agent.WEB_TOOL_NAMES
+                or n in ai_agent.C4_TOOL_NAMES
+            )
+        ))
     if excluded_tool_names:
         excluded = set(excluded_tool_names)
         filtered = [n for n in filtered if n not in excluded]
@@ -609,8 +615,10 @@ async def run_runtime_agent_events(
             allowed_names = ai_agent.agent_tool_names(db, user_row) if user_row is not None else []
         finally:
             db.close()
+        strict_tool_scope = bool(isinstance(skill_meta, dict) and skill_meta.get("selectionMode"))
         allowed_names = _filter_runtime_tool_names(
-            allowed_names, allowed_tool_names, excluded_tool_names=excluded_tool_names
+            allowed_names, allowed_tool_names, excluded_tool_names=excluded_tool_names,
+            strict=strict_tool_scope,
         )
 
         try:
@@ -633,6 +641,13 @@ async def run_runtime_agent_events(
                     allowed_tools=list(allowed_names),
                 )
                 ctx_db.add(ctx)
+                ctx_db.flush()
+                from app.services.ai_skill_bindings import save_run_manifest
+
+                save_run_manifest(
+                    ctx_db, run_id=run_id, conversation_id=conversation_id, user_id=user_id,
+                    expert_meta=expert_meta, skill_meta=skill_meta, allowed_tools=allowed_names,
+                )
                 ctx_db.commit()
             finally:
                 ctx_db.close()

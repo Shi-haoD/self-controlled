@@ -1,4 +1,4 @@
-import type { AiSkillSummary } from '#/api/ai/platform';
+import type { AiExpertSkillBinding, AiSkillSummary } from '#/api/ai/platform';
 
 import { useAccessStore } from '@vben/stores';
 
@@ -164,6 +164,8 @@ export interface AiExpert {
   defaultSkillCode?: null | string;
   /** 专家配套技能（含默认技能）；旧后端可能不返回。 */
   skills?: AiSkillSummary[];
+  /** R4：真正决定专家默认对话范围的独立技能绑定。 */
+  skillBinding?: AiExpertSkillBinding;
   /** 以下为阶段 A 的服务端实际状态，旧后端可能不返回。 */
   runtime?: AiExpertRuntime;
   availability?: AiExpertAvailability;
@@ -210,6 +212,12 @@ export interface AiRuntimeContext {
   expert?: AiExpertSummary | null;
   skill?: AiRuntimeSkillSnapshot | null;
   allowedTools?: string[];
+  /** R4：该次运行冻结的技能/技能包清单。 */
+  skillBinding?: AiExpertSkillBinding & {
+    bindingVersion?: null | number;
+    createTime?: string;
+    runId?: number;
+  };
 }
 
 export interface AiArtifact {

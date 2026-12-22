@@ -44,6 +44,15 @@ from app.models.ai import (
 )
 from app.models.ai import AiArtifact, AiExpert, AiExpertVersion, AiRunContext
 from app.models.ai import AiPromptPreference
+from app.models.ai import (
+    AiExpertSkill,
+    AiExpertSkillConfig,
+    AiExpertSkillConfigRevision,
+    AiExpertSkillPackage,
+    AiRunSkillManifest,
+    AiSkillPackage,
+    AiSkillPackageItem,
+)
 from app.models.ai import AiRun as AgentRun
 from app.models.base import Base
 from app.models.biz import BizAiTask
@@ -126,6 +135,13 @@ def env(tmp_path, monkeypatch):
             AiTeam.__table__,
             AiExpert.__table__,
             AiExpertVersion.__table__,
+            AiSkillPackage.__table__,
+            AiSkillPackageItem.__table__,
+            AiExpertSkill.__table__,
+            AiExpertSkillPackage.__table__,
+            AiExpertSkillConfig.__table__,
+            AiExpertSkillConfigRevision.__table__,
+            AiRunSkillManifest.__table__,
             AiRunContext.__table__,
             AiArtifact.__table__,
             BizAiTask.__table__,

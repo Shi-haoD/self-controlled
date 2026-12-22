@@ -1659,6 +1659,13 @@ async def run_agent_events(
                     allowed_tools=list(allowed_names),
                 )
                 ctx_db.add(ctx)
+                ctx_db.flush()
+                from app.services.ai_skill_bindings import save_run_manifest
+
+                save_run_manifest(
+                    ctx_db, run_id=run_id, conversation_id=conversation_id, user_id=user_id,
+                    expert_meta=expert_meta, skill_meta=skill_meta, allowed_tools=allowed_names,
+                )
                 ctx_db.commit()
             finally:
                 ctx_db.close()
