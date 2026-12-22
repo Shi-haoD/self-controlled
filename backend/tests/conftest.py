@@ -11,6 +11,8 @@ if str(BACKEND_DIR) not in sys.path:
 
 # Never allow these unit tests to connect to a real database or a staging .env.
 os.environ["DATABASE_URL"] = "sqlite://"
+# Existing API tests exercise the direct send path; the new preview gate has its own tests.
+os.environ.setdefault("SC_AI_CHAT_CONFIRM_DEFAULT", "0")
 
 try:
     import jose  # noqa: F401

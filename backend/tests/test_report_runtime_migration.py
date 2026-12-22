@@ -8,7 +8,7 @@ import asyncio
 import json
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +18,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.api.v1 import ai_task, ai_tools, octop_ppt as octop
 from app.api.v1 import ppt as ppt_api
-from app.models.ai import AiArtifact, AiConversation, AiDocumentUsage, AiExpert, AiProvider
+from app.models.ai import AiArtifact, AiConversation, AiDocumentUsage, AiExpert, AiProvider, AiPromptPreview
 from app.models.base import Base
 from app.models.biz import BizPptDoc, BizPptTemplate
 from app.models.user import User
@@ -88,6 +88,7 @@ def env(tmp_path, monkeypatch):
             AiConversation.__table__,
             AiArtifact.__table__,
             AiDocumentUsage.__table__,
+            AiPromptPreview.__table__,
             BizPptDoc.__table__,
             BizPptTemplate.__table__,
             User.__table__,
@@ -133,7 +134,6 @@ def env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(octop, "SessionLocal", Session)
     monkeypatch.setattr(octop, "TASKS", {})
-    monkeypatch.setattr(octop, "_PREVIEWS", {})
     monkeypatch.setattr(octop, "TASK_DIR", str(tmp_path / "tasks"))
     monkeypatch.setattr(octop, "_mcp_audit_steps", lambda tid: None)
     monkeypatch.setenv("SC_AI_AGENT_ENGINE", "octop_harness")
@@ -231,7 +231,7 @@ def test_confirm_uses_octop_harness_frozen_prompt_and_success_artifacts(env, mon
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("data digest was recomputed")),
     )
     threads = _spy_threads(monkeypatch)
-    r = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))
+    r = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
     assert r["code"] == 0
     assert len(threads) == 1
     th = threads[0]
@@ -246,7 +246,7 @@ def test_confirm_uses_octop_harness_frozen_prompt_and_success_artifacts(env, mon
     assert octop.TASKS[tid]["providerId"] == env.provider_id
     assert octop.TASKS[tid]["userId"] == 101
     # 一次性语义：同一预览第二次确认被拒
-    again = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))
+    again = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
     assert again["code"] == 4009
     assert len(threads) == 1
 
@@ -311,7 +311,7 @@ def test_confirm_uses_octop_harness_frozen_prompt_and_success_artifacts(env, mon
         assert doc.source == "octop"
 
 
-def test_runtime_report_md_format_and_direct_endpoint_owner_binding(env, monkeypatch):
+def test_runtime_report_md_format_and_preview_owner_binding(env, monkeypatch):
     captured = []
 
     async def fake(**kwargs):
@@ -324,7 +324,12 @@ def test_runtime_report_md_format_and_direct_endpoint_owner_binding(env, monkeyp
     body = _report_body("md")
     body["userId"] = 999
     body["username"] = "mallory"
-    r = asyncio.run(octop.octop_report(body, USER))
+    retired = asyncio.run(octop.octop_report(body, USER))
+    assert retired["code"] == 4020 and "预览" in retired["message"]
+    assert threads == [] and octop.TASKS == {}
+
+    preview = asyncio.run(octop.octop_prepare(body, USER))["data"]
+    r = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
     assert r["code"] == 0
     tid = r["data"]["taskId"]
     assert len(threads) == 1
@@ -353,36 +358,40 @@ def test_runtime_report_md_format_and_direct_endpoint_owner_binding(env, monkeyp
         assert doc.username == "alice" and doc.doc_type == "md" and doc.task_id == tid
         conv = db.query(AiConversation).one()
         assert conv.user_id == 101
-    # 没走 prepare 的直连也要把数据摘要送进 system 消息
     assert DATA_MD in captured[0]["messages"][0]["content"]
     direct_prompt = captured[0]["messages"][-1]["content"]
+    assert direct_prompt == preview["prompt"]
     assert "在最终回答中直接输出完整 Markdown 正文" in direct_prompt
     assert "outbox/report.md" not in direct_prompt and "query_readonly" not in direct_prompt
 
-
 def test_owner_isolation_expiry_and_runtime_config_do_not_consume_preview(env, monkeypatch):
     preview = asyncio.run(octop.octop_prepare(_report_body("docx"), USER))["data"]
-    r = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, OTHER))
+    r = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, OTHER))
     assert r["code"] == 4030
     assert octop.TASKS == {}
 
     # 过期预览不可确认
-    octop._PREVIEWS[preview["previewId"]]["expiresAt"] = time.time() - 1
-    r = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))
+    with env.Session() as db:
+        row = db.query(AiPromptPreview).filter_by(preview_id=preview["previewId"]).one()
+        row.expires_at = datetime.now() - timedelta(seconds=1)
+        db.commit()
+    r = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
     assert r["code"] == 4004
+    assert "过期" in r["message"]
     assert octop.TASKS == {}
 
     preview2 = asyncio.run(octop.octop_prepare(_report_body("docx"), USER))["data"]
     monkeypatch.delenv("SC_AI_RUNTIME_TOKEN")
-    r = asyncio.run(octop.octop_confirm({"previewId": preview2["previewId"]}, USER))
+    r = asyncio.run(octop.octop_confirm({"previewId": preview2["previewId"], "previewHash": preview2["previewHash"]}, USER))
     assert r["code"] == 4003
     assert octop.TASKS == {}
-    assert octop._PREVIEWS[preview2["previewId"]]["used"] is False
+    with env.Session() as db:
+        assert db.query(AiPromptPreview).filter_by(preview_id=preview2["previewId"]).one().used_at is None
 
     # 配置恢复后同一预览仍可确认（失败没有消费一次性预览）
     monkeypatch.setenv("SC_AI_RUNTIME_TOKEN", "unit-runtime-token")
     threads = _spy_threads(monkeypatch)
-    r = asyncio.run(octop.octop_confirm({"previewId": preview2["previewId"]}, USER))
+    r = asyncio.run(octop.octop_confirm({"previewId": preview2["previewId"], "previewHash": preview2["previewHash"]}, USER))
     assert r["code"] == 0 and len(threads) == 1
     assert threads[0].kwargs["target"] is octop._run_report_runtime
 
@@ -397,7 +406,7 @@ def test_owner_isolation_expiry_and_runtime_config_do_not_consume_preview(env, m
 def test_runtime_errors_are_visible_failed_tasks(env, monkeypatch, err):
     preview = asyncio.run(octop.octop_prepare(_report_body("docx"), USER))["data"]
     threads = _spy_threads(monkeypatch)
-    asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))
+    asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
     tid, payload = threads[0].kwargs["args"]
 
     def events(kwargs):
@@ -423,7 +432,7 @@ def test_runtime_errors_are_visible_failed_tasks(env, monkeypatch, err):
 def test_approval_required_is_surfaced_not_auto_approved(env, monkeypatch):
     preview = asyncio.run(octop.octop_prepare(_report_body("docx"), USER))["data"]
     threads = _spy_threads(monkeypatch)
-    asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))
+    asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
     tid, payload = threads[0].kwargs["args"]
 
     def events(kwargs):
@@ -471,10 +480,11 @@ def test_runtime_missing_provider_or_non_openai_fails_confirm_without_consuming(
         )
         db.commit()
     preview = asyncio.run(octop.octop_prepare(_report_body("docx"), USER))["data"]
-    r = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))
+    r = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
     assert r["code"] == 4003
     assert octop.TASKS == {}
-    assert octop._PREVIEWS[preview["previewId"]]["used"] is False
+    with env.Session() as db:
+        assert db.query(AiPromptPreview).filter_by(preview_id=preview["previewId"]).one().used_at is None
 
 
 def test_runtime_progress_reports_stream_chars_and_refreshes_heartbeat(env):
@@ -778,7 +788,7 @@ def test_report_engine_switch_is_gone_and_metadata_stays_on_self_runtime(env, mo
     # 即使仍设置旧的 legacy 环境变量，确认也只会启动 Self runtime worker。
     threads = _spy_threads(monkeypatch)
     preview = asyncio.run(octop.octop_prepare(_report_body("docx"), USER))["data"]
-    confirmed = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))
+    confirmed = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
     assert confirmed["code"] == 0
     assert len(threads) == 1 and threads[0].kwargs["target"] is octop._run_report_runtime
 
@@ -915,20 +925,24 @@ def test_ppt_confirm_routes_to_runtime_before_consuming_preview(env, monkeypatch
     pid = preview["previewId"]
 
     # 别人的预览不能确认，也不能被这次失败消费。
-    r = asyncio.run(octop.octop_confirm({"previewId": pid}, OTHER))
+    r = asyncio.run(octop.octop_confirm({"previewId": pid, "previewHash": preview["previewHash"]}, OTHER))
     assert r["code"] == 4030 and octop.TASKS == {}
-    assert octop._PREVIEWS[pid]["used"] is False
+    with env.Session() as db:
+        assert db.query(AiPromptPreview).filter_by(preview_id=pid).one().used_at is None
 
     # runtime 配置失效时必须在消费一次性预览之前报 4003。
     monkeypatch.delenv("SC_AI_RUNTIME_TOKEN")
-    r = asyncio.run(octop.octop_confirm({"previewId": pid}, USER))
+    r = asyncio.run(octop.octop_confirm({"previewId": pid, "previewHash": preview["previewHash"]}, USER))
     assert r["code"] == 4003 and octop.TASKS == {}
-    assert octop._PREVIEWS[pid]["used"] is False
+    with env.Session() as db:
+        assert db.query(AiPromptPreview).filter_by(preview_id=pid).one().used_at is None
 
     monkeypatch.setenv("SC_AI_RUNTIME_TOKEN", "unit-runtime-token")
     threads = _spy_threads(monkeypatch)
-    r = asyncio.run(octop.octop_confirm({"previewId": pid}, USER))
+    r = asyncio.run(octop.octop_confirm({"previewId": pid, "previewHash": preview["previewHash"]}, USER))
     assert r["code"] == 0 and len(threads) == 1
+    with env.Session() as db:
+        assert db.query(AiPromptPreview).filter_by(preview_id=pid).one().used_at is not None
     th = threads[0]
     assert th.kwargs.get("daemon") is True
     assert th.kwargs.get("target") is octop._run_ppt_runtime
@@ -944,7 +958,7 @@ def test_ppt_confirm_routes_to_runtime_before_consuming_preview(env, monkeypatch
     assert task["providerId"] == env.provider_id and task["model"] == "report-model"
     assert task["output"] is None and task["format"] == "pptx"
 
-    again = asyncio.run(octop.octop_confirm({"previewId": pid}, USER))
+    again = asyncio.run(octop.octop_confirm({"previewId": pid, "previewHash": preview["previewHash"]}, USER))
     assert again["code"] == 4009 and len(threads) == 1
 
 
@@ -961,7 +975,7 @@ def test_ppt_runtime_single_outline_then_native_render_success(env, monkeypatch)
 
     monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", spy_fake)
     threads = _spy_threads(monkeypatch)
-    assert asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))["code"] == 0
+    assert asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))["code"] == 0
     tid, payload = threads[0].kwargs["args"]
 
     # 预览数据必须来自冻结摘要，不重算；也不允许走旧 Octop。
@@ -1052,7 +1066,7 @@ def test_ppt_runtime_single_outline_then_native_render_success(env, monkeypatch)
 def _prepare_and_confirm_ppt(monkeypatch, **body_overrides):
     preview = asyncio.run(octop.octop_prepare(_ppt_body(**body_overrides), USER))["data"]
     threads = _spy_threads(monkeypatch)
-    result = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))
+    result = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
     assert result["code"] == 0 and len(threads) == 1
     return threads[0].kwargs["args"]
 
@@ -1094,7 +1108,7 @@ def test_ppt_runtime_uses_frozen_template_and_trims_to_template_slide_count(env,
     preview = asyncio.run(octop.octop_prepare(_ppt_body(templateId=tpl_id), USER))["data"]
     assert preview["template"]["name"] == "季报模板"
     threads = _spy_threads(monkeypatch)
-    assert asyncio.run(octop.octop_confirm({"previewId": preview["previewId"]}, USER))["code"] == 0
+    assert asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))["code"] == 0
     tid, payload = threads[0].kwargs["args"]
     assert payload["_prepared"]["template"]["id"] == tpl_id
 

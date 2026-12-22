@@ -10,6 +10,7 @@ import EvalPanel from './EvalPanel.vue';
 import ExpertsPanel from './ExpertsPanel.vue';
 import KnowledgePanel from './KnowledgePanel.vue';
 import MemoryPanel from './MemoryPanel.vue';
+import PromptPanel from './PromptPanel.vue';
 import RunsPanel from './RunsPanel.vue';
 import SchedulesPanel from './SchedulesPanel.vue';
 import SkillsPanel from './SkillsPanel.vue';
@@ -27,6 +28,7 @@ type AgentTab =
   | 'governance'
   | 'knowledge'
   | 'memory'
+  | 'prompts'
   | 'runs'
   | 'skills'
   | 'teams'
@@ -44,6 +46,7 @@ const allTabs: Array<{ key: AgentTab; label: string }> = [
   { key: 'eval', label: '评测集' },
   { key: 'skills', label: '技能' },
   { key: 'experts', label: '专家' },
+  { key: 'prompts', label: '提示词' },
   { key: 'knowledge', label: '知识库' },
   { key: 'artifacts', label: '文档' },
   { key: 'teams', label: '团队' },
@@ -101,7 +104,7 @@ function refreshCurrent() {
       <header class="aia-hero">
         <div>
           <h1>AI 运行中心</h1>
-          <p>查看运行与评测，管理专家、技能、知识库及自动化任务。</p>
+          <p>查看运行与评测、提示词，管理专家、技能、知识库及自动化任务。</p>
         </div>
         <div class="aia-hero-actions">
           <el-button size="small" @click="refreshCurrent">刷新当前页</el-button>
@@ -136,6 +139,7 @@ function refreshCurrent() {
         <EvalPanel v-else-if="activeTab === 'eval'" :key="'eval-' + refreshKey" />
         <SkillsPanel v-else-if="activeTab === 'skills'" :key="'skills-' + refreshKey" />
         <ExpertsPanel v-else-if="activeTab === 'experts'" :key="'experts-' + refreshKey" />
+        <PromptPanel v-else-if="activeTab === 'prompts'" :key="'prompts-' + refreshKey" />
         <KnowledgePanel
           v-else-if="activeTab === 'knowledge'"
           :key="'knowledge-' + refreshKey"

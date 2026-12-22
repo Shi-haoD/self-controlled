@@ -607,3 +607,49 @@ class AiDelegation(Base):
     duration_ms = Column(Integer, nullable=False, default=0)
     usage = Column(_AI_JSON, default=dict)
     create_time = Column(DateTime, default=datetime.now, index=True)
+
+
+class AiPromptRevision(Base):
+    """提示词配置的不可变修订记录。"""
+
+    __tablename__ = "ai_prompt_revision"
+
+    id = Column(Integer, primary_key=True, index=True)
+    key = Column(String(80), nullable=False, index=True)
+    version = Column(Integer, nullable=False)
+    action = Column(String(20), nullable=False, default="save")
+    content = Column(Text, nullable=False, default="")
+    content_hash = Column(String(64), nullable=False, default="")
+    prev_hash = Column(String(64), nullable=True)
+    actor_id = Column(Integer, nullable=True)
+    actor_name = Column(String(80), nullable=False, default="")
+    create_time = Column(DateTime, default=datetime.now, index=True)
+
+    __table_args__ = (UniqueConstraint("key", "version", name="uq_ai_prompt_revision_key_version"),)
+
+
+class AiPromptPreference(Base):
+    """用户的个人提示词设置：补充指令与普通聊天发送前确认开关。"""
+
+    __tablename__ = "ai_prompt_preference"
+
+    user_id = Column(Integer, ForeignKey("sys_user.id"), primary_key=True)
+    confirm_chat = Column(Boolean, nullable=False, default=True)
+    system_prompt_extra = Column(Text, nullable=False, default="")
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiPromptPreview(Base):
+    """确认后才会发送给模型的冻结提示词快照（DB 持久，一次性消费）。"""
+
+    __tablename__ = "ai_prompt_preview"
+
+    id = Column(Integer, primary_key=True, index=True)
+    preview_id = Column(String(64), nullable=False, unique=True, index=True)
+    user_id = Column(Integer, ForeignKey("sys_user.id"), nullable=False, index=True)
+    mode = Column(String(24), nullable=False, default="chat")
+    preview_hash = Column(String(64), nullable=False, index=True)
+    snapshot = Column(_AI_JSON, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    used_at = Column(DateTime, nullable=True)
+    create_time = Column(DateTime, default=datetime.now)

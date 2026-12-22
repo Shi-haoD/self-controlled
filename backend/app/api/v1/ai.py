@@ -26,7 +26,7 @@ from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
 from app.models.ai import AiApproval, AiApprovalLease, AiArtifact, AiConfig, AiConversation, AiExpert, AiMessage, AiProvider, AiQuestion, AiRun, AiRunContext, AiRunStep, AiUsage, AiWriteAction
 from app.models.user import User
-from app.services import ai_provider_catalog
+from app.services import ai_prompt_preview, ai_prompt_registry, ai_provider_catalog
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -649,6 +649,391 @@ def _resolve_expert_skill(db: Session, expert: AiExpert, current_user: User):
     return None
 
 
+class _ChatInputError(Exception):
+    def __init__(self, message: str, code: int = 4000):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def _agent_sse_response(
+    *,
+    user_id: int,
+    conv_id: int,
+    provider_snapshot,
+    model: str,
+    messages: List[Dict[str, Any]],
+    params: Dict[str, Any],
+    user_content: str,
+    provider_id: Optional[int],
+    provider_name: Optional[str],
+    extra_instructions: Optional[str],
+    allowed_tool_names: Optional[List[str]],
+    skill_meta: Optional[Dict[str, Any]],
+    expert_meta: Optional[Dict[str, Any]],
+    expert_hash: str,
+):
+    from app.services import ai_agent
+    from app.services import ai_runtime
+
+    async def event_generator():
+        started = time.time()
+        runner = ai_runtime.agent_runner_for(provider_snapshot)
+        try:
+            async for event in runner(
+                user_id=user_id,
+                conversation_id=conv_id,
+                provider=provider_snapshot,
+                model=model,
+                messages=messages,
+                params=params,
+                user_content=user_content,
+                provider_id=provider_id,
+                provider_name=provider_name,
+                started=started,
+                extra_instructions=extra_instructions,
+                allowed_tool_names=allowed_tool_names,
+                skill_meta=skill_meta,
+                expert_meta=expert_meta,
+                expert_hash=expert_hash,
+            ):
+                yield ai_agent.sse_event(event)
+        except Exception as exc:  # noqa: BLE001
+            yield ai_agent.sse_event(
+                {
+                    "type": "error",
+                    "error": "Agent 执行失败："
+                    + ai_agent.safe_exception_text(exc, [provider_snapshot.api_key]),
+                    "conversationId": conv_id,
+                }
+            )
+            yield ai_agent.sse_event(
+                {
+                    "type": "done",
+                    "done": True,
+                    "conversationId": conv_id,
+                    "latencyMs": int((time.time() - started) * 1000),
+                    "usage": {},
+                }
+            )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _chat_sse_response(
+    *,
+    user_id: int,
+    conv_id: int,
+    provider,
+    provider_id: Optional[int],
+    provider_name: Optional[str],
+    model: str,
+    messages: List[Dict[str, Any]],
+    params: Dict[str, Any],
+    user_content: str,
+):
+    async def event_generator():
+        collected: List[str] = []
+        usage: Dict[str, Any] = {}
+        started = time.time()
+        status = "success"
+        error_msg = None
+        try:
+            from app.core.ai_client import stream as ai_stream
+
+            async for delta, final_usage in ai_stream(provider, model, messages, params):
+                if final_usage is not None:
+                    usage = final_usage
+                if delta:
+                    collected.append(delta)
+                    yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
+        except Exception as e:  # noqa: BLE001
+            status = "error"
+            error_msg = str(e)
+            yield f"data: {json.dumps({'error': str(e), 'conversationId': conv_id}, ensure_ascii=False)}\n\n"
+        finally:
+            latency = int((time.time() - started) * 1000)
+            reply = "".join(collected)
+            if not usage and reply:
+                usage = {
+                    "prompt_tokens": len(user_content),
+                    "completion_tokens": len(reply),
+                    "total_tokens": len(user_content) + len(reply),
+                    "estimated": True,
+                }
+            try:
+                from app.core.database import SessionLocal
+
+                s = SessionLocal()
+                s.add(AiMessage(conversation_id=conv_id, user_id=user_id, role="user", content=user_content))
+                s.add(AiMessage(conversation_id=conv_id, user_id=user_id, role="assistant", content=reply,
+                               tokens=int(usage.get("completion_tokens") or 0), latency_ms=latency))
+                conv2 = s.query(AiConversation).filter(AiConversation.id == conv_id).first()
+                if conv2:
+                    conv2.message_count = (conv2.message_count or 0) + 2
+                s.add(AiUsage(
+                    user_id=user_id, provider_id=provider_id, provider_name=provider_name,
+                    model=model, scene="chat", prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                    completion_tokens=int(usage.get("completion_tokens") or 0),
+                    total_tokens=int(usage.get("total_tokens") or 0), latency_ms=latency,
+                    status=status, error_msg=(error_msg or "")[:500] or None,
+                ))
+                s.commit()
+                s.close()
+            except Exception as e:  # noqa: BLE001
+                print(f"保存流式对话失败: {e}")
+            yield "data: " + json.dumps(
+                {"done": True, "conversationId": conv_id, "latencyMs": latency, "usage": usage},
+                ensure_ascii=False,
+            ) + "\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _preview_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for idx, message in enumerate(messages):
+        role = str(message.get("role") or "")
+        content = str(message.get("content") or "")
+        if role == "system":
+            tag = "系统提示（最终合并文本）"
+        elif idx == len(messages) - 1 and role == "user":
+            tag = "本次用户输入（含本次指令）"
+        elif role == "assistant":
+            tag = "历史回答"
+        else:
+            tag = "历史用户输入"
+        out.append({"index": idx + 1, "role": role, "label": tag, "chars": len(content), "content": content})
+    return out
+
+
+def _preview_agent_body(body: Dict[str, Any], db: Session, current_user: User) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """Build exactly the messages that the agent runtime is allowed to send."""
+    from app.services import ai_agent, ai_runtime
+    from app.api.v1 import ai_platform
+    from app.services import ai_experts
+
+    cfg = _get_config(db)
+    try:
+        provider = _pick_provider(db, body.get("providerId"))
+    except ai_provider_catalog.ProviderUnavailableError as exc:
+        raise _ChatInputError(str(exc), 4003)
+    if not provider:
+        raise _ChatInputError("还没有配置可用的服务商，请先到 AI 管理添加", 4002)
+    model = body.get("model") or provider.model or cfg.model
+    expert = None
+    expert_meta = None
+    expert_hash = ""
+    expert_id_input = body.get("expertId")
+    if expert_id_input not in (None, "", 0, "0"):
+        ai_platform.ensure_builtins(db)
+        ai_experts.ensure_builtin_experts(db)
+        try:
+            expert_pk = int(expert_id_input)
+        except (TypeError, ValueError):
+            raise _ChatInputError("专家不存在或不可用", 4004)
+        expert = db.get(AiExpert, expert_pk)
+        if expert is None or not expert.enabled:
+            raise _ChatInputError("专家不存在或不可用", 4004)
+        expert_meta = {"id": expert.id, "name": expert.name, "emoji": expert.emoji,
+                       "code": expert.code, "version": expert.version}
+        expert_hash = expert.source_hash or ""
+    skill = None
+    skill_id_input = body.get("skillId")
+    if skill_id_input not in (None, "", 0, "0"):
+        from app.models.ai import AiSkill
+
+        try:
+            skill_pk = int(skill_id_input)
+        except (TypeError, ValueError):
+            raise _ChatInputError("技能不存在或不可用", 4004)
+        skill = db.get(AiSkill, skill_pk)
+        visible_skill = skill is not None and (
+            bool(skill.builtin) or skill.owner_id == current_user.id or is_superuser(current_user, db)
+        )
+        if not visible_skill or not _expert_skill_usable(skill):
+            raise _ChatInputError("技能不存在或不可用", 4004)
+    elif expert is not None and expert.default_skill_code:
+        skill = _resolve_expert_skill(db, expert, current_user)
+        if skill is None:
+            raise _ChatInputError("技能不存在或不可用", 4004)
+    requested_conv_id = body.get("conversationId")
+    existing_conv = None
+    if requested_conv_id:
+        existing_conv = db.query(AiConversation).filter(
+            AiConversation.id == requested_conv_id, AiConversation.user_id == current_user.id
+        ).first()
+    messages = _prepare_messages(db, cfg, current_user, body, existing_conv)
+    if not messages or messages[-1].get("role") != "user":
+        raise _ChatInputError("对话内容不能为空", 4000)
+    messages = [m for m in messages if m.get("role") == "system" or
+                (isinstance(m.get("content"), str) and m["content"].strip())]
+    if not messages or messages[-1].get("role") != "user":
+        raise _ChatInputError("对话内容不能为空", 4000)
+    messages = ai_agent.append_agent_system_prompt(messages)
+    messages = ai_prompt_registry.append_personal_supplement(
+        messages, ai_prompt_registry.personal_extra(db, current_user)
+    )
+    skill_allowed = list(skill.allowed_tools or []) if skill is not None else None
+    skill_instructions = skill.instructions if skill is not None else None
+    skill_meta = ({"id": skill.id, "title": skill.title, "code": skill.code, "version": skill.version}
+                  if skill is not None else None)
+    extra_instructions = skill_instructions
+    if expert is not None:
+        parts = [str(expert.instructions or "").strip()]
+        if skill_instructions and str(skill_instructions).strip():
+            parts.append("【技能指令】\n" + str(skill_instructions).strip())
+        extra_instructions = "\n\n".join(p for p in parts if p) or None
+    prepared = ai_runtime._prepare_messages(messages, extra_instructions)
+    system_text, chat_messages = ai_runtime._split_messages(prepared)
+    final_messages: List[Dict[str, Any]] = []
+    if system_text:
+        final_messages.append({"role": "system", "content": system_text})
+    final_messages.extend(chat_messages)
+    if not final_messages or final_messages[-1].get("role") != "user":
+        raise _ChatInputError("对话内容不能为空", 4000)
+    payload = _build_payload(cfg, provider, final_messages, body.get("overrides"), True)
+    payload["model"] = model
+    snapshot = {
+        "schema": 1, "mode": "agent", "providerId": provider.id, "providerName": provider.name,
+        "model": model, "messages": final_messages, "params": _chat_params(payload),
+        "userContent": final_messages[-1]["content"],
+        "conversationId": existing_conv.id if existing_conv else None,
+        "skillAllowed": skill_allowed, "skillMeta": skill_meta, "expertMeta": expert_meta,
+        "expertHash": expert_hash,
+        "engine": ai_runtime.choose_agent_engine(provider),
+    }
+    base_names = ai_agent.agent_tool_names(db, current_user)
+    if snapshot["engine"] == ai_runtime.RUNTIME_ENGINE:
+        tool_names = ai_runtime._filter_runtime_tool_names(base_names, skill_allowed)
+    else:
+        tool_names = [n for n in base_names if skill_allowed is None or n in set(skill_allowed)]
+    from app.api.v1 import ai_tools
+    tool_meta = []
+    for name in tool_names:
+        info = ai_tools.TOOL_MAP.get(name) or {}
+        tool_meta.append({"name": name, "title": info.get("title") or name,
+                          "kind": info.get("kind") or "read",
+                          "needsApproval": name in ai_tools.WRITE_TOOL_NAMES})
+    view = {
+        "engine": snapshot["engine"], "providerId": provider.id, "providerName": provider.name,
+        "model": model, "messages": _preview_messages(final_messages),
+        "messageCount": len(final_messages),
+        "totalChars": sum(len(str(m.get("content") or "")) for m in final_messages),
+        "params": snapshot["params"],
+        "allowedToolNames": tool_names, "tools": tool_meta, "toolCount": len(tool_meta),
+        "limits": {"maxModelRounds": ai_runtime.RUNTIME_MAX_MODEL_ROUNDS,
+                   "maxToolCalls": ai_runtime.RUNTIME_MAX_TOOL_CALLS,
+                   "timeoutSeconds": ai_runtime.RUNTIME_TIMEOUT_SECONDS},
+        "expert": expert_meta, "skill": skill_meta,
+        "warnings": [],
+    }
+    if skill is None:
+        view["warnings"].append("未选择技能：将按当前账号已授权的 Agent 工具运行。")
+    if ai_prompt_registry.user_confirm_chat(db, current_user):
+        view["confirmRequired"] = True
+    return snapshot, view
+
+
+def _preview_chat_body(body: Dict[str, Any], db: Session, current_user: User) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    cfg = _get_config(db)
+    try:
+        provider = _pick_provider(db, body.get("providerId"))
+    except ai_provider_catalog.ProviderUnavailableError as exc:
+        raise _ChatInputError(str(exc), 4003)
+    if not provider:
+        raise _ChatInputError("还没有配置可用的服务商，请先到 AI 管理添加", 4002)
+    model = body.get("model") or provider.model or cfg.model
+    messages = _prepare_messages(db, cfg, current_user, body, None)
+    if not messages or messages[-1].get("role") != "user":
+        raise _ChatInputError("对话内容不能为空", 4000)
+    messages = ai_prompt_registry.append_personal_supplement(
+        messages, ai_prompt_registry.personal_extra(db, current_user)
+    )
+    conv = None
+    if body.get("conversationId"):
+        conv = db.query(AiConversation).filter(
+            AiConversation.id == body.get("conversationId"), AiConversation.user_id == current_user.id
+        ).first()
+    payload = _build_payload(cfg, provider, messages, body.get("overrides"), True)
+    payload["model"] = model
+    snapshot = {
+        "schema": 1, "mode": "chat", "providerId": provider.id, "providerName": provider.name,
+        "model": model, "messages": messages, "params": _chat_params(payload),
+        "userContent": messages[-1]["content"],
+        "conversationId": conv.id if conv else None, "engine": "chat",
+    }
+    view = {
+        "engine": "chat", "mode": "chat", "providerId": provider.id, "providerName": provider.name,
+        "model": model, "messages": _preview_messages(messages), "messageCount": len(messages),
+        "totalChars": sum(len(str(m.get("content") or "")) for m in messages),
+        "params": snapshot["params"],
+        "allowedToolNames": [], "tools": [], "toolCount": 0, "limits": {"timeoutSeconds": 180},
+        "warnings": ["普通对话模式未启用 Agent 工具。需要读取或调用工具时请使用 Agent 工具。"],
+    }
+    return snapshot, view
+
+
+async def _chat_stream_confirmed(snapshot: Dict[str, Any], db: Session, current_user: User):
+    from app.services import ai_agent
+
+    try:
+        provider = _pick_provider(db, snapshot.get("providerId"))
+    except ai_provider_catalog.ProviderUnavailableError as exc:
+        return fail_response(message=str(exc), code=4003)
+    if not provider:
+        return fail_response(message="还没有配置可用的服务商，请先到 AI 管理添加", code=4002)
+    model = str(snapshot.get("model") or provider.model or "")
+    messages = snapshot.get("messages") or []
+    content = str(snapshot.get("userContent") or "")
+    conv = _ensure_conversation(
+        db, current_user,
+        {"conversationId": snapshot.get("conversationId"), "content": content},
+        provider, model,
+    )
+    params = dict(snapshot.get("params") or {})
+    if snapshot.get("mode") == "agent":
+        return _agent_sse_response(
+            user_id=current_user.id, conv_id=conv.id, provider_snapshot=ai_agent.snapshot_provider(provider),
+            model=model, messages=messages, params=params, user_content=content,
+            provider_id=provider.id, provider_name=provider.name,
+            extra_instructions=None,
+            allowed_tool_names=snapshot.get("skillAllowed"),
+            skill_meta=snapshot.get("skillMeta"),
+            expert_meta=snapshot.get("expertMeta"), expert_hash=str(snapshot.get("expertHash") or ""),
+        )
+    return _chat_sse_response(
+        user_id=current_user.id, conv_id=conv.id, provider=provider,
+        provider_id=provider.id, provider_name=provider.name, model=model,
+        messages=messages, params=params, user_content=content,
+    )
+
+
+@router.post("/chat/preview", summary="预览本次将发送的完整提示词（不发送）", dependencies=[Depends(require_perm("ai.chat.view"))])
+def preview_chat(
+    body: Dict[str, Any],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    mode = str(body.get("mode") or "chat").strip().lower()
+    if mode not in ("chat", "agent"):
+        return fail_response(message="不支持的对话模式，仅支持 chat 或 agent", code=4000)
+    try:
+        snapshot, view = (_preview_agent_body(body, db, current_user) if mode == "agent"
+                          else _preview_chat_body(body, db, current_user))
+        return success_response(data=ai_prompt_preview.create_preview(db, current_user, mode, snapshot, view))
+    except _ChatInputError as exc:
+        return fail_response(message=exc.message, code=exc.code)
+
+
 async def _agent_chat_stream(
     body: Dict[str, Any],
     db: Session,
@@ -741,6 +1126,9 @@ async def _agent_chat_stream(
     if not messages or messages[-1].get("role") != "user":
         return fail_response(message="对话内容不能为空", code=4000)
     messages = ai_agent.append_agent_system_prompt(messages)
+    messages = ai_prompt_registry.append_personal_supplement(
+        messages, ai_prompt_registry.personal_extra(db, current_user)
+    )
 
     provider_snapshot = ai_agent.snapshot_provider(provider)
     provider_id = provider.id
@@ -818,12 +1206,86 @@ async def _agent_chat_stream(
     )
 
 
+async def _chat_nonstream_confirmed(
+    snapshot: Dict[str, Any], db: Session, current_user: User
+):
+    """非流式发送只能使用已确认的提示词快照，不再重新组装消息。"""
+    cfg = _get_config(db)
+    try:
+        provider = _pick_provider(db, snapshot.get("providerId"))
+    except ai_provider_catalog.ProviderUnavailableError as exc:
+        return fail_response(message=str(exc), code=4003)
+    if not provider:
+        return fail_response(message="还没有配置可用的服务商，请先到 AI 管理添加", code=4002)
+
+    model = str(snapshot.get("model") or provider.model or cfg.model)
+    messages = snapshot.get("messages") or []
+    content = str(snapshot.get("userContent") or "")
+    if not messages or messages[-1].get("role") != "user":
+        return fail_response(message="对话内容不能为空", code=4000)
+    conv = _ensure_conversation(
+        db,
+        current_user,
+        {"conversationId": snapshot.get("conversationId"), "content": content},
+        provider,
+        model,
+    )
+    payload = {**(snapshot.get("params") or {}), "model": model, "messages": messages, "stream": False}
+    started = time.time()
+    try:
+        reply, usage = await _upstream_chat(provider, payload)
+    except Exception as exc:  # noqa: BLE001
+        latency = int((time.time() - started) * 1000)
+        _record_usage(db, current_user, provider, model, {}, latency, status="error", error_msg=str(exc))
+        return fail_response(message=f"AI 调用失败: {exc}", code=5002)
+
+    latency = int((time.time() - started) * 1000)
+    db.add(AiMessage(conversation_id=conv.id, user_id=current_user.id, role="user", content=content))
+    db.add(
+        AiMessage(
+            conversation_id=conv.id,
+            user_id=current_user.id,
+            role="assistant",
+            content=reply,
+            tokens=int(usage.get("completion_tokens") or 0),
+            latency_ms=latency,
+        )
+    )
+    conv.message_count = (conv.message_count or 0) + 2
+    conv.model = model
+    conv.provider_id = provider.id
+    db.commit()
+    _record_usage(db, current_user, provider, model, usage, latency)
+    return success_response(
+        data={
+            "conversationId": conv.id,
+            "content": reply,
+            "model": model,
+            "latencyMs": latency,
+            "usage": usage,
+            "providerName": provider.name,
+        },
+        message="ok",
+    )
+
+
 @router.post("/chat", summary="AI 对话（非流式）", dependencies=[Depends(require_perm("ai.chat.view"))])
 async def chat(
     body: Dict[str, Any],
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    preview_id = str(body.get("previewId") or "").strip()
+    preview_digest = str(body.get("previewHash") or "").strip()
+    if preview_id or preview_digest:
+        try:
+            snapshot = ai_prompt_preview.consume_preview(db, current_user, preview_id, preview_digest, "chat")
+        except ai_prompt_preview.PreviewError as exc:
+            return fail_response(message=exc.message, code=exc.code)
+        return await _chat_nonstream_confirmed(snapshot, db, current_user)
+    if ai_prompt_registry.user_confirm_chat(db, current_user):
+        return fail_response(message="请先查看并确认本次将发送的提示词后再发送", code=4020)
+
     cfg = _get_config(db)
     try:
         provider = _pick_provider(db, body.get("providerId"))
@@ -836,6 +1298,9 @@ async def chat(
     messages = _prepare_messages(db, cfg, current_user, body, None)
     if not messages or messages[-1]["role"] != "user":
         return fail_response(message="对话内容不能为空", code=4000)
+    messages = ai_prompt_registry.append_personal_supplement(
+        messages, ai_prompt_registry.personal_extra(db, current_user)
+    )
 
     conv = _ensure_conversation(db, current_user, body, provider, model)
 
@@ -909,6 +1374,16 @@ async def chat_stream(
     mode = str(body.get("mode") or "chat").strip().lower()
     if mode not in ("chat", "agent"):
         return fail_response(message="不支持的对话模式，仅支持 chat 或 agent", code=4000)
+    preview_id = str(body.get("previewId") or "").strip()
+    preview_digest = str(body.get("previewHash") or "").strip()
+    if preview_id or preview_digest:
+        try:
+            snapshot = ai_prompt_preview.consume_preview(db, current_user, preview_id, preview_digest, mode)
+        except ai_prompt_preview.PreviewError as exc:
+            return fail_response(message=exc.message, code=exc.code)
+        return await _chat_stream_confirmed(snapshot, db, current_user)
+    if ai_prompt_registry.user_confirm_chat(db, current_user):
+        return fail_response(message="请先查看并确认本次将发送的提示词后再发送", code=4020)
     if mode == "agent":
         return await _agent_chat_stream(body, db, current_user)
 
@@ -924,6 +1399,9 @@ async def chat_stream(
     messages = _prepare_messages(db, cfg, current_user, body, None)
     if not messages or messages[-1]["role"] != "user":
         return fail_response(message="对话内容不能为空", code=4000)
+    messages = ai_prompt_registry.append_personal_supplement(
+        messages, ai_prompt_registry.personal_extra(db, current_user)
+    )
 
     conv = _ensure_conversation(db, current_user, body, provider, model)
     payload = _build_payload(cfg, provider, messages, body.get("overrides"), True)

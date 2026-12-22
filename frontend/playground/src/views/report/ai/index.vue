@@ -9,6 +9,9 @@ import { message } from 'ant-design-vue';
 import { MdPreview } from 'md-editor-v3';
 import 'md-editor-v3/lib/style.css';
 
+import type { AiChatPreview } from '#/api/ai/prompt';
+import PromptPreviewDialog from '#/components/ai-prompt-preview/PromptPreviewDialog.vue';
+import { isPreviewExpired, previewSecondsLeft } from '#/components/ai-prompt-preview/prompt-preview';
 import ModelPicker from '#/components/model-picker/index.vue';
 import { useAvailableModels } from '#/components/model-picker/use-available-models';
 import { requestClient } from '#/api/request';
@@ -61,12 +64,7 @@ const taskStatus = ref('');
 const format = ref<'docx' | 'md' | 'pdf' | 'pptx'>('md');
 const advOpen = ref(false);
 const advSummary = computed(() => {
-  const who =
-    engine.value === 'octop'
-      ? octopModel.value || '专家默认'
-      : model.value
-        ? String(model.value)
-        : '默认模型';
+  const who = octopModel.value || '专家默认';
   return extra.value ? `${who} · 有补充要求` : who;
 });
 const think = ref(false); // 深度思考（推理模型会先思考，慢）
@@ -694,7 +692,8 @@ async function openHistory(it: any) {
   pptPreview.value = null;
   pptPreparing.value = false;
   pptConfirming.value = false;
-  dataOpen.value = false;
+  pptPreviewDialogOpen.value = false;
+  pptPreviewError.value = '';
   // octop 专家任务
   if (it?.kind === 'octop' || it?.octopTaskId) {
     const tid = it?.octopTaskId || it?.taskId || '';
@@ -846,108 +845,15 @@ async function generate() {
   rightTab.value = 'steps';
   pptOpen.value = false;
 
-  // ① octop 专家（可选）：先展示完整提示词预览，用户确认后才创建任务
-  if (engine.value === 'octop') {
-    octopKind.value = format.value === 'pptx' ? 'ppt' : 'report';
-    if (!pptExperts.value.length) void loadPptOptions();
-    if (format.value === 'pptx') {
-      await preparePptPreview();
-      return;
-    }
-    await prepareReportPreview();
-    return;
-  }
-
-  loading.value = true;
-  steps.value = [];
-  result.value = null;
-  pptOut.value = null;
-  taskStatus.value = 'running';
-
-  // ② 本地模型 + PPT（模板可空 → 内置版式）
+  // 报告与 PPT 统一走 octop runtime：先生成冻结预览，用户确认后才创建任务。
+  // 不再保留默认本地模型直接 taskStart / genStart 的绕过分支。
+  octopKind.value = format.value === 'pptx' ? 'ppt' : 'report';
+  if (!pptExperts.value.length) await loadPptOptions();
   if (format.value === 'pptx') {
-    try {
-      const r: any = await pptApi.genStart({
-        title: `${typeLabel.value} ${end.value}`,
-        templateId: pptTemplateId.value || undefined,
-        datasets: dsSel.value,
-        start: start.value,
-        end: end.value,
-        extra: extra.value,
-        providerId: providerId.value || undefined,
-        model: model.value || undefined,
-      });
-      await pollTask(
-        r.id,
-        steps,
-        (d) => {
-          result.value = {
-            type: type.value,
-            period: d.period,
-            markdown: d.content,
-            aiUsed: d.aiUsed,
-            digest: d.digest || d.brief || {},
-          };
-          pptOut.value = d.output || null;
-          rightTab.value = 'result';
-          message.success(`PPT 已生成${d.output?.pageCount ? `（${d.output.pageCount} 页）` : ''}`);
-        },
-        (m) => message.error(m),
-      );
-    } catch (e: any) {
-      message.error(e?.response?.data?.message || '生成失败');
-    } finally {
-      loading.value = false;
-    }
+    await preparePptPreview();
     return;
   }
-
-  // ③ 本地模型 + 文字报告
-  try {
-    const r: any = await reportApi.taskStart({
-      mode: 'report',
-      type: type.value,
-      start: start.value,
-      end: end.value,
-      extra: extra.value,
-      providerId: providerId.value || undefined,
-      model: model.value || undefined,
-      format: format.value,
-      think: think.value ? 1 : 0,
-    });
-    await pollTask(
-      r.id,
-      steps,
-      (d) => {
-        result.value = {
-          type: type.value,
-          period: d.period,
-          markdown: d.content,
-          aiUsed: d.aiUsed,
-          digest: d.digest || d.brief || {},
-          format: d.format || format.value,
-          downloadUrl: d.output?.downloadUrl || '',
-          fileName: d.output?.fileName || '',
-        };
-        editMd.value = d.content || '';
-        previewFmt.value = (d.format || format.value) as any;
-        rightTab.value = 'result';
-        message.success(d.aiUsed ? 'AI 已生成' : 'AI 不可用，已用数据模板生成');
-        if (format.value !== 'md') {
-          if (d.output?.downloadUrl) {
-            void downloadReportFile(d);
-          } else {
-            message.warning('文件生成失败，可在下方重新导出');
-          }
-        }
-      },
-      (m) => message.error(m),
-    );
-  } catch (e: any) {
-    message.error(e?.response?.data?.message || '生成失败');
-  } finally {
-    loading.value = false;
-  }
+  await prepareReportPreview();
 }
 
 /** 打开打印窗口：A4 样式，直接"另存为 PDF" */
@@ -1040,10 +946,9 @@ async function copyMd() {
 // ── 用模板生成 PPT（在 AI 报告页内执行，过程/结果都在右栏）────────────────
 const route = useRoute();
 const pptOpen = ref(false);
-const engine = ref<'local' | 'octop'>('local');
 const octopKind = ref<'ppt' | 'report'>('ppt');
 const pptDatasets = ref<string[]>(['daily_by_project', 'daily_by_month', 'ledger', 'plan', 'issue', 'daily_by_type', 'study']);
-const pptExpert = ref('drcnet-report');
+const pptExpert = ref('');
 const octopModel = ref('');
 const octopModels = ref<any[]>([]);
 async function loadOctopModels() {
@@ -1095,26 +1000,76 @@ const pptPrompt = ref('');
 // 两阶段：预览只展示服务端组装的最终内容，确认后才创建/启动任务
 const promptOpen = ref(true);
 const pptPreview = ref<OctopPromptPreview | null>(null);
+const pptPreviewDialogOpen = ref(false);
+const pptPreviewError = ref('');
 const pptPreparing = ref(false);
 const pptConfirming = ref(false);
-const dataOpen = ref(false);
 const octopBusy = computed(() => pptPreparing.value || pptConfirming.value || pptRunning.value);
-const pptPreviewExpertName = computed(() => {
-  const p = pptPreview.value;
-  if (!p) return '';
-  return pptExperts.value.find((e: any) => e.id === p.expertId)?.name || p.expertId;
-});
-const pptPreviewFormatLabel = computed(() => {
-  const p = pptPreview.value;
-  if (!p) return '';
-  return p.kind === 'ppt' ? 'PPTX' : String(p.format || '').toUpperCase();
-});
 function fmtPreviewTime(sec?: number) {
   if (!sec) return '';
   const d = new Date(sec * 1000);
   const pad = (n: number) => String(n).padStart(2, '0');
   return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
 }
+
+// 报告 / PPT 预览映射为聊天共用的 AiChatPreview，以便复用同一个确认对话框。
+// manifest 是服务端冻结的完整内容：分层消息、工具、排除项、限制和告警。
+const reportPreviewForDialog = computed<AiChatPreview | null>(() => {
+  const p = pptPreview.value;
+  const m = p?.manifest;
+  if (!p || !m) return null;
+  const messages = m.messages ?? p.messages ?? [];
+  const tools = m.tools ?? p.tools ?? [];
+  const allowedToolNames = m.allowedToolNames ?? p.allowedToolNames ?? [];
+  const warnings = m.warnings ?? p.warnings ?? [];
+  const provider = p.providerName || m.providerName || octopModels.value.find((x: any) => x.ref === p.model)?.provider || '';
+  const modelName = p.resolvedModel || m.resolvedModel || p.model || '';
+  const expertName = pptExperts.value.find((e: any) => e.id === p.expertId)?.name || p.expertId;
+  return {
+    previewId: p.previewId,
+    previewHash: p.previewHash,
+    mode: m.mode || p.mode || p.kind,
+    engine: m.engine || p.engine || 'octop-harness',
+    // 服务端解析出的服务商/模型是权威值；没有时再回退旧模型列表。
+    providerName: provider || '—',
+    model: modelName,
+    messages,
+    messageCount: m.messageCount ?? p.messageCount ?? messages.length,
+    totalChars: m.totalChars ?? p.totalChars ?? messages.reduce((n, item) => n + (item.chars || 0), 0),
+    params: m.params ?? p.params ?? {},
+    allowedToolNames,
+    tools,
+    toolCount: m.toolCount ?? p.toolCount ?? tools.length,
+    excludedTools: m.excludedTools ?? p.excludedTools ?? [],
+    limits: m.limits ?? p.limits ?? {},
+    warnings,
+    expert: p.expertId ? { name: expertName, code: p.expertId } : null,
+    createdAt: fmtPreviewTime(p.createdAt),
+    expiresAt: fmtPreviewTime(p.expiresAt),
+    expiresAtEpoch: p.expiresAt,
+    ttlSeconds: p.ttlSeconds,
+    confirmRequired: true,
+  };
+});
+const pptPreviewNow = ref(Date.now());
+let pptPreviewTimer: any = null;
+const reportPreviewExpired = computed(() => isPreviewExpired(reportPreviewForDialog.value, pptPreviewNow.value));
+const reportPreviewSecondsLeft = computed(() => previewSecondsLeft(reportPreviewForDialog.value, pptPreviewNow.value));
+watch(
+  () => !!pptPreview.value,
+  (hasPreview) => {
+    if (pptPreviewTimer) {
+      clearInterval(pptPreviewTimer);
+      pptPreviewTimer = null;
+    }
+    if (hasPreview) {
+      pptPreviewNow.value = Date.now();
+      pptPreviewTimer = setInterval(() => {
+        pptPreviewNow.value = Date.now();
+      }, 1000);
+    }
+  },
+);
 const pptTaskId = ref('');
 const pptDocId = ref<number | null>(null);
 const pptPages = ref<string[]>([]);
@@ -1159,7 +1114,7 @@ async function loadPptOptions(force = false) {
       if (pref) pptExpert.value = pref.id;
     }
     if (!pptExperts.value.some((e: any) => e.id === pptExpert.value)) {
-      pptExpert.value = pptExperts.value[0]?.id || 'drcnet-report';
+      pptExpert.value = pptExperts.value[0]?.id || '';
     }
   } catch {
     /* 忽略 */
@@ -1168,7 +1123,6 @@ async function loadPptOptions(force = false) {
 
 function openPptMode(templateId?: number | string | null) {
   format.value = 'pptx';
-  engine.value = 'octop';
   if (templateId != null) pptTemplateId.value = Number(templateId);
   rightTab.value = 'steps';
   if (!pptTemplates.value.length) void loadPptOptions();
@@ -1276,6 +1230,7 @@ async function resetOctopPreviewState(kind: 'ppt' | 'report') {
   pptPreparing.value = true;
   pptOpen.value = false;
   pptPreview.value = null;
+  pptPreviewError.value = '';
   pptPrompt.value = '';
   pptSteps.value = [];
   pptTaskId.value = '';
@@ -1286,7 +1241,6 @@ async function resetOctopPreviewState(kind: 'ppt' | 'report') {
   pptErrorText.value = '';
   pptQc.value = [];
   promptOpen.value = true;
-  dataOpen.value = false;
   pptTickCount = 0;
   if (pptTimer) clearInterval(pptTimer);
   pptTimer = null;
@@ -1294,17 +1248,31 @@ async function resetOctopPreviewState(kind: 'ppt' | 'report') {
   activeMode.value = 'report';
 }
 
+/** 预览失败或确认失败时的可操作错误：重新查看会生成新的预览指纹。 */
+function octopPreviewError(e: any, fallback: string) {
+  return e?.response?.data?.message || e?.message || fallback;
+}
+
 async function requestOctopPreview(kind: 'ppt' | 'report', payload: Record<string, any>) {
+  // octopBusy 包含 preparing/confirming/running：生成或确认过程中不重复请求。
   if (octopBusy.value) return;
   resetOctopPreviewState(kind);
+  // 先打开共用确认对话框显示 loading；请求失败时保留重试入口，绝不直接创建任务。
+  pptPreviewDialogOpen.value = true;
+  void loadOctopModels();
   try {
     const p = await pptApi.octopPrepare({ kind, ...payload });
-    if (!p?.previewId || !p?.prompt) throw new Error('提示词预览生成失败，请重试');
+    // 报告/PPT 必须拿到服务端冻结的 manifest 与 previewHash；缺一不可确认。
+    if (!p?.previewId || !p?.previewHash || !p?.manifest?.messages) {
+      throw new Error('提示词预览响应不完整，请重新查看');
+    }
     pptPreview.value = p;
-    pptPrompt.value = String(p.prompt);
+    pptPrompt.value = String(p.prompt || '');
     promptOpen.value = true;
   } catch (e: any) {
-    message.error(e?.response?.data?.message || e?.message || '生成提示词预览失败');
+    const msg = octopPreviewError(e, '生成提示词预览失败，请重试');
+    pptPreviewError.value = msg;
+    message.error(msg);
   } finally {
     pptPreparing.value = false;
   }
@@ -1338,18 +1306,42 @@ async function preparePptPreview() {
   });
 }
 
+/** 只按当前配置重新生成预览；新 previewId/previewHash 替代旧确认，旧指纹不可发送。 */
+async function retryOctopPreview() {
+  if (octopBusy.value) return;
+  if (octopKind.value === 'ppt') await preparePptPreview();
+  else await prepareReportPreview();
+}
+
+async function handlePptPreviewTextEdit(text: string) {
+  if (octopBusy.value || pptConfirming.value) return;
+  extra.value = text;
+  await retryOctopPreview();
+}
+
 async function confirmOctopPreview() {
   const p = pptPreview.value;
   if (!p || pptConfirming.value || pptPreparing.value || pptRunning.value) return;
+  if (!p.previewHash || !p.manifest?.messages) {
+    pptPreviewError.value = '提示词预览不完整，请重新查看并确认';
+    return;
+  }
+  if (reportPreviewExpired.value) {
+    pptPreviewError.value = '本次提示词预览已过期，请重新查看并确认';
+    return;
+  }
   const kind = p.kind;
+  pptPreviewError.value = '';
   pptConfirming.value = true;
   try {
-    const r: any = await pptApi.octopConfirm(p.previewId);
+    // 确认一次性消费预览：previewId 与 previewHash 必须成对提交，不再使用裸 previewId。
+    const r: any = await pptApi.octopConfirm({ previewId: p.previewId, previewHash: p.previewHash });
     const tid = r?.taskId || r?.id || r?.data?.taskId || r?.data?.id;
-    if (!tid) throw new Error('任务创建失败');
+    if (!tid) throw new Error('任务创建失败，请重新查看并确认');
     octopKind.value = kind;
     pptPrompt.value = String(p.prompt || '');
     pptPreview.value = null;
+    pptPreviewDialogOpen.value = false;
     pptTaskId.value = String(tid);
     pptStartAt.value = Math.floor(Date.now() / 1000);
     pptRunning.value = true;
@@ -1363,7 +1355,6 @@ async function confirmOctopPreview() {
     pptOpen.value = true;
     rightTab.value = 'steps';
     promptOpen.value = true;
-    dataOpen.value = false;
     pptTickCount = 0;
     if (kind === 'ppt') {
       localStorage.setItem('sc_ppt_task', String(tid));
@@ -1373,7 +1364,10 @@ async function confirmOctopPreview() {
     pptTimer = setInterval(pollPpt, 2000);
     void pollPpt();
   } catch (e: any) {
-    message.error(e?.response?.data?.message || e?.message || '发送给专家失败，请重试');
+    // 确认失败时保留对话框和已展示的冻结快照；错误分支会提供“重新查看”入口。
+    const msg = octopPreviewError(e, '发送给专家失败，请重新查看并确认');
+    pptPreviewError.value = msg;
+    message.error(msg);
   } finally {
     pptConfirming.value = false;
   }
@@ -1381,11 +1375,22 @@ async function confirmOctopPreview() {
 
 function cancelOctopPreview() {
   if (pptConfirming.value || pptRunning.value) return;
+  pptPreviewDialogOpen.value = false;
   pptPreview.value = null;
+  pptPreviewError.value = '';
   pptPrompt.value = '';
-  dataOpen.value = false;
   promptOpen.value = true;
   message.info('已取消，未发送给专家');
+}
+
+/** v-model 关闭对话框：取消未发送；确认中忽略关闭，避免误以为已取消。 */
+function handlePptPreviewVisibility(open: boolean) {
+  if (open) {
+    pptPreviewDialogOpen.value = true;
+    return;
+  }
+  if (pptConfirming.value || pptRunning.value) return;
+  cancelOctopPreview();
 }
 
 function downloadPpt() {
@@ -1396,11 +1401,19 @@ function downloadPpt() {
 
 onBeforeUnmount(() => {
   if (pptTimer) clearInterval(pptTimer);
+  if (pptPreviewTimer) {
+    clearInterval(pptPreviewTimer);
+    pptPreviewTimer = null;
+  }
 });
 
 onMounted(async () => {
   applyTypeRange(type.value);
   void loadPptMeta();
+  // 拉取模型列表用于确认弹窗展示服务商名称；不阻塞首屏。
+  void loadOctopModels();
+  // 首屏就加载可用专家，避免首次打开时显示已下线的旧默认值。
+  void loadPptOptions();
   const tpl = route.query.pptTemplate;
   if (tpl) {
     void loadPptOptions();
@@ -1563,31 +1576,12 @@ onMounted(async () => {
           <el-input v-model="pptAuthor" size="small" placeholder="如：刘世豪 · 前端开发" />
         </div>
 
-        <!-- 生成方式（引擎）：默认本地模型，可选 octop 专家（非必填） -->
+        <!-- 报告 / PPT 统一走 octop 专家：不再提供本地模型直接生成入口 -->
         <div class="mb-1 mt-4 flex items-center justify-between">
           <span class="text-[11px] font-medium text-gray-400">生成方式</span>
-          <span class="text-[10px] text-gray-400">不选专家 = 本地模型</span>
-        </div>
-        <div class="grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1 dark:bg-gray-800">
-          <button
-            type="button"
-            class="rounded-lg px-1 py-2 text-xs transition"
-            :class="engine === 'local' ? 'bg-white font-medium text-primary shadow-sm dark:bg-gray-700 dark:text-blue-300' : 'text-gray-500 hover:text-gray-700 dark:text-gray-400'"
-            @click="engine = 'local'"
-          >
-            ⚡ 本地模型
-          </button>
-          <button
-            type="button"
-            class="rounded-lg px-1 py-2 text-xs transition"
-            :class="engine === 'octop' ? 'bg-white font-medium text-emerald-600 shadow-sm dark:bg-gray-700 dark:text-emerald-300' : 'text-gray-500 hover:text-gray-700 dark:text-gray-400'"
-            @click="engine = 'octop'; !pptExperts.length && loadPptOptions(true); loadOctopModels()"
-          >
-            🤖 octop 专家
-          </button>
+          <span class="text-[10px] text-gray-400">octop 专家 · 发送前先确认</span>
         </div>
         <div
-          v-if="engine === 'octop'"
           class="mt-2 space-y-2 rounded-lg border border-emerald-200 bg-emerald-50/40 p-2 dark:border-emerald-800 dark:bg-emerald-900/10"
         >
           <div class="flex items-center gap-1 text-[11px] font-medium text-gray-400">
@@ -1617,7 +1611,7 @@ onMounted(async () => {
             </el-option>
           </el-select>
           <div class="text-[10px] leading-4 text-gray-400">
-            由 octop 专家基于真实工作数据撰写：文字报告约 1-3 分钟，PPT 约 8-15 分钟
+            octop 专家基于真实工作数据撰写。点击「生成报告」后先查看完整提示词预览，确认后才会发送；取消不会发送。文字报告约 1-3 分钟，PPT 约 8-15 分钟。
           </div>
         </div>
 
@@ -1636,37 +1630,26 @@ onMounted(async () => {
             </span>
           </button>
           <div v-show="advOpen" class="border-t px-2 pb-2 dark:border-gray-700">
-            <template v-if="engine !== 'octop'">
-            <label class="mb-1 mt-2 block text-xs text-gray-500">模型（谁写）</label>
-            <ModelPicker v-model:provider-id="providerId" v-model:model="model" placeholder="不选就用服务端默认模型" />
+            <label class="mb-1 mt-2 block text-xs text-gray-500">模型（专家用哪个模型）</label>
+            <el-select
+              v-model="octopModel"
+              size="small"
+              clearable
+              filterable
+              placeholder="不选 = 用专家默认模型"
+              class="w-full"
+              @visible-change="(v: boolean) => v && loadOctopModels()"
+            >
+              <el-option
+                v-for="m in octopModels"
+                :key="m.ref"
+                :label="`${m.label} · ${m.provider}`"
+                :value="m.ref"
+              />
+            </el-select>
             <div class="mt-1 text-[11px] text-gray-400">
-              当前：{{ modelLabel }}
-              <span v-if="usingDefault" class="ml-1 text-emerald-500">（跟随默认，默认模型由服务端配置决定）</span>
-              <el-button v-if="model" size="small" link type="primary" class="ml-1" @click="useDefaultModel">改回默认</el-button>
+              当前：{{ octopModel || '专家默认（由 expert 自身配置决定）' }}
             </div>
-            </template>
-            <template v-else>
-              <label class="mb-1 mt-2 block text-xs text-gray-500">模型（专家用哪个模型）</label>
-              <el-select
-                v-model="octopModel"
-                size="small"
-                clearable
-                filterable
-                placeholder="不选 = 用专家默认模型"
-                class="w-full"
-                @visible-change="(v: boolean) => v && loadOctopModels()"
-              >
-                <el-option
-                  v-for="m in octopModels"
-                  :key="m.ref"
-                  :label="`${m.label} · ${m.provider}`"
-                  :value="m.ref"
-                />
-              </el-select>
-              <div class="mt-1 text-[11px] text-gray-400">
-                当前：{{ octopModel || '专家默认（由 expert 自身配置决定）' }}
-              </div>
-            </template>
 
             <label class="mb-1 mt-3 block text-xs text-gray-500">补充要求（可选）</label>
             <textarea
@@ -1678,21 +1661,6 @@ onMounted(async () => {
           </div>
         </div>
         </div>
-
-        <button v-if="engine !== 'octop'" type="button" class="mt-4 mb-5 flex w-full items-center gap-2 text-left" @click="think = !think">
-          <span
-            class="relative h-4 w-8 shrink-0 rounded-full transition-colors"
-            :class="think ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'"
-          >
-            <span
-              class="absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all"
-              :class="think ? 'left-[18px]' : 'left-0.5'"
-            ></span>
-          </span>
-          <span class="text-[11px]" :class="think ? 'text-primary' : 'text-gray-500'">
-            深度思考 <span class="text-gray-400">（较慢，会展示模型思考过程）</span>
-          </span>
-        </button>
 
         <button
           class="mt-4 flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm shadow-blue-600/20 transition hover:from-blue-700 hover:to-indigo-700 disabled:opacity-60"
@@ -1712,6 +1680,32 @@ onMounted(async () => {
           <span v-if="weeklyLoading" class="animate-pulse">生成中…</span>
           <span v-else>企微周报</span>
         </button>
+
+
+        <details class="mt-2 rounded-lg border p-2 text-xs dark:border-gray-700">
+          <summary class="cursor-pointer select-none text-[11px] text-gray-500">企微周报模型设置（可选，仅影响企微周报）</summary>
+          <label class="mb-1 mt-2 block text-xs text-gray-500">模型（仅企微周报）</label>
+          <ModelPicker v-model:provider-id="providerId" v-model:model="model" placeholder="不选就用服务端默认模型" />
+          <div class="mt-1 text-[11px] text-gray-400">
+            当前：{{ modelLabel }}
+            <span v-if="usingDefault" class="ml-1 text-emerald-500">（跟随默认，默认模型由服务端配置决定）</span>
+            <el-button v-if="model" size="small" link type="primary" class="ml-1" @click="useDefaultModel">改回默认</el-button>
+          </div>
+          <button type="button" class="mt-3 flex w-full items-center gap-2 text-left" @click="think = !think">
+            <span
+              class="relative h-4 w-8 shrink-0 rounded-full transition-colors"
+              :class="think ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'"
+            >
+              <span
+                class="absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all"
+                :class="think ? 'left-[18px]' : 'left-0.5'"
+              ></span>
+            </span>
+            <span class="text-[11px]" :class="think ? 'text-primary' : 'text-gray-500'">
+              深度思考 <span class="text-gray-400">（仅企微周报，较慢）</span>
+            </span>
+          </button>
+        </details>
 
         <div class="mt-3 rounded-lg border p-2 dark:border-gray-700">
           <div class="mb-2 text-xs font-medium text-gray-500">导出（可选模板）</div>
@@ -1857,58 +1851,6 @@ onMounted(async () => {
             <span v-if="pptRunning && pptPhaseText" class="truncate text-[11px] text-gray-400">· {{ pptPhaseText }}</span>
             <div class="ml-auto text-[11px] text-gray-400">
               {{ pptTaskId ? '任务 ' + pptTaskId : pptPreview ? '尚未发送' : '尚未开始' }}
-            </div>
-          </div>
-+          <!-- 两阶段确认：只展示服务端 prepare 生成的内容，尚未发送给专家 -->
-          <div v-if="pptPreview" class="space-y-2 border-b px-3 py-2 dark:border-gray-700">
-            <div class="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] leading-5 text-amber-800 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
-              尚未发送给专家，尚未开始计时。请核对下方完整提示词与数据摘要；点击「确认并发送给专家」后才会真正发送并创建任务。
-            </div>
-            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-gray-500 dark:text-gray-400">
-              <span>专家：<b class="font-medium text-gray-700 dark:text-gray-200">{{ pptPreviewExpertName }}</b></span>
-              <span v-if="pptPreview.model">模型：{{ pptPreview.model }}</span>
-              <span>格式：{{ pptPreviewFormatLabel }}</span>
-              <span>字数：{{ pptPreview.promptChars ?? pptPrompt.length }}</span>
-              <span>生成于：{{ fmtPreviewTime(pptPreview.createdAt) }}</span>
-              <span>预览有效至：{{ fmtPreviewTime(pptPreview.expiresAt) }}</span>
-            </div>
-            <div v-if="pptPreview.attachments?.length" class="space-y-1">
-              <div class="text-[11px] font-medium text-gray-500 dark:text-gray-400">将一并发送的工作数据 / 附件</div>
-              <div v-for="att in pptPreview.attachments" :key="att.type + att.name" class="flex flex-wrap items-center gap-1.5 text-[11px] leading-5">
-                <span class="rounded px-1 text-[10px]" :class="att.type === 'template' ? 'bg-violet-50 text-violet-700 dark:bg-violet-900/30 dark:text-violet-300' : 'bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300'">{{ att.type === 'template' ? '模板' : '数据' }}</span>
-                <span class="font-medium text-gray-700 dark:text-gray-200">{{ att.label || att.name }}</span>
-                <span v-if="att.chars" class="text-gray-400">{{ att.chars }} 字</span>
-                <span v-if="att.note" class="w-full text-[10px] text-gray-400">{{ att.note }}</span>
-              </div>
-            </div>
-            <div v-if="pptPreview.dataDigest" class="rounded-lg bg-gray-50 p-2 dark:bg-gray-800">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="text-[11px] font-medium text-gray-600 dark:text-gray-300">工作数据摘要（将写入 inbox/data.md）</span>
-                <span class="text-[11px] text-gray-400">{{ pptPreview.dataDigestChars }} 字</span>
-                <button class="ml-auto text-[11px] text-primary hover:underline" @click="dataOpen = !dataOpen">
-                  {{ dataOpen ? '收起数据摘要' : '展开数据摘要' }}
-                </button>
-              </div>
-              <pre v-if="dataOpen" class="mt-1 max-h-[420px] overflow-auto whitespace-pre-wrap break-words rounded bg-white p-2 text-[11px] leading-5 text-gray-600 dark:bg-gray-900 dark:text-gray-300">{{ pptPreview.dataDigest }}</pre>
-            </div>
-            <div class="flex flex-wrap items-center gap-2 rounded-lg border border-blue-200 bg-blue-50/60 px-2.5 py-2 dark:border-blue-900 dark:bg-blue-950/20">
-              <button
-                type="button"
-                class="rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-medium text-white transition hover:bg-blue-700 disabled:opacity-60"
-                :disabled="pptConfirming || pptPreparing"
-                @click="confirmOctopPreview"
-              >
-                {{ pptConfirming ? '发送中…' : '确认并发送给专家' }}
-              </button>
-              <button
-                type="button"
-                class="rounded-lg border border-gray-300 px-3 py-1.5 text-[11px] text-gray-600 transition hover:bg-white disabled:opacity-60 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-800"
-                :disabled="pptConfirming || pptPreparing"
-                @click="cancelOctopPreview"
-              >
-                返回修改 / 取消
-              </button>
-              <span class="text-[10px] text-gray-500 dark:text-gray-400">取消不会发送给专家；返回修改后请重新点「生成报告」。</span>
             </div>
           </div>
           <div v-if="pptPrompt" class="border-b px-3 py-2 dark:border-gray-700">
@@ -2249,6 +2191,23 @@ onMounted(async () => {
         </div>
       </div>
     </div>
+
+  <PromptPreviewDialog
+    :model-value="pptPreviewDialogOpen"
+    :preview="reportPreviewForDialog"
+    :loading="pptPreparing"
+    :confirming="pptConfirming"
+    :error="pptPreviewError"
+    :expired="reportPreviewExpired"
+    :seconds-left="reportPreviewSecondsLeft"
+    edit-label="本次附加要求（可选）"
+    edit-allow-empty
+    :edit-value="extra"
+    @update:model-value="handlePptPreviewVisibility"
+    @confirm="confirmOctopPreview"
+    @retry="retryOctopPreview"
+    @repreview="handlePptPreviewTextEdit"
+  />
   </div>
 
 </template>

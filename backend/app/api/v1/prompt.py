@@ -46,7 +46,9 @@ def _defaults() -> Dict[str, str]:
 
 
 def get_prompt_text(db: Optional[Session], key: str) -> str:
-    """取提示词：优先数据库覆盖，其次内置默认。"""
+    """取当前生效提示词：统一走提示词注册表（DB 覆盖优先，否则内置默认）。"""
+    from app.services import ai_prompt_registry as reg
+
     defaults = _defaults()
     own = None
     if db is None:
@@ -58,19 +60,10 @@ def get_prompt_text(db: Optional[Session], key: str) -> str:
         except Exception:
             db = None
     try:
-        if db is not None:
-            try:
-                row = db.query(_model()).filter(_model().key == key).first()
-                if row and (row.content or "").strip():
-                    return row.content
-            except Exception as exc:  # noqa: BLE001
-                # 读提示词失败不能让整条报告链路挂掉，但必须留痕 + 回滚事务，
-                # 否则 SQLAlchemy 会话进入 PendingRollbackError，后续写库全 500。
-                logger.warning("读取提示词 %s 失败，回退内置默认：%s", key, exc, exc_info=True)
-                try:
-                    db.rollback()
-                except Exception:  # noqa: BLE001
-                    pass
+        if key in reg.SPEC_BY_KEY:
+            return reg.effective_content(db, key)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取提示词 %s 失败，回退内置默认：%s", key, exc, exc_info=True)
     finally:
         if own is not None:
             own.close()
@@ -117,22 +110,15 @@ def save_prompt(
         require_perm("report.prompt.update")
     ),
 ):
-    defaults = _defaults()
-    if key not in defaults:
+    from app.services import ai_prompt_registry as reg
+
+    if key not in _defaults():
         return fail_response("提示词不存在", 4004)
-    content = (body.get("content") or "").strip()
-    if not content:
-        return fail_response("内容不能为空", 4004)
-    Model = _model()
-    row = db.query(Model).filter(Model.key == key).first()
-    if row:
-        row.content = content
-        row.update_time = datetime.now()
-    else:
-        meta = PROMPT_META.get(key, {"name": key, "desc": ""})
-        row = Model(key=key, name=meta["name"], content=content)
-        db.add(row)
-    db.commit()
+    try:
+        reg.save_prompt(db, key, body.get("content"), user)
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        return fail_response(str(exc), 4000)
     return success_response(data={"key": key})
 
 
@@ -142,9 +128,11 @@ def reset_prompt(
     db: Session = Depends(get_db),
     user=Depends(require_perm("report.prompt.update")),
 ):
-    Model = _model()
-    row = db.query(Model).filter(Model.key == key).first()
-    if row:
-        db.delete(row)
-        db.commit()
+    from app.services import ai_prompt_registry as reg
+
+    try:
+        reg.reset_prompt(db, key, user)
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        return fail_response(str(exc), 4000)
     return success_response(data={"key": key})

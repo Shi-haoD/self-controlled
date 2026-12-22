@@ -5,6 +5,7 @@ import { message } from 'ant-design-vue';
 
 import { aiApi, type AiAvailableProvider, type AiConfig } from '#/api/ai';
 import { useAvailableModels } from '#/components/model-picker/use-available-models';
+import PersonalPromptSettings from './PersonalPromptSettings.vue';
 
 const loading = ref(false);
 const saving = ref(false);
@@ -195,6 +196,8 @@ onMounted(() => void load());
     <div
       class="ai-settings-main min-w-0 flex-1 rounded-lg border bg-white p-4 dark:border-gray-700 dark:bg-gray-900"
     >
+      <PersonalPromptSettings />
+
       <h3 class="mb-3 text-base font-medium">对话参数</h3>
 
       <label class="mb-1 block text-xs text-gray-500">服务商</label>

@@ -1,4 +1,6 @@
 <script lang="ts" setup>
+import type { AiChatPreview } from '#/api/ai/prompt';
+
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 
 import { message } from 'ant-design-vue';
@@ -7,6 +9,9 @@ import { ElMessageBox } from 'element-plus';
 import { useAccessStore } from '@vben/stores';
 
 import { aiApi } from '#/api/ai';
+import { aiPromptApi, promptApiErrorMessage } from '#/api/ai/prompt';
+import PromptPreviewDialog from '#/components/ai-prompt-preview/PromptPreviewDialog.vue';
+import { usePromptPreviewGate } from '#/components/ai-prompt-preview/use-prompt-preview';
 import { useAvailableModels } from '#/components/model-picker/use-available-models';
 
 interface Msg {
@@ -14,9 +19,13 @@ interface Msg {
   content: string;
   time?: string;
   pending?: boolean;
+  /** 本次回复是否在用户显式确认预览后发送。 */
+  confirmed?: boolean;
   tokens?: number;
   latency?: number;
   error?: boolean;
+  /** 本次错误要求重新走预览确认（例如 4020/4004/4009）。 */
+  retryNeedsPreview?: boolean;
 }
 
 const accessStore = useAccessStore();
@@ -42,6 +51,11 @@ const sending = ref(false);
 const useStream = ref(true);
 const listRef = ref<HTMLElement>();
 const abortCtrl = ref<AbortController | null>(null);
+const confirmChat = ref(true);
+/** “重答”针对的助手消息下标与对应的历史用户文本；普通发送时均为空。 */
+const regenIndex = ref<number | null>(null);
+const regenText = ref('');
+let prefsSeq = 0;
 
 const suggestions = [
   '把这周的工作总结成 5 条要点',
@@ -235,19 +249,124 @@ function nowTime() {
   return new Date().toLocaleTimeString('zh-CN', { hour12: false });
 }
 
-async function send(regenerateText?: string) {
-  const text = (regenerateText ?? input.value).trim();
+/** 当前要发送的正文：普通输入，或“重答”时定位到的历史用户消息。 */
+function activeSendText() {
+  return regenIndex.value === null ? input.value.trim() : regenText.value;
+}
+
+/** 与 /ai/chat/stream 的 body 完全一致的请求体；预览与发送都用这一份结构。 */
+function buildSendPayload(text: string): Record<string, any> {
+  const payload: Record<string, any> = {
+    content: text,
+    providerId: providerId.value,
+    model: model.value,
+  };
+  // 旧请求里 conversationId 为 undefined 时不会出现在 JSON 中，这里保持一致。
+  if (conversationId.value !== undefined) payload.conversationId = conversationId.value;
+  return payload;
+}
+
+function currentSendPayload(): null | Record<string, any> {
+  const text = activeSendText();
+  if (!text || sending.value) return null;
+  return buildSendPayload(text);
+}
+
+function clearRegenerateIntent() {
+  regenIndex.value = null;
+  regenText.value = '';
+}
+
+function makeApiError(message: string, code?: number) {
+  const err = new Error(message) as Error & { code?: number };
+  if (code !== undefined) err.code = code;
+  return err;
+}
+
+function errorNeedsPreview(error: any): boolean {
+  const code = error?.code;
+  if (code === 4020 || code === 4004 || code === 4009) return true;
+  return /预览|确认本次将发送|提示词已发生变化/.test(
+    promptApiErrorMessage(error, ''),
+  );
+}
+
+function failureText(error: any) {
+  const raw = promptApiErrorMessage(error, 'AI 服务暂时不可用，请稍后重试');
+  const needsPreview = errorNeedsPreview(error);
+  const retryHint =
+    needsPreview || confirmChat.value
+      ? ' 请点击消息下方的「重新查看并发送」，重新查看并确认本次将发送的提示词后再试。'
+      : '';
+  return `调用失败：${raw}${retryHint}`;
+}
+
+async function handleConfirmedSend(payload: Record<string, any>, preview: AiChatPreview) {
+  await performSend(payload, preview);
+}
+
+const {
+  dialogOpen: previewDialogOpen,
+  preview: previewData,
+  loading: previewLoading,
+  error: previewError,
+  expired: previewExpired,
+  secondsLeft: previewSecondsLeft,
+  hasPendingPreview,
+  openPreview: openPromptPreview,
+  retry: retryPromptPreview,
+  confirm: confirmPromptPreview,
+} = usePromptPreviewGate({
+  getPayload: currentSendPayload,
+  onConfirm: handleConfirmedSend,
+  errorFallback: '生成提示词预览失败，请稍后重试',
+});
+
+function onPreviewDialogVisibility(open: boolean) {
+  previewDialogOpen.value = open;
+  // 取消/关闭弹窗：不发送，并放弃这次“重答”的待确认意图。
+  if (!open) clearRegenerateIntent();
+}
+
+function viewCurrentPreview() {
+  void openPromptPreview();
+}
+
+function confirmPreview() {
+  void confirmPromptPreview();
+}
+
+function retryPreview() {
+  void retryPromptPreview();
+}
+
+/** 在确认弹窗里直接改写“本次用户提示词”：只改本次输入，随后强制重新预览换取新指纹。 */
+async function handlePreviewTextEdit(text: string) {
+  if (regenIndex.value !== null) regenText.value = text;
+  else input.value = text;
+  await openPromptPreview({ force: true });
+}
+
+async function performSend(payload: Record<string, any>, preview: AiChatPreview | null) {
+  const text = String(payload.content ?? '').trim();
   if (!text || sending.value) return;
 
-  if (!regenerateText) {
+  const regenIdx = regenIndex.value;
+  clearRegenerateIntent();
+  if (regenIdx === null) {
     messages.value.push({ role: 'user', content: text, time: nowTime() });
+  } else {
+    if (!messages.value[regenIdx]) return;
+    messages.value.splice(regenIdx, 1);
   }
-  const idx = messages.value.push({
-    role: 'assistant',
-    content: '',
-    pending: true,
-    time: nowTime(),
-  }) - 1;
+  const idx =
+    messages.value.push({
+      role: 'assistant',
+      content: '',
+      pending: true,
+      confirmed: !!preview,
+      time: nowTime(),
+    }) - 1;
 
   input.value = '';
   sending.value = true;
@@ -255,14 +374,17 @@ async function send(regenerateText?: string) {
 
   const started = Date.now();
   try {
-    if (useStream.value) {
-      await sendStream(text, idx);
+    if (preview) {
+      // 已确认：必须携带 previewId + previewHash 走流式接口，后端一次性消费冻结快照。
+      await sendStream(payload, preview, idx);
+    } else if (useStream.value) {
+      await sendStream(payload, null, idx);
     } else {
       const res = await aiApi.chat({
         content: text,
-        conversationId: conversationId.value,
-        providerId: providerId.value,
-        model: model.value,
+        conversationId: payload.conversationId,
+        providerId: payload.providerId,
+        model: payload.model,
       });
       messages.value[idx]!.content = res.content;
       messages.value[idx]!.tokens = res.usage?.total_tokens;
@@ -275,7 +397,9 @@ async function send(regenerateText?: string) {
     const m = messages.value[idx]!;
     m.pending = false;
     m.error = true;
-    m.content = m.content || `调用失败：${e?.message || e}`;
+    m.retryNeedsPreview = errorNeedsPreview(e);
+    const failure = failureText(e);
+    m.content = m.content ? `${m.content}\n\n${failure}` : failure;
   } finally {
     sending.value = false;
     abortCtrl.value = null;
@@ -283,25 +407,77 @@ async function send(regenerateText?: string) {
   }
 }
 
-async function sendStream(text: string, idx: number) {
+function send() {
+  if (sending.value || !input.value.trim()) return;
+  if (confirmChat.value) {
+    // 先看预览；用户在弹窗里显式点击“确认并发送”后才真正发送。
+    void openPromptPreview();
+  } else {
+    void performSend(buildSendPayload(input.value.trim()), null);
+  }
+}
+
+async function sendStream(
+  payload: Record<string, any>,
+  preview: AiChatPreview | null,
+  idx: number,
+) {
   const ctrl = new AbortController();
   abortCtrl.value = ctrl;
+  const requestBody = preview
+    ? { ...payload, previewId: preview.previewId, previewHash: preview.previewHash }
+    : payload;
   const resp = await fetch(`${apiBase}/ai/chat/stream`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${accessStore.accessToken}`,
     },
-    body: JSON.stringify({
-      content: text,
-      conversationId: conversationId.value,
-      providerId: providerId.value,
-      model: model.value,
-    }),
+    body: JSON.stringify(requestBody),
     signal: ctrl.signal,
   });
 
-  if (!resp.ok || !resp.body) throw new Error(`服务端返回 ${resp.status}`);
+  if (!resp.ok) {
+    let text = '';
+    try {
+      text = await resp.text();
+    } catch {
+      /* ignore */
+    }
+    let envelope: any = null;
+    try {
+      envelope = JSON.parse(text);
+    } catch {
+      /* ignore */
+    }
+    throw makeApiError(
+      String(envelope?.message || envelope?.detail || `服务端返回 ${resp.status}`),
+      typeof envelope?.code === 'number' ? envelope.code : undefined,
+    );
+  }
+
+  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('text/event-stream')) {
+    if (!resp.body) throw new Error('服务端未返回响应内容');
+    // 需要确认却未带确认信息时，/chat/stream 会以 HTTP 200 + JSON 业务包返回 4020。
+    const text = await resp.text();
+    let envelope: any = null;
+    try {
+      envelope = JSON.parse(text);
+    } catch {
+      /* ignore */
+    }
+    if (envelope && typeof envelope === 'object') {
+      throw makeApiError(
+        String(envelope.message || envelope.detail || '服务端未返回可用的流式响应'),
+        typeof envelope.code === 'number' ? envelope.code : undefined,
+      );
+    }
+    throw new Error(
+      text ? `服务端未返回流式响应：${text.slice(0, 200)}` : '服务端未返回流式响应',
+    );
+  }
+  if (!resp.body) throw new Error('服务端未返回响应内容');
 
   const reader = resp.body.getReader();
   const decoder = new TextDecoder('utf-8');
@@ -317,15 +493,20 @@ async function sendStream(text: string, idx: number) {
     for (const part of parts) {
       const line = part.split('\n').find((l) => l.startsWith('data:'));
       if (!line) continue;
-      const payload = line.slice(5).trim();
-      if (!payload) continue;
+      const data = line.slice(5).trim();
+      if (!data) continue;
       let obj: any;
       try {
-        obj = JSON.parse(payload);
+        obj = JSON.parse(data);
       } catch {
         continue;
       }
-      if (obj.error) throw new Error(obj.error);
+      if (obj.error) {
+        throw makeApiError(
+          String(obj.error),
+          typeof obj.code === 'number' ? obj.code : undefined,
+        );
+      }
       if (obj.delta) {
         acc += obj.delta;
         messages.value[idx]!.content = acc;
@@ -345,14 +526,32 @@ function stop() {
 }
 
 function regenerate(m: Msg, i: number) {
-  // 找到该条之前的用户消息
+  if (sending.value) return;
+  // 找到该条之前的用户消息。
   for (let j = i - 1; j >= 0; j--) {
     if (messages.value[j]!.role === 'user') {
-      const text = messages.value[j]!.content;
-      messages.value.splice(i, 1);
-      send(text);
+      regenIndex.value = i;
+      regenText.value = messages.value[j]!.content;
+      if (confirmChat.value || m.retryNeedsPreview) {
+        void openPromptPreview();
+      } else {
+        void performSend(buildSendPayload(regenText.value), null);
+      }
       return;
     }
+  }
+}
+
+async function loadPromptPreferences() {
+  const seq = ++prefsSeq;
+  try {
+    const prefs = await aiPromptApi.getPromptPreferences();
+    if (seq !== prefsSeq) return;
+    confirmChat.value = prefs?.confirmChat !== false;
+  } catch {
+    if (seq !== prefsSeq) return;
+    // 读取失败时保守处理：仍先预览确认；后端也会兜底校验。
+    confirmChat.value = true;
   }
 }
 
@@ -373,7 +572,7 @@ function useSuggestion(s: string) {
 }
 
 onMounted(async () => {
-  await loadConversations();
+  await Promise.all([loadConversations(), loadPromptPreferences()]);
 });
 </script>
 
@@ -537,8 +736,11 @@ onMounted(async () => {
               "
             >
               <span v-if="m.pending && !m.content" class="text-gray-400">
-                正在思考<span class="animate-pulse">…</span>
-                <span class="ml-1 text-xs">（火山 GLM 会先思考再作答，稍等）</span>
+                {{ m.confirmed ? '已确认，正在发送' : '正在思考'
+                }}<span class="animate-pulse">…</span>
+                <span v-if="!m.confirmed" class="ml-1 text-xs">
+                  （火山 GLM 会先思考再作答，稍等）
+                </span>
               </span>
               <template v-else-if="m.role === 'user'">
                 <span class="whitespace-pre-wrap">{{ m.content }}</span>
@@ -563,12 +765,24 @@ onMounted(async () => {
                   复制
                 </button>
                 <button
-                  v-if="m.role === 'assistant'"
+                  v-if="m.role === 'assistant' && !m.error"
                   type="button"
                   class="chat-action hover:text-primary"
                   @click="regenerate(m, i)"
                 >
                   重答
+                </button>
+                <button
+                  v-if="m.role === 'assistant' && m.error"
+                  type="button"
+                  class="chat-action font-medium text-red-500 hover:underline"
+                  @click="regenerate(m, i)"
+                >
+                  {{
+                    confirmChat || m.retryNeedsPreview
+                      ? '重新查看并发送'
+                      : '重新发送'
+                  }}
                 </button>
               </span>
             </div>
@@ -579,6 +793,18 @@ onMounted(async () => {
       <!-- 输入区 -->
       <div class="border-t p-3 dark:border-gray-700">
         <div class="rounded-xl border p-2 focus-within:border-primary dark:border-gray-600">
+          <div
+            v-if="hasPendingPreview && !sending"
+            class="mb-1.5 flex flex-wrap items-center gap-1 text-xs text-amber-600 dark:text-amber-400"
+            role="status"
+          >
+            <span aria-hidden="true">●</span>
+            <span>提示词预览已生成，尚未发送。</span>
+            <button type="button" class="underline" @click="viewCurrentPreview">
+              查看并确认
+            </button>
+            <span class="text-gray-400">（确认后才会发送）</span>
+          </div>
           <textarea
             v-model="input"
             rows="2"
@@ -586,9 +812,16 @@ onMounted(async () => {
             placeholder="输入内容，Enter 发送，Shift + Enter 换行"
             @keydown="onKeydown"
           ></textarea>
-          <div class="flex items-center justify-between">
-            <span class="text-xs text-gray-400">
-              {{ modelSummary }}
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span
+              class="text-xs text-gray-400"
+              :title="
+                confirmChat
+                  ? '发送前会先展示本次将发送的提示词，确认后才发送'
+                  : '发送前确认已关闭，可直接发送；仍可点击「查看本次将发送」'
+              "
+            >
+              {{ modelSummary }} · 发送前确认：{{ confirmChat ? '开启' : '关闭' }}
             </span>
             <div class="flex gap-2">
               <button
@@ -599,6 +832,15 @@ onMounted(async () => {
                 停止
               </button>
               <button
+                type="button"
+                class="rounded-md border px-3 py-1.5 text-sm text-gray-600 hover:border-primary hover:text-primary disabled:opacity-40 dark:border-gray-600 dark:text-gray-300"
+                :disabled="!canSend"
+                @click="viewCurrentPreview"
+              >
+                查看本次将发送
+              </button>
+              <button
+                type="button"
                 class="rounded-md bg-primary px-4 py-1.5 text-sm text-white disabled:opacity-40"
                 :disabled="!canSend"
                 @click="send()"
@@ -610,6 +852,21 @@ onMounted(async () => {
         </div>
       </div>
     </div>
+
+    <PromptPreviewDialog
+      :model-value="previewDialogOpen"
+      :preview="previewData"
+      :loading="previewLoading"
+      :error="previewError"
+      :expired="previewExpired"
+      :seconds-left="previewSecondsLeft"
+      edit-label="本次用户提示词"
+      :edit-value="activeSendText()"
+      @repreview="handlePreviewTextEdit"
+      @update:model-value="onPreviewDialogVisibility"
+      @confirm="confirmPreview"
+      @retry="retryPreview"
+    />
   </div>
 </template>
 

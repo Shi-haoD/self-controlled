@@ -27,6 +27,9 @@ import {
   type AiSkill,
   type AiSkillSummary,
 } from '#/api/ai/platform';
+import { aiPromptApi, type AiChatPreview } from '#/api/ai/prompt';
+import PromptPreviewDialog from '#/components/ai-prompt-preview/PromptPreviewDialog.vue';
+import { usePromptPreviewGate } from '#/components/ai-prompt-preview/use-prompt-preview';
 import { useAvailableModels } from '#/components/model-picker/use-available-models';
 import {
   type AiDocumentArtifactInfo,
@@ -66,6 +69,12 @@ interface ChatMsg {
   approvals?: ChatApproval[];
   questions?: ChatQuestion[];
   expert?: AiExpertSummary | null;
+  /** 本次消息是否来自用户确认过的提示词预览。 */
+  confirmed?: boolean;
+  /** 发送失败后重新查看/发送所需的原始输入。 */
+  retryText?: string;
+  /** 本次错误要求重新走一遍预览确认（例如 4020/预览已失效）。 */
+  retryNeedsPreview?: boolean;
 }
 
 interface ModelGroup {
@@ -541,6 +550,7 @@ function pendingText(m: ChatMsg) {
   if (m.steps?.some((step) => stepState(step) === 'error')) {
     return 'Agent 工具执行失败，正在整理回复…';
   }
+  if (m.confirmed && !m.content) return '已确认，正在发送…';
   return m.content ? '正在生成回复…' : '正在思考…';
 }
 
@@ -1944,35 +1954,25 @@ function selectedPayload(): Record<string, any> {
   };
 }
 
-async function send() {
-  const text = input.value.trim();
-  if (!text || sending.value) return;
-  if (loadingConv.value) {
-    ElMessage.info('会话正在加载，请稍候');
-    return;
+const confirmChat = ref(true);
+let promptPreferencesSeq = 0;
+
+/** 读取当前用户的提示词偏好；读取失败时保守地要求发送前确认。 */
+async function loadPromptPreferences() {
+  const seq = ++promptPreferencesSeq;
+  try {
+    const prefs = await aiPromptApi.getPromptPreferences();
+    if (seq !== promptPreferencesSeq) return;
+    confirmChat.value = prefs?.confirmChat !== false;
+  } catch {
+    if (seq === promptPreferencesSeq) confirmChat.value = true;
   }
+}
+
+/** 按发送时的实时编辑态构造 /ai/chat/preview 与 /ai/chat/stream 共用的完整请求体。 */
+function buildAssistantSendRequest(rawText: string): Record<string, any> {
   const mode: 'agent' | 'chat' = toolsEnabled.value ? 'agent' : 'chat';
-  // 发送前的最后防线：专家只属于 Agent 模式，不能静默降级为 chat。
-  if (mode === 'chat' && expertId.value !== null) {
-    expertId.value = null;
-    expertModeNotice.value = EXPERT_MISMATCH_NOTE;
-    ElMessage.warning(
-      '专家仅支持 Agent 模式，本次未发送；已取消专家选择，请确认后重试。',
-    );
-    return;
-  }
-  // 文件引用只在 Agent 模式下可用；关闭工具时 watch 已清空，这里再兜底一次。
-  if (mode === 'chat' && selectedWorkspaceFiles.value.length > 0) {
-    resetWorkspaceFileSelection();
-    ElMessage.warning(
-      '工作区文件仅在 Agent 模式下可引用，本次未发送；请重新开启 Agent 工具后再试。',
-    );
-    return;
-  }
-  expertModeNotice.value = '';
   const expertForRun = mode === 'agent' ? expertId.value : null;
-  const expertSummaryForRun =
-    mode === 'agent' ? selectedExpertSummary.value : null;
 
   const history = messages.value
     .filter(
@@ -1989,13 +1989,132 @@ async function send() {
   const workspaceFilesForRun = selectedWorkspaceFiles.value.map((file) => ({
     ...file,
   }));
-  const sendText = appendWorkspaceFilesToContent(text, workspaceFilesForRun);
-  messages.value.push({ role: 'user', content: sendText });
+  const sendText = appendWorkspaceFilesToContent(rawText, workspaceFilesForRun);
+  const payload: Record<string, any> = {
+    content: sendText,
+    history,
+    ...selectedPayload(),
+    mode,
+  };
+  if (conversationId.value) payload.conversationId = conversationId.value;
+  if (expertForRun !== null) payload.expertId = expertForRun;
+  if (mode === 'agent' && skillId.value !== null) {
+    payload.skillId = skillId.value;
+  }
+  return payload;
+}
+
+/** 预览与确认期间只读取冻结的请求体；输入/模型/上下文变化会让 gate 自动失效。 */
+function currentAssistantPreviewPayload(): Record<string, any> | null {
+  if (sending.value || loadingConv.value) return null;
+  const text = input.value.trim();
+  if (!text) return null;
+  return buildAssistantSendRequest(text);
+}
+
+/** 发送前的最后防线：专家/工作区文件仅属于 Agent 模式，不静默降级。 */
+function validateAssistantSend(): boolean {
+  if (loadingConv.value) {
+    ElMessage.info('会话正在加载，请稍候');
+    return false;
+  }
+  const mode: 'agent' | 'chat' = toolsEnabled.value ? 'agent' : 'chat';
+  if (mode === 'chat' && expertId.value !== null) {
+    expertId.value = null;
+    expertModeNotice.value = EXPERT_MISMATCH_NOTE;
+    ElMessage.warning(
+      '专家仅支持 Agent 模式，本次未发送；已取消专家选择，请确认后重试。',
+    );
+    return false;
+  }
+  if (mode === 'chat' && selectedWorkspaceFiles.value.length > 0) {
+    resetWorkspaceFileSelection();
+    ElMessage.warning(
+      '工作区文件仅在 Agent 模式下可引用，本次未发送；请重新开启 Agent 工具后再试。',
+    );
+    return false;
+  }
+  expertModeNotice.value = '';
+  return true;
+}
+
+const {
+  dialogOpen: promptPreviewOpen,
+  preview: promptPreviewData,
+  loading: promptPreviewLoading,
+  error: promptPreviewError,
+  expired: promptPreviewExpired,
+  secondsLeft: promptPreviewSecondsLeft,
+  hasPendingPreview,
+  openPreview: openPromptPreview,
+  retry: retryPromptPreview,
+  confirm: confirmPromptPreview,
+} = usePromptPreviewGate({
+  getPayload: currentAssistantPreviewPayload,
+  onConfirm: handleConfirmedAssistantSend,
+  errorFallback: '生成提示词预览失败，请稍后重试',
+});
+
+async function send() {
+  const text = input.value.trim();
+  if (!text || sending.value) return;
+  if (!validateAssistantSend()) return;
+  if (confirmChat.value) {
+    // 开启发送前确认：先展示服务端生成的预览，用户显式确认前不发送。
+    await openPromptPreview();
+    return;
+  }
+  // 关闭确认时保持原有直接发送，但仍可随时点“查看本次将发送”预览并确认。
+  await performSend(buildAssistantSendRequest(text), null);
+}
+
+async function viewCurrentPromptPreview() {
+  if (sending.value) return;
+  const text = input.value.trim();
+  if (!text) {
+    ElMessage.info('请先输入内容，再查看本次将发送的提示词');
+    return;
+  }
+  if (!validateAssistantSend()) return;
+  await openPromptPreview();
+}
+
+/** 在确认弹窗里改写“本次用户提示词”：只影响本次，随后强制重新预览并得到新指纹。 */
+async function handlePromptPreviewTextEdit(text: string) {
+  input.value = text;
+  await openPromptPreview({ force: true });
+  await nextTick();
+  resizeInput();
+}
+
+function handleConfirmedAssistantSend(
+  payload: Record<string, any>,
+  preview: AiChatPreview,
+) {
+  return performSend(payload, preview);
+}
+
+async function performSend(
+  payload: Record<string, any>,
+  preview: AiChatPreview | null,
+) {
+  if (sending.value) return;
+  const sendText = String(payload.content ?? '');
+  const mode: 'agent' | 'chat' = payload.mode === 'agent' ? 'agent' : 'chat';
+  const expertSummaryForRun =
+    mode === 'agent' ? selectedExpertSummary.value : null;
+  const rawText = input.value.trim();
+  messages.value.push({
+    role: 'user',
+    content: sendText,
+    retryText: rawText,
+  });
   const aIdx = messages.value.length;
   messages.value.push({
     role: 'assistant',
     content: '',
     pending: true,
+    confirmed: !!preview,
     steps: [],
     expert: expertSummaryForRun,
     approvals: [],
@@ -2006,29 +2125,30 @@ async function send() {
   autoFollow.value = true;
   showBackToBottom.value = false;
   scrollToBottom(true);
+  const workspaceFilesForRun = selectedWorkspaceFiles.value.map((file) => ({
+    ...file,
+  }));
   const ctrl = new AbortController();
   abortCtrl.value = ctrl;
+  let streamAccepted = false;
 
   try {
-    const payload: Record<string, any> = {
-      content: sendText,
-      history,
-      ...selectedPayload(),
-      mode,
-    };
-    if (conversationId.value) payload.conversationId = conversationId.value;
-    if (expertForRun !== null) payload.expertId = expertForRun;
-    if (mode === 'agent' && skillId.value !== null) {
-      payload.skillId = skillId.value;
-    }
-
     const resp = await fetch(apiBase + '/ai/chat/stream', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + (accessStore.accessToken || ''),
       },
-      body: JSON.stringify(payload),
+      // 确认后只附上冻结预览的 ID 与哈希；服务端按快照发送，不重新构造提示词。
+      body: JSON.stringify(
+        preview
+          ? {
+              ...payload,
+              previewId: preview.previewId,
+              previewHash: preview.previewHash,
+            }
+          : payload,
+      ),
       signal: ctrl.signal,
     });
 
@@ -2070,6 +2190,7 @@ async function send() {
       );
     }
     if (!resp.body) throw new Error('当前浏览器不支持流式响应');
+    streamAccepted = true;
 
     // 请求已被服务端接受：清空随本次请求发送的引用（生成期间新选的文件保留）。
     if (workspaceFilesForRun.length > 0) {
@@ -2080,6 +2201,9 @@ async function send() {
       workspaceFileDraft.value = workspaceFileDraft.value.filter(
         (file) => !sentPaths.has(file.path),
       );
+      // 清理已发送的文件引用；重试不再自动携带它们，避免静默丢失引用。
+      const retryUserMessage = messages.value[aIdx - 1];
+      if (retryUserMessage) retryUserMessage.retryText = undefined;
     }
 
     const reader = resp.body.getReader();
@@ -2402,9 +2526,19 @@ async function send() {
         if (!current.content) current.content = '已停止生成';
       } else {
         const message = errorMessage(e);
+        const needsPreviewAgain =
+          !streamAccepted &&
+          (preview !== null ||
+            confirmChat.value ||
+            /预览|4020|4009/.test(message));
+        const actionableMessage =
+          needsPreviewAgain && !message.includes('重新查看并发送')
+            ? `${message} 请点击消息下方的「重新查看并发送」重新预览并确认后再发送。`
+            : message;
         current.error = true;
         current.runStatus = 'error';
-        current.runError = current.runError || message;
+        current.retryNeedsPreview = needsPreviewAgain;
+        current.runError = current.runError || actionableMessage;
       }
       for (const question of current.questions || []) {
         if ((question.status || 'pending').toLowerCase() === 'pending') {
@@ -2421,6 +2555,38 @@ async function send() {
     abortCtrl.value = null;
     scrollToBottom();
   }
+}
+
+function retryInputForAssistantMessage(index: number): string | null {
+  if (index !== messages.value.length - 1) return null;
+  const message = messages.value[index];
+  if (!message || message.role !== 'assistant' || !message.error) return null;
+  const userMessage = messages.value[index - 1];
+  if (!userMessage || userMessage.role !== 'user' || !userMessage.retryText) {
+    return null;
+  }
+  return userMessage.retryText;
+}
+
+function canRetryAssistantSend(index: number): boolean {
+  return !!retryInputForAssistantMessage(index);
+}
+
+async function retryFailedAssistantSend(index: number) {
+  const text = retryInputForAssistantMessage(index);
+  if (!text || sending.value || loadingConv.value) return;
+  const needsPreview =
+    confirmChat.value || !!messages.value[index]?.retryNeedsPreview;
+  messages.value.splice(index - 1, 2);
+  input.value = text;
+  await nextTick();
+  resizeInput();
+  if (needsPreview) {
+    if (!validateAssistantSend()) return;
+    await openPromptPreview();
+    return;
+  }
+  await send();
 }
 
 function onSendClick() {
@@ -2641,6 +2807,7 @@ async function loadDialogData() {
     toolsEnabled.value || pendingExpertRequest.value
       ? loadSkills()
       : Promise.resolve(),
+    loadPromptPreferences(),
   ]);
 }
 
@@ -2729,6 +2896,7 @@ function onDialogOpened() {
 }
 
 onMounted(() => {
+  void loadPromptPreferences();
   startOverlayObserver();
   if (mobileQuery) {
     isMobile.value = mobileQuery.matches;
@@ -3671,16 +3839,30 @@ onBeforeUnmount(() => {
                   </div>
 
                   <div
-                    v-if="m.content && !m.pending"
+                    v-if="(m.content && !m.pending) || canRetryAssistantSend(i)"
                     class="sc-ai-msg-actions"
                   >
                     <button
+                      v-if="m.content && !m.pending"
                       class="sc-ai-copy"
                       type="button"
                       aria-label="复制消息内容"
                       @click="copyText(m.content)"
                     >
                       复制
+                    </button>
+                    <button
+                      v-if="canRetryAssistantSend(i)"
+                      class="sc-ai-copy sc-ai-retry"
+                      type="button"
+                      :disabled="sending || loadingConv"
+                      @click="retryFailedAssistantSend(i)"
+                    >
+                      {{
+                        confirmChat || m.retryNeedsPreview
+                          ? '重新查看并发送'
+                          : '重新发送'
+                      }}
                     </button>
                   </div>
                 </div>
@@ -3815,6 +3997,15 @@ onBeforeUnmount(() => {
               @keydown="onKeydown"
             ></textarea>
             <button
+              class="sc-ai-preview-open"
+              type="button"
+              :disabled="sending || loadingConv || !input.trim()"
+              title="查看本次将发送的完整提示词，不会发送消息"
+              @click="viewCurrentPromptPreview"
+            >
+              查看本次将发送
+            </button>
+            <button
               class="sc-ai-send"
               type="button"
               :class="{ 'is-stop': sending }"
@@ -3826,7 +4017,25 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div class="sc-ai-hint">
-            <span>Enter 发送 · Shift + Enter 换行</span>
+            <span>
+              Enter 发送 · Shift + Enter 换行 · 发送前确认：{{
+                confirmChat ? '开启' : '关闭'
+              }}
+            </span>
+            <span
+              v-if="hasPendingPreview && !sending"
+              class="sc-ai-preview-pending"
+              role="status"
+            >
+              预览已生成，尚未发送。
+              <button
+                type="button"
+                class="sc-ai-preview-link"
+                @click="viewCurrentPromptPreview"
+              >
+                查看并确认
+              </button>
+            </span>
             <span v-if="sending" class="sc-ai-hint-busy">
               可关闭窗口，生成会继续
             </span>
@@ -4033,6 +4242,20 @@ onBeforeUnmount(() => {
         </div>
       </template>
     </el-dialog>
+
+    <PromptPreviewDialog
+      v-model="promptPreviewOpen"
+      :preview="promptPreviewData"
+      :loading="promptPreviewLoading"
+      :error="promptPreviewError"
+      :expired="promptPreviewExpired"
+      :seconds-left="promptPreviewSecondsLeft"
+      edit-label="本次用户提示词"
+      :edit-value="input.trim()"
+      @repreview="handlePromptPreviewTextEdit"
+      @confirm="confirmPromptPreview"
+      @retry="retryPromptPreview"
+    />
   </div>
 </template>
 
@@ -7145,6 +7368,78 @@ html.dark .sc-ai-assist-popper {
   .sc-ai-workspace-footer-actions .sc-ai-workspace-btn {
     flex: 1 1 auto;
   }
+}
+
+
+/* 发送前提示词预览：与输入区同高的次级操作，及“尚未发送”的待确认提示。 */
+.sc-ai-preview-open {
+  flex: 0 0 auto;
+  height: 40px;
+  padding: 0 12px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--sc-ai-text-2);
+  white-space: nowrap;
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 12px;
+  transition:
+    color 0.14s ease,
+    background 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.sc-ai-preview-open:hover:not(:disabled) {
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-soft);
+  border-color: var(--sc-ai-primary);
+}
+
+.sc-ai-preview-open:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
+}
+
+.sc-ai-preview-open:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.sc-ai-preview-pending {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  align-items: center;
+  font-weight: 500;
+  color: var(--sc-ai-primary);
+}
+
+.sc-ai-preview-link {
+  padding: 0;
+  font: inherit;
+  color: var(--sc-ai-primary);
+  text-decoration: underline;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+}
+
+.sc-ai-preview-link:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.sc-ai-retry {
+  font-weight: 500;
+  color: var(--sc-ai-primary);
+}
+
+.sc-ai-retry:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 @media (prefers-reduced-motion: reduce) {

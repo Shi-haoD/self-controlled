@@ -7,8 +7,7 @@
 保留的配置：
   OCTOP_EXPERT           默认专家编码，默认 drcnet-report
   OCTOP_TASK_DIR         任务状态落盘目录
-  OCTOP_PREVIEW_TTL      预览有效期（秒），默认 1800
-  OCTOP_PREVIEW_MAX      预览缓存上限，默认 200
+  OCTOP_PREVIEW_TTL      预览有效期（秒），默认 1800（完整快照落 DB，确认后一次性消费）
 """
 from __future__ import annotations
 
@@ -496,10 +495,12 @@ def _compose_report_prompt(
     _tpl_note = _report_template_note(template_file)
     _lib = _prompt_lib(pkind)
     _tpl_name = template_file or "无"
+    _extra_txt = str(extra or "").strip()
     if _lib:
         prompt = _lib
-        if extra:
-            prompt += "\n\n补充要求：" + extra
+        _has_extra_var = "{extra}" in prompt
+        if _extra_txt and not _has_extra_var:
+            prompt += "\n\n补充要求：" + _extra_txt
         prompt += (
             "\n\n数据：以下随提示提供的工作数据摘要 —— 真实工作记录，数字必须原样使用，不许编造。"
             "\n仅可调用本轮运行时实际提供的只读工具查询明细；没有提供的工具不要调用或声称已调用。"
@@ -513,11 +514,21 @@ def _compose_report_prompt(
             "要求：Markdown 输出；所有数字必须来自工作数据摘要或只读工具返回，不要编造；"
             "每段先用一句话给结论再给依据。"
             + _tpl_note + "\n"
-            f"请在最终回答中直接输出完整正文，不要尝试写入文件。{('补充要求：' + extra) if extra else ''}"
+            f"请在最终回答中直接输出完整正文，不要尝试写入文件。{('补充要求：' + _extra_txt) if _extra_txt else ''}"
         )
     if _tpl_note and _tpl_note not in prompt:
         prompt += _tpl_note
-    prompt = prompt.replace("{period}", _period_txt).replace("{template}", _tpl_name)
+    # 旧 BizPrompt 里可能残留占位符；在真正发送前统一替换，绝不让 {work} 这类占位符发给模型。
+    _values = {
+        "period": _period_txt,
+        "template": _tpl_name,
+        "work": "本轮无文件工作目录；工作数据已随消息提供",
+        "data_hint": "见随消息提供的工作数据摘要",
+        "pages": "按内容需要完整呈现，不限制页数",
+        "extra": _extra_txt or "无",
+    }
+    for _k, _v in _values.items():
+        prompt = prompt.replace("{" + _k + "}", _v)
     # 运行时格式约束：覆盖提示词库里的「输出纯 Markdown」等冲突要求
     # 运行时把最终回答保存为交付内容并渲染文件，不再要求模型写 outbox。
     prompt += format_instruction(fmt, "local")
@@ -645,12 +656,48 @@ def _ppt_runtime_plan_from_env(model_ref: str) -> Dict[str, Any]:
     finally:
         db.close()
 
+def _frozen_messages(prepared: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Only send the exact messages frozen into the confirmed preview snapshot."""
+    frozen = prepared.get("messages")
+    if isinstance(frozen, list) and frozen:
+        clean: List[Dict[str, str]] = []
+        for item in frozen:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip()
+            if role not in ("system", "user", "assistant"):
+                continue
+            clean.append({"role": role, "content": str(item.get("content") or "")})
+        if clean:
+            return clean
+    return []
+
 def _report_runtime_messages(prepared: Dict[str, Any]) -> List[Dict[str, str]]:
-    """system 里放运行约定 + 冻结数据摘要；user 里逐字保留用户确认过的预览 prompt。"""
+    """Use the confirmed snapshot messages verbatim; never rebuild user-visible prompts here."""
+    frozen = _frozen_messages(prepared)
+    if frozen:
+        return frozen
     prompt = str(prepared.get("prompt") or "")
     data_md = str(prepared.get("dataMd") or "")
-    system = _REPORT_RUNTIME_PROMPT + "\n\n【工作数据摘要（冻结预览）】\n" + data_md
+    from app.services import ai_prompt_registry as _prompt_registry
+
+    convention = _prompt_registry.effective_runtime_content("report_runtime") or _REPORT_RUNTIME_PROMPT
+    system = convention + "\n\n【工作数据摘要（冻结预览）】\n" + data_md
     return [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+
+def _ppt_runtime_messages(prepared: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Use the confirmed snapshot messages verbatim; never rebuild the outline prompt here."""
+    frozen = _frozen_messages(prepared)
+    if frozen:
+        return frozen
+    outline_prompt = str(prepared.get("prompt") or "")
+    from app.services import ai_prompt_registry as _prompt_registry
+
+    system_prompt = _prompt_registry.effective_runtime_content("ppt_runtime") or _PPT_RUNTIME_PROMPT
+    frozen_data = str(prepared.get("dataMd") or "")
+    if frozen_data:
+        system_prompt += "\n\n【预览确认时冻结的工作数据摘要】\n" + frozen_data
+    return [{"role": "system", "content": system_prompt}, {"role": "user", "content": outline_prompt}]
 
 def _clean_report_runtime_markdown(text: str) -> str:
     """模型偶尔把整篇回答包在 Markdown 围栏里；只剥掉包住全文的那一层。"""
@@ -1291,14 +1338,7 @@ async def _drive_ppt_runtime(tid: str, payload: Dict[str, Any]) -> None:
         outline_prompt = str(prepared.get("prompt") or "")
         if not outline_prompt.strip():
             raise ValueError("PPT 预览缺少已确认的提示词，请重新生成预览")
-        system_prompt = _PPT_RUNTIME_PROMPT
-        frozen_data = str(prepared.get("dataMd") or "")
-        if frozen_data:
-            system_prompt += "\n\n【预览确认时冻结的工作数据摘要】\n" + frozen_data
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": outline_prompt},
-        ]
+        messages = _ppt_runtime_messages(prepared)
         _step(tid, "组装大纲提示词", "ok", f"{len(outline_prompt)} 字 · 仅要求输出 JSON 大纲")
 
         from app.services import ai_runtime
@@ -1536,9 +1576,6 @@ def _run_ppt_runtime(tid: str, payload: Dict[str, Any]) -> None:
 # 两阶段 octop 生成：prepare 只组装并预览最终提示词/数据（不访问 octop、不建任务、不起线程）；
 # confirm 由本人一次性确认后，才创建原任务并用 prepare 冻结的 prompt/data 启动。
 # ---------------------------------------------------------------------------
-_PREVIEWS: Dict[str, Dict[str, Any]] = {}
-_PREVIEW_LOCK = threading.RLock()
-
 def _preview_ttl_seconds() -> int:
     try:
         v = int(os.environ.get("OCTOP_PREVIEW_TTL", "1800"))
@@ -1546,25 +1583,81 @@ def _preview_ttl_seconds() -> int:
         v = 1800
     return max(30, min(v, 86400))
 
-def _preview_max_items() -> int:
-    try:
-        v = int(os.environ.get("OCTOP_PREVIEW_MAX", "200"))
-    except (TypeError, ValueError):
-        v = 200
-    return max(10, min(v, 5000))
-
-def _preview_sweep(now: float) -> int:
-    """调用方必须持有 _PREVIEW_LOCK。清掉已过期的预览（含已使用的）。"""
-    expired = [k for k, v in _PREVIEWS.items() if float(v.get("expiresAt") or 0) <= now]
-    for k in expired:
-        _PREVIEWS.pop(k, None)
-    return len(expired)
-
 def _preview_owner_id(user: Any) -> int:
     try:
         return int(getattr(user, "id", 0) or 0)
     except (TypeError, ValueError):
         return 0
+
+def _preview_display_messages(messages: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    last = len(messages) - 1
+    for idx, message in enumerate(messages):
+        role = str(message.get("role") or "")
+        content = str(message.get("content") or "")
+        if role == "system":
+            label = "系统提示（最终合并文本）"
+        elif role == "assistant":
+            label = "历史回答"
+        elif role == "user" and idx == last:
+            label = "本次用户输入（含本次指令）"
+        else:
+            label = "历史用户输入"
+        out.append({"index": idx + 1, "role": role, "label": label, "chars": len(content), "content": content})
+    return out
+
+def _octop_preview_manifest(kind: str, messages: List[Dict[str, str]], meta: Dict[str, Any], uid: int) -> Dict[str, Any]:
+    from app.api.v1 import ai_tools as _ai_tools
+    from app.services import ai_agent as _agent
+    from app.services import ai_runtime as _runtime
+
+    excluded = list(_ai_tools.WRITE_TOOL_NAMES) + ["ask_user_question"]
+    warnings: List[str] = ["本次报告运行不设置采样参数，采用模型服务商的默认值。"]
+    names: List[str] = []
+    db = SessionLocal()
+    try:
+        row = db.get(User, int(uid)) if uid else None
+        if row is not None:
+            base_names = _agent.agent_tool_names(db, row)
+            names = _runtime._filter_runtime_tool_names(base_names, None, excluded_tool_names=excluded)
+        else:
+            warnings.append("预览时未能确认当前登录用户，可用工具清单为空；确认后由运行时再次鉴权。")
+    except Exception:  # noqa: BLE001
+        warnings.append("预览时未能读取可用工具清单；确认后由运行时再次鉴权。")
+    finally:
+        db.close()
+    tools: List[Dict[str, Any]] = []
+    for name in names:
+        spec = _ai_tools.TOOL_MAP.get(name) or {}
+        tools.append({
+            "name": name,
+            "title": str(spec.get("title") or name),
+            "kind": str(spec.get("kind") or "read"),
+            "needsApproval": name in _ai_tools.WRITE_TOOL_NAMES,
+        })
+    if not names and not warnings[1:]:
+        warnings.append("当前账号未启用 report.tools.use 或 Agent 工具权限，本次运行只使用模型本身。")
+    return {
+        "mode": kind,
+        "engine": "octop-harness",
+        "messages": _preview_display_messages(messages),
+        "messageCount": len(messages),
+        "totalChars": sum(len(m.get("content") or "") for m in messages),
+        "params": {},
+        "allowedToolNames": names,
+        "tools": tools,
+        "toolCount": len(names),
+        "excludedTools": [
+            {"name": name, "reason": "写操作需审批，报告任务不提供审批入口" if name in _ai_tools.WRITE_TOOL_NAMES else "报告任务不提供交互式提问"}
+            for name in excluded
+        ],
+        "limits": {
+            "maxModelRounds": _runtime.RUNTIME_MAX_MODEL_ROUNDS,
+            "maxToolCalls": _runtime.RUNTIME_MAX_TOOL_CALLS,
+            "timeoutSeconds": _runtime.RUNTIME_TIMEOUT_SECONDS,
+        },
+        "warnings": warnings,
+    }
 
 def _public_preview(entry: Dict[str, Any]) -> Dict[str, Any]:
     art = entry.get("artifact") or {}
@@ -1591,8 +1684,10 @@ def _public_preview(entry: Dict[str, Any]) -> Dict[str, Any]:
                 "note": "已随预览冻结；报告参考章节结构/标题风格，PPT 参考版式与配色。",
             }
         )
+    manifest = entry.get("manifest") or {}
     out = {
         "previewId": entry["previewId"],
+        "previewHash": str(entry.get("previewHash") or ""),
         "kind": entry["kind"],
         "prompt": str(art.get("prompt") or ""),
         "promptChars": len(str(art.get("prompt") or "")),
@@ -1611,11 +1706,17 @@ def _public_preview(entry: Dict[str, Any]) -> Dict[str, Any]:
         "createdAt": int(float(entry.get("createdAt") or 0)),
         "expiresAt": int(float(entry.get("expiresAt") or 0)),
         "ttlSeconds": int(float(entry.get("expiresAt") or 0) - float(entry.get("createdAt") or 0)),
+        "manifest": manifest,
     }
+    for key in ("mode", "engine", "messages", "messageCount", "totalChars", "params", "allowedToolNames", "tools", "toolCount", "excludedTools", "limits", "warnings", "providerId", "providerName", "requestedModel", "resolvedModel"):
+        if key in manifest:
+            out[key] = manifest[key]
     return out
 
 def _build_octop_preview(body: Dict[str, Any], user: Any) -> Dict[str, Any]:
-    """只在本地组装最终提示词 + 数据摘要 + 模板信息；绝不调用 Octop。"""
+    """只在本地组装最终提示词 + 数据摘要 + 模板信息，并把完整快照落 DB；绝不调用模型。"""
+    from app.services import ai_prompt_preview
+
     kind = str(body.get("kind") or "").strip().lower()
     if kind not in ("report", "ppt"):
         raise ValueError("kind 仅支持 report 或 ppt")
@@ -1638,7 +1739,6 @@ def _build_octop_preview(body: Dict[str, Any], user: Any) -> Dict[str, Any]:
             raise ValueError("所选模板不存在或文件缺失，请重新选择模板")
     template_file = str((tpl or {}).get("fileName") or "")
     codes = _norm_codes(body.get("datasets"), _PPT_DEFAULT_DATASETS)
-    now = time.time()
     ttl = _preview_ttl_seconds()
 
     if kind == "report":
@@ -1734,25 +1834,45 @@ def _build_octop_preview(body: Dict[str, Any], user: Any) -> Dict[str, Any]:
         # 预览里展示的大纲提示词必须与确认后真正发送的那一份完全一致。
         prompt = _ppt_runtime_preview_outline_prompt(uid, payload, meta, tpl)
 
-    entry = {
+    artifact = {"prompt": prompt, "dataMd": data_md, "template": tpl, "meta": meta}
+    if kind == "ppt":
+        messages = _ppt_runtime_messages(artifact)
+    else:
+        messages = _report_runtime_messages(artifact)
+    artifact["messages"] = messages
+    manifest = _octop_preview_manifest(kind, messages, meta, uid)
+    # 预览不消费、不发送、不创建任务，只解析服务商/模型供用户确认。
+    try:
+        runtime_plan = _ppt_runtime_plan_from_env(model) if kind == "ppt" else _report_runtime_plan_from_env(model)
+    except ValueError as exc:
+        manifest["warnings"].append("模型服务商尚未就绪：" + str(exc)[:200])
+    else:
+        manifest["providerId"] = runtime_plan.get("providerId")
+        manifest["providerName"] = runtime_plan.get("providerName") or ""
+        manifest["resolvedModel"] = runtime_plan.get("model") or ""
+        manifest["requestedModel"] = runtime_plan.get("requestedModel") or ""
+    entry: Dict[str, Any] = {
         "previewId": uuid.uuid4().hex[:24],
         "ownerId": uid,
         "ownerName": uname,
         "kind": kind,
-        "createdAt": now,
-        "expiresAt": now + ttl,
         "used": False,
         "payload": payload,
-        "artifact": {"prompt": prompt, "dataMd": data_md, "template": tpl, "meta": meta},
+        "artifact": artifact,
+        "messages": messages,
+        "manifest": manifest,
     }
-    with _PREVIEW_LOCK:
-        sweep_now = time.time()
-        _preview_sweep(sweep_now)
-        max_items = _preview_max_items()
-        while len(_PREVIEWS) >= max_items:
-            oldest = min(_PREVIEWS.items(), key=lambda kv: float(kv[1].get("createdAt") or 0))[0]
-            _PREVIEWS.pop(oldest, None)
-        _PREVIEWS[entry["previewId"]] = entry
+    snapshot: Dict[str, Any] = {"schema": 1, "kind": kind, "entry": entry}
+    db = SessionLocal()
+    try:
+        created = ai_prompt_preview.create_preview(
+            db, user, kind, snapshot, preview_id=entry["previewId"], ttl_seconds=ttl
+        )
+    finally:
+        db.close()
+    entry["previewHash"] = created["previewHash"]
+    entry["createdAt"] = created["createdAtEpoch"]
+    entry["expiresAt"] = created["expiresAtEpoch"]
     return entry
 
 @router.post("/ppt/octop/prepare", summary="生成 octop 提示词预览（不发送给专家）", dependencies=[Depends(require_perm("report.ai.view"))])
@@ -1767,24 +1887,28 @@ async def octop_prepare(body: Dict[str, Any] = Body(default_factory=dict), user=
 
 @router.post("/ppt/octop/confirm", summary="确认已预览的 octop 提示词并启动 Self runtime 任务", dependencies=[Depends(require_perm("report.ai.view"))])
 async def octop_confirm(body: Dict[str, Any] = Body(default_factory=dict), user=Depends(get_current_user)):
+    from app.services import ai_prompt_preview
+
     pid = str(body.get("previewId") or "").strip()
+    digest = str(body.get("previewHash") or "").strip()
     if not pid:
         return fail_response(message="缺少 previewId，请重新点「生成报告」查看提示词", code=4000)
+    if not digest:
+        return fail_response(message="缺少 previewHash，请重新点「生成报告」查看并确认提示词", code=4020)
     uid = _preview_owner_id(user)
     uname = str(getattr(user, "username", "") or "")
-    now = time.time()
-    with _PREVIEW_LOCK:
-        _preview_sweep(now)
-        entry = _PREVIEWS.get(pid)
-        if not entry:
-            return fail_response(message="提示词预览已过期或不存在，请重新点「生成报告」", code=4004)
-        if entry.get("ownerId") != uid or (not uid and entry.get("ownerName") != uname):
-            return fail_response(message="无权确认他人的提示词预览", code=4030)
-        if entry.get("used"):
-            return fail_response(message="这份提示词已确认发送过，请勿重复提交；如需再次生成请重新点「生成报告」", code=4009)
-        if float(entry.get("expiresAt") or 0) <= now:
-            _PREVIEWS.pop(pid, None)
-            return fail_response(message="提示词预览已过期或不存在，请重新点「生成报告」", code=4004)
+    db = SessionLocal()
+    try:
+        try:
+            row = ai_prompt_preview.validate_preview(db, user, pid, digest, None)
+        except ai_prompt_preview.PreviewError as exc:
+            return fail_response(message=exc.message, code=exc.code)
+        snap = dict(row.snapshot or {})
+        entry = snap.get("entry") or {}
+        if str(row.mode or "") != str(entry.get("kind") or ""):
+            return fail_response(message="提示词预览内容异常，请重新生成预览", code=4004)
+        if not isinstance(entry.get("messages"), list) or not entry.get("messages"):
+            return fail_response(message="提示词预览缺少已确认的消息快照，请重新生成预览", code=4004)
         _rt_meta = (entry.get("artifact") or {}).get("meta") or {}
         _rt_model = str((entry.get("payload") or {}).get("model") or _rt_meta.get("model") or "")
         try:
@@ -1795,127 +1919,96 @@ async def octop_confirm(body: Dict[str, Any] = Body(default_factory=dict), user=
         except ValueError as exc:
             # 配置/服务商问题不能消费一次性预览。
             return fail_response(message=str(exc)[:200], code=4003)
-        entry["used"] = True
-        entry["usedAt"] = now
-        artifact = entry["artifact"]
-        meta = artifact.get("meta") or {}
-        payload = dict(entry["payload"])
-        payload["_prepared"] = artifact
-        payload["username"] = uname or ("admin" if entry["kind"] == "report" else "")
-        payload["userId"] = uid
-        tid = uuid.uuid4().hex[:12]
-        if entry["kind"] == "report":
-            report_task = {
-                "id": tid,
-                "status": "running",
-                "steps": [],
-                "output": None,
-                "error": None,
-                "start": now,
-                "updated": now,
-                "heartbeatAt": now,
-                "createdAt": int(now),
-                "title": meta.get("title") or "octop 生成报告",
-                "kind": "report",
-                "format": meta.get("format") or "md",
-                "expertId": meta.get("expertId") or DEFAULT_EXPERT,
-                "username": payload["username"],
-                "userId": uid,
-                "previewId": pid,
-                "prompt": artifact.get("prompt") or "",
-                "finished": False,
-                "engine": "octop-harness",
-                "providerId": runtime_plan["providerId"],
-                "providerName": runtime_plan["providerName"],
-                "model": runtime_plan["model"],
-                "requestedModel": runtime_plan.get("requestedModel") or "",
-                "runId": None,
-                "conversationId": None,
-            }
-            payload["_runtime"] = runtime_plan
-            worker = _run_report_runtime
-            TASKS[tid] = report_task
-        else:
-            ppt_task = {
-                "id": tid,
-                "status": "running",
-                "steps": [],
-                "engine": "octop-harness",
-                "mode": "octop",
-                "kind": "ppt",
-                "format": "pptx",
-                "username": payload["username"],
-                "finished": False,
-                "startedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "start": now,
-                "updated": now,
-                "heartbeatAt": now,
-                "createdAt": int(now),
-                "title": meta.get("title") or "octop 生成 PPT",
-                "expertId": meta.get("expertId") or DEFAULT_EXPERT,
-                "userId": uid,
-                "previewId": pid,
-                "prompt": artifact.get("prompt") or "",
-                "output": None,
-                "error": None,
-                "providerId": runtime_plan["providerId"],
-                "providerName": runtime_plan["providerName"],
-                "model": runtime_plan["model"],
-                "requestedModel": runtime_plan.get("requestedModel") or "",
-                "runId": None,
-                "conversationId": None,
-            }
-            payload["_runtime"] = runtime_plan
-            worker = _run_ppt_runtime
-            TASKS[tid] = ppt_task
-        entry["taskId"] = tid
+        try:
+            snap = ai_prompt_preview.consume_preview(db, user, pid, digest, row.mode)
+        except ai_prompt_preview.PreviewError as exc:
+            return fail_response(message=exc.message, code=exc.code)
+    finally:
+        db.close()
+    entry = snap.get("entry") or {}
+    if not isinstance(entry.get("messages"), list) or not entry.get("messages"):
+        return fail_response(message="提示词预览缺少已确认的消息快照，请重新生成预览", code=4004)
+    now = time.time()
+    artifact = entry["artifact"]
+    meta = artifact.get("meta") or {}
+    payload = dict(entry["payload"])
+    payload["_prepared"] = artifact
+    payload["username"] = uname or ("admin" if entry["kind"] == "report" else "")
+    payload["userId"] = uid
+    tid = uuid.uuid4().hex[:12]
+    if entry["kind"] == "report":
+        report_task = {
+            "id": tid,
+            "status": "running",
+            "steps": [],
+            "output": None,
+            "error": None,
+            "start": now,
+            "updated": now,
+            "heartbeatAt": now,
+            "createdAt": int(now),
+            "title": meta.get("title") or "octop 生成报告",
+            "kind": "report",
+            "format": meta.get("format") or "md",
+            "expertId": meta.get("expertId") or DEFAULT_EXPERT,
+            "username": payload["username"],
+            "userId": uid,
+            "previewId": pid,
+            "prompt": artifact.get("prompt") or "",
+            "finished": False,
+            "engine": "octop-harness",
+            "providerId": runtime_plan["providerId"],
+            "providerName": runtime_plan["providerName"],
+            "model": runtime_plan["model"],
+            "requestedModel": runtime_plan.get("requestedModel") or "",
+            "runId": None,
+            "conversationId": None,
+        }
+        payload["_runtime"] = runtime_plan
+        worker = _run_report_runtime
+        TASKS[tid] = report_task
+    else:
+        ppt_task = {
+            "id": tid,
+            "status": "running",
+            "steps": [],
+            "engine": "octop-harness",
+            "mode": "octop",
+            "kind": "ppt",
+            "format": "pptx",
+            "username": payload["username"],
+            "finished": False,
+            "startedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "start": now,
+            "updated": now,
+            "heartbeatAt": now,
+            "createdAt": int(now),
+            "title": meta.get("title") or "octop 生成 PPT",
+            "expertId": meta.get("expertId") or DEFAULT_EXPERT,
+            "userId": uid,
+            "previewId": pid,
+            "prompt": artifact.get("prompt") or "",
+            "output": None,
+            "error": None,
+            "providerId": runtime_plan["providerId"],
+            "providerName": runtime_plan["providerName"],
+            "model": runtime_plan["model"],
+            "requestedModel": runtime_plan.get("requestedModel") or "",
+            "runId": None,
+            "conversationId": None,
+        }
+        payload["_runtime"] = runtime_plan
+        worker = _run_ppt_runtime
+        TASKS[tid] = ppt_task
     threading.Thread(target=worker, args=(tid, payload), daemon=True).start()
     return success_response({"taskId": tid, "id": tid})
 
-@router.post("/ppt/octop/report", summary="用 Self octop-harness 写文字报告", dependencies=[Depends(require_perm("report.ai.view"))])
+@router.post("/ppt/octop/report", summary="旧文字报告直连接口（已停用，请改用 prepare + confirm）", dependencies=[Depends(require_perm("report.ai.view"))])
 async def octop_report(body: Dict[str, Any] = Body(default_factory=dict), user=Depends(get_current_user)):
-    payload = dict(body)
-    uid = _preview_owner_id(user)
-    uname = str(getattr(user, "username", "") or "")
-    if uid <= 0:
-        return fail_response(message="无法确定当前登录用户，不能启动报告生成", code=4001)
-    try:
-        runtime_plan = _report_runtime_plan_from_env(str(payload.get("model") or ""))
-    except ValueError as exc:
-        return fail_response(message=str(exc)[:200], code=4003)
-    now = time.time()
-    tid = hashlib.md5(f"{now}{payload.get('title','')}".encode()).hexdigest()[:12]
-    TASKS[tid] = {
-        "id": tid,
-        "status": "running",
-        "steps": [],
-        "output": None,
-        "error": None,
-        "start": now,
-        "updated": now,
-        "heartbeatAt": now,
-        "createdAt": int(now),
-        "title": payload.get("title") or "octop 生成报告",
-        "kind": "report",
-        "format": str(payload.get("format") or "md").strip().lower() or "md",
-        "expertId": payload.get("expertId") or DEFAULT_EXPERT,
-        "engine": "octop-harness",
-        "providerId": runtime_plan["providerId"],
-        "providerName": runtime_plan["providerName"],
-        "model": runtime_plan["model"],
-        "requestedModel": runtime_plan.get("requestedModel") or "",
-        "runId": None,
-        "conversationId": None,
-        "username": uname,
-        "userId": uid,
-        "finished": False,
-    }
-    # 数据归属以登录用户为准，客户端传的 username/userId 一律忽略
-    payload["username"] = uname
-    payload["userId"] = uid
-    payload["_runtime"] = runtime_plan
-    threading.Thread(target=_run_report_runtime, args=(tid, payload), daemon=True).start()
-    return success_response({"taskId": tid, "id": tid})
+    return fail_response(
+        message="文字报告已改为先预览、确认后再发送：请先生成提示词预览，再确认发送。",
+        code=4020,
+    )
 
 @router.get("/ppt/octop/models", summary="AI 服务商可选模型（provider/model）", dependencies=[Depends(require_perm("report.ai.view"))])
 async def octop_models(db=Depends(get_db)):

@@ -1,5 +1,11 @@
 import { useAccessStore } from '@vben/stores';
 
+import type {
+  AiChatPreviewLimits,
+  AiChatPreviewMessage,
+  AiChatPreviewTool,
+} from '#/api/ai/prompt';
+
 import { requestClient } from '#/api/request';
 import { useAuthStore } from '#/store';
 
@@ -64,8 +70,36 @@ export interface OctopPreviewAttachment {
   note?: string;
 }
 
+/** 被运行时策略排除、不会提供给模型的工具。 */
+export interface OctopExcludedTool {
+  name: string;
+  reason: string;
+}
+
+/** report/PPT 与聊天预览共用的“本次将发送”manifest。 */
+export interface OctopPreviewManifest {
+  mode: string;
+  engine?: string;
+  messages: AiChatPreviewMessage[];
+  messageCount?: number;
+  totalChars?: number;
+  params?: Record<string, unknown>;
+  allowedToolNames?: string[];
+  tools?: AiChatPreviewTool[];
+  toolCount?: number;
+  excludedTools?: OctopExcludedTool[];
+  limits?: AiChatPreviewLimits;
+  warnings?: string[];
+  providerId?: number | null;
+  providerName?: string;
+  requestedModel?: string;
+  resolvedModel?: string;
+}
+
 export interface OctopPromptPreview {
   previewId: string;
+  /** 确认时原样回传；与 previewId 一起组成一次性确认指纹。 */
+  previewHash: string;
   kind: 'ppt' | 'report';
   prompt: string;
   promptChars: number;
@@ -73,6 +107,10 @@ export interface OctopPromptPreview {
   dataDigestChars: number;
   expertId: string;
   model?: string;
+  providerId?: number | null;
+  providerName?: string;
+  requestedModel?: string;
+  resolvedModel?: string;
   title: string;
   format: string;
   reportKind?: string;
@@ -85,6 +123,21 @@ export interface OctopPromptPreview {
   expiresAt: number;
   ttlSeconds: number;
   workHint?: string;
+  /** 完整的分层消息、工具、限制与告警；预览确认页以 manifest 为准。 */
+  manifest?: OctopPreviewManifest;
+  /** 后端同时在顶层回传 manifest 的字段（兼容扁平读取）。 */
+  mode?: string;
+  engine?: string;
+  messages?: AiChatPreviewMessage[];
+  messageCount?: number;
+  totalChars?: number;
+  params?: Record<string, unknown>;
+  allowedToolNames?: string[];
+  tools?: AiChatPreviewTool[];
+  toolCount?: number;
+  excludedTools?: OctopExcludedTool[];
+  limits?: AiChatPreviewLimits;
+  warnings?: string[];
 }
 
 export const pptApi = {
@@ -171,10 +224,10 @@ export const pptApi = {
     requestClient.post<OctopPromptPreview>('/report/ppt/octop/prepare', body, { timeout: 120_000 }),
 
   /** octop 专家：第二步——用户确认后按预览内容创建任务 */
-  octopConfirm: (previewId: string) =>
+  octopConfirm: (body: { previewId: string; previewHash: string }) =>
     requestClient.post<{ taskId: string; id: string }>(
       '/report/ppt/octop/confirm',
-      { previewId },
+      body,
       { timeout: 60_000 },
     ),
 

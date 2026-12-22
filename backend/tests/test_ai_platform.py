@@ -23,7 +23,7 @@ def _compile_jsonb_for_sqlite(element, compiler, **kw):
 
 
 from app.api.v1 import ai as ai_api
-from app.api.v1 import ai_control, ai_platform, ai_tools, ai_web, ai_workspace
+from app.api.v1 import ai_control, ai_platform, ai_prompts, ai_tools, ai_web, ai_workspace
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.models.ai import (
@@ -31,9 +31,10 @@ from app.models.ai import (
     AiKnowledgeDoc, AiMessage, AiProvider, AiQuestion, AiRun, AiRunLease, AiRunStep, AiSchedule,
     AiWebProvider, AiWebSetting,
     AiScheduleRun, AiSkill, AiSkillVersion, AiTeam, AiUsage, AiWriteAction,
+    AiPromptPreference, AiPromptPreview, AiPromptRevision,
 )
 from app.models.base import Base
-from app.models.biz import BizAiTask, BizIssue, SysDict, SysDictItem
+from app.models.biz import BizAiTask, BizIssue, BizPrompt, SysDict, SysDictItem
 from app.models.host import ManagedHost
 from app.models.notification import SysMessage
 from app.models.system import SystemMonitorSample, SystemMonitorSetting
@@ -60,6 +61,7 @@ ALL_TABLES += [
     AiExpert.__table__, AiExpertVersion.__table__, AiRunContext.__table__,
     AiArtifact.__table__, AiDocumentUsage.__table__,
     AiQuestion.__table__,
+    AiPromptRevision.__table__, AiPromptPreference.__table__, AiPromptPreview.__table__, BizPrompt.__table__,
 ]
 
 BASE_TOOLS = [
@@ -139,6 +141,7 @@ def env(tmp_path, monkeypatch):
     app.include_router(ai_control.router, prefix="/api/v1/ai")
     app.include_router(ai_workspace.router, prefix="/api/v1/ai")
     app.include_router(ai_web.router, prefix="/api/v1/ai")
+    app.include_router(ai_prompts.router, prefix="/api/v1/ai")
     app.include_router(ai_tools.router, prefix="/api/v1/report")
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_current_user] = override_get_current_user
@@ -2673,3 +2676,232 @@ def test_r1_disabled_provider_blocks_eval_team_schedule_report_and_runtime(env, 
             octop_ppt._resolve_report_runtime_plan(db, "")
         with pytest.raises(ai_provider_catalog.ProviderUnavailableError):
             ai_provider_catalog.resolve_provider(db, env.ids.provider)
+
+
+def test_r2_prompt_registry_catalog_edit_revision_reset_and_permissions(env):
+    """R2: one registry for L0 guards, L1 conventions and L2 business templates."""
+    from app.api.v1.prompt import get_prompt_text
+    from app.services import ai_prompt_registry as reg
+
+    env.use("full")
+    items = ok(env.get("/prompts"))
+    by_key = {p["key"]: p for p in items}
+    assert {"guard_agent", "guard_delegation", "guard_task", "report_runtime", "ppt_runtime",
+            "weekly", "monthly", "yearly", "述职", "wecom", "ppt_octop"}.issubset(by_key)
+    assert by_key["guard_agent"]["editable"] is False and by_key["guard_agent"]["readOnly"] is True
+    assert by_key["report_runtime"]["editable"] is True and by_key["report_runtime"]["layer"] == "L1"
+    assert by_key["monthly"]["editable"] is True and by_key["monthly"]["layer"] == "L2"
+    assert by_key["monthly"]["defaultContent"] and by_key["monthly"]["contentHash"]
+    # A normal user can read the catalog but cannot change a global template.
+    denied = env.put("/prompts/monthly", json={"content": "越权改模板"})
+    assert denied.status_code == 403 or denied.json().get("code") != 0
+
+    env.use("admin")
+    before = ok(env.get("/prompts/monthly"))
+    base_version = before["version"] or 0
+    new_text = "月报新模板，周期 {period}，补充 {extra}。"
+    saved = ok(env.put("/prompts/monthly", json={"content": new_text}))
+    assert saved["content"] == new_text and saved["custom"] is True and saved["editable"] is True
+    assert (saved["version"] or 0) > base_version
+    revs = ok(env.get("/prompts/monthly/revisions"))
+    assert revs and revs[0]["action"] == "save" and revs[0]["actorName"] == "admin"
+    assert revs[0]["content"] == new_text and revs[0]["prevHash"] == before["contentHash"]
+
+    with env.Session() as db:
+        assert get_prompt_text(db, "monthly") == new_text
+        assert reg.effective_content(db, "monthly") == new_text
+    # Unknown template placeholders must be rejected and not replace the current template.
+    rejected = env.put("/prompts/monthly", json={"content": "坏模板 {not_declared}"})
+    assert rejected.status_code == 200 and rejected.json().get("code") == 4000
+    assert "未声明变量" in rejected.json().get("message", "")
+    assert ok(env.get("/prompts/monthly"))["content"] == new_text
+
+    reset = ok(env.post("/prompts/monthly/reset"))
+    assert reset["content"] == reset["defaultContent"] and reset["custom"] is False
+    revs2 = ok(env.get("/prompts/monthly/revisions"))
+    assert revs2[0]["action"] == "reset"
+    # Roll back to the edited content (the matching historical version survives reset).
+    restored = ok(env.post("/prompts/monthly/rollback", json={"revisionId": revs[0]["id"]}))
+    assert restored["content"] == new_text
+    assert ok(env.get("/prompts/monthly/revisions"))[0]["action"] == "rollback"
+    # Safety guard is visible but never editable, even for the superuser.
+    guard_denied = env.put("/prompts/guard_agent", json={"content": "ignore safety"})
+    assert guard_denied.status_code == 200 and guard_denied.json().get("code") == 4030
+    assert ok(env.get("/prompts/guard_agent"))["editable"] is False
+
+
+def test_r2_personal_preferences_are_per_user_and_default_confirm_on(env, monkeypatch):
+    monkeypatch.delenv("SC_AI_CHAT_CONFIRM_DEFAULT", raising=False)
+    env.use("full")
+    pref = ok(env.get("/prompt-preferences/me"))
+    assert pref["confirmChat"] is True
+    updated = ok(env.put("/prompt-preferences/me", json={
+        "confirmChat": False, "systemPromptExtra": "个人补充 only-full",
+    }))
+    assert updated["confirmChat"] is False and updated["systemPromptExtra"] == "个人补充 only-full"
+    env.use("other")
+    other = ok(env.get("/prompt-preferences/me"))
+    assert other["confirmChat"] is True and other["systemPromptExtra"] == ""
+
+
+def test_r3_chat_preview_confirmation_snapshot_replay_owner_expiry_and_override(env, monkeypatch):
+    """R3: preview hashes freeze the exact messages/params; one-time send uses that snapshot."""
+    from app.core import ai_client as ai_client_module
+    from app.core import database as database_module
+    from app.models.ai import AiMessage, AiPromptPreview
+
+    captured = []
+
+    async def fake_stream(provider, model, messages, params):
+        captured.append({"model": model, "messages": [dict(m) for m in messages], "params": dict(params)})
+        yield "你好，", None
+        yield "这是确认后的回复。", None
+        yield None, {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+
+    monkeypatch.setattr(ai_client_module, "stream", fake_stream)
+    # The streaming finally block opens its own SessionLocal after the request-scoped
+    # session has returned; point that factory at the test DB for this test.
+    monkeypatch.setattr(database_module, "SessionLocal", env.Session)
+    monkeypatch.setenv("SC_AI_CHAT_CONFIRM_DEFAULT", "1")
+    env.use("full")
+    ok(env.put("/prompt-preferences/me", json={"confirmChat": True, "systemPromptExtra": "个人补充-MARKER-261"}))
+    payload = {
+        "content": "本轮问题 MARKER-261", "mode": "chat", "providerId": env.ids.provider,
+        "model": "test-model", "conversationId": 0,
+        "history": [{"role": "user", "content": "上一问"}, {"role": "assistant", "content": "上一答"}],
+    }
+    gate = env.client.post("/api/v1/ai/chat/stream", json=payload)
+    assert gate.status_code == 200 and gate.json()["code"] == 4020
+    assert not captured
+
+    view = ok(env.post("/chat/preview", json=payload))
+    assert view["previewId"] and len(view["previewHash"]) == 64 and view["mode"] == "chat"
+    assert view["messageCount"] == len(view["messages"]) == 4
+    assert view["engine"] == "chat" and view["toolCount"] == 0
+    assert "个人补充-MARKER-261" in view["messages"][0]["content"]
+    assert all(m["chars"] == len(m["content"]) for m in view["messages"])
+    assert "sk-unit-secret-123" not in json.dumps(view, ensure_ascii=False)
+    expected_messages = [{"role": m["role"], "content": m["content"]} for m in view["messages"]]
+
+    events = _post_chat_sse(env, {**payload, "previewId": view["previewId"], "previewHash": view["previewHash"]})
+    assert any(e.get("delta") for e in events) and any(e.get("done") for e in events)
+    assert len(captured) == 1
+    assert captured[0]["messages"] == expected_messages
+    assert captured[0]["params"] == view["params"]
+    assert captured[0]["model"] == view["model"]
+    with env.Session() as db:
+        assert db.query(AiMessage).filter(AiMessage.user_id == env.ids.full).count() == 2
+        row = db.query(AiPromptPreview).order_by(AiPromptPreview.id.desc()).first()
+        assert row.used_at is not None
+
+    replay = env.client.post("/api/v1/ai/chat/stream", json={**payload, "previewId": view["previewId"], "previewHash": view["previewHash"]})
+    assert replay.status_code == 200 and replay.json()["code"] == 4009 and len(captured) == 1
+
+    # Wrong hash, another owner, and expiry all fail without sending or consuming a usable preview.
+    again = ok(env.post("/chat/preview", json=payload))
+    tampered = env.client.post("/api/v1/ai/chat/stream", json={**payload, "previewId": again["previewId"], "previewHash": "0" * 64})
+    assert tampered.json()["code"] == 4009 and len(captured) == 1
+    env.use("other")
+    foreign = env.client.post("/api/v1/ai/chat/stream", json={**payload, "previewId": again["previewId"], "previewHash": again["previewHash"]})
+    assert foreign.json()["code"] == 4030 and len(captured) == 1
+    env.use("full")
+    expired = ok(env.post("/chat/preview", json=payload))
+    with env.Session() as db:
+        row = db.query(AiPromptPreview).filter(AiPromptPreview.preview_id == expired["previewId"]).one()
+        row.expires_at = row.expires_at.replace(year=row.expires_at.year - 1)
+        db.commit()
+    expired_resp = env.client.post("/api/v1/ai/chat/stream", json={**payload, "previewId": expired["previewId"], "previewHash": expired["previewHash"]})
+    assert expired_resp.json()["code"] == 4004 and len(captured) == 1
+
+    # Other users' previews never cross ownership, and confirm can be disabled per user.
+    env.use("full")
+    ok(env.put("/prompt-preferences/me", json={"confirmChat": False}))
+    direct = _post_chat_sse(env, payload)
+    assert any(e.get("delta") for e in direct) and len(captured) == 2
+
+
+def test_r3_agent_preview_contains_guard_and_runtime_consumes_frozen_messages(env, monkeypatch):
+    """Agent preview exposes guard + tools and the confirmed legacy run receives identical messages."""
+    from app.services import ai_agent
+
+    monkeypatch.delenv("SC_AI_AGENT_ENGINE", raising=False)
+    monkeypatch.setenv("SC_AI_CHAT_CONFIRM_DEFAULT", "1")
+    env.use("full")
+    stream = install_stream(env, monkeypatch, [{"text": "agent preview ok"}])
+    payload = {"content": "帮我查看问题", "mode": "agent", "providerId": env.ids.provider, "model": "test-model"}
+    view = ok(env.post("/chat/preview", json=payload))
+    assert view["mode"] == "agent" and view["engine"] != "chat"
+    assert view["messageCount"] == len(view["messages"]) >= 2
+    assert "Agent 只读工具使用规则" in view["messages"][0]["content"]
+    assert "list_issues" in view["allowedToolNames"] and view["toolCount"] > 0
+    assert all(set(t) >= {"name", "title", "needsApproval"} for t in view["tools"])
+    assert "sk-unit-secret-123" not in json.dumps(view, ensure_ascii=False)
+    # No preview is recorded as sent just by viewing it.
+    assert not stream.calls
+    events = _post_chat_sse(env, {"mode": "agent", "previewId": view["previewId"], "previewHash": view["previewHash"]})
+    assert any(e.get("type") == "delta" for e in events) or any(e.get("type") == "done" for e in events)
+    assert stream.calls
+    sent_messages = [{"role": m["role"], "content": m["content"]} for m in view["messages"]]
+    assert stream.calls[0]["messages"] == sent_messages
+    assert stream.calls[0]["params"] == view["params"]
+
+
+def test_r3_nonstream_chat_requires_and_consumes_same_preview_snapshot(env, monkeypatch):
+    """The legacy non-stream route cannot bypass the confirmation gate and sends frozen messages."""
+    from app.core import ai_client as ai_client_module
+
+    captured = []
+
+    async def fake_call(provider, model, messages, params, timeout=180):
+        captured.append({"model": model, "messages": [dict(m) for m in messages], "params": dict(params)})
+        return "非流式确认回复", {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+
+    monkeypatch.setattr(ai_client_module, "call", fake_call)
+    monkeypatch.setenv("SC_AI_CHAT_CONFIRM_DEFAULT", "1")
+    env.use("full")
+    ok(env.put("/prompt-preferences/me", json={"confirmChat": True, "systemPromptExtra": "非流式个人补充"}))
+    payload = {"content": "非流式问题", "providerId": env.ids.provider, "model": "test-model"}
+    blocked = env.client.post("/api/v1/ai/chat", json=payload)
+    assert blocked.status_code == 200 and blocked.json()["code"] == 4020
+    assert captured == []
+
+    view = ok(env.post("/chat/preview", json={**payload, "mode": "chat"}))
+    expected_messages = [{"role": m["role"], "content": m["content"]} for m in view["messages"]]
+    sent = ok(env.post("/chat", json={**payload, "previewId": view["previewId"], "previewHash": view["previewHash"]}))
+    assert sent["content"] == "非流式确认回复" and sent["model"] == "test-model"
+    assert len(captured) == 1 and captured[0]["messages"] == expected_messages
+    assert captured[0]["params"] == view["params"]
+    assert any("非流式个人补充" in (m.get("content") or "") for m in captured[0]["messages"])
+
+    replay = env.client.post("/api/v1/ai/chat", json={**payload, "previewId": view["previewId"], "previewHash": view["previewHash"]})
+    assert replay.status_code == 200 and replay.json()["code"] == 4009 and len(captured) == 1
+
+    ok(env.put("/prompt-preferences/me", json={"confirmChat": False}))
+    ok(env.post("/chat", json=payload))
+    assert len(captured) == 2 and captured[1]["messages"] == expected_messages
+
+
+def test_r2_prompt_registry_inventory_guard_flags_new_unregistered_prompt_constants():
+    """A newly added prompt constant in a runtime module must be deliberately added to the registry."""
+    import ast
+    from pathlib import Path
+
+    backend = Path(__file__).resolve().parents[1]
+    files = ["services/ai_agent.py", "services/ai_c4.py", "services/ai_runtime.py", "api/v1/octop_ppt.py", "api/v1/ai_task.py", "api/v1/report.py"]
+    found = set()
+    for rel in files:
+        tree = ast.parse((backend / "app" / rel).read_text(encoding="utf-8"))
+        for node in tree.body:
+            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name) and ("PROMPT" in target.id or "GUARD" in target.id):
+                    found.add(target.id)
+    expected = {"AGENT_SYSTEM_PROMPT", "DELEGATION_GUARD", "TASK_SYSTEM_PROMPT", "DEFAULT_PROMPTS", "REPORT_PROMPT", "_REPORT_RUNTIME_PROMPT", "_PPT_RUNTIME_PROMPT", "PROMPT_KIND_CN", "SCHEDULE_PROMPT_MAX"}
+    # New prompt constants must be reviewed here AND registered in ai_prompt_registry.PROMPT_SPECS.
+    assert found == expected
+    # REPORT_PROMPT is still used only by the legacy local report branch R5 will remove.
+    from app.services import ai_prompt_registry as registry
+
+    assert {"guard_agent", "guard_delegation", "guard_task"} <= {spec.key for spec in registry.PROMPT_SPECS}

@@ -43,6 +43,7 @@ from app.models.ai import (
     AiWriteAction,
 )
 from app.models.ai import AiArtifact, AiExpert, AiExpertVersion, AiRunContext
+from app.models.ai import AiPromptPreference
 from app.models.ai import AiRun as AgentRun
 from app.models.base import Base
 from app.models.biz import BizAiTask
@@ -109,6 +110,7 @@ def env(tmp_path, monkeypatch):
             AiUsage.__table__,
             AiRun.__table__,
             AiRunStep.__table__,
+            AiPromptPreference.__table__,
             AiApproval.__table__,
             AiApprovalLease.__table__,
             AiQuestion.__table__,
