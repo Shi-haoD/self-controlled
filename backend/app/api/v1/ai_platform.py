@@ -891,6 +891,41 @@ def get_run_detail(
     from app.models.ai import AiRunSkillManifest
     manifest = db.query(AiRunSkillManifest).filter(AiRunSkillManifest.run_id == run.id).first()
     base["context"] = ai_experts.run_context_dict(ctx, manifest) if ctx is not None else None
+    # R5: expose the same persisted S0–S6 workflow trace as the report task detail,
+    # so /ai/runs/{id} is not empty while the report task has full stages (and vice versa).
+    from app.services import ai_report_workflow as _report_workflow
+    wf = _report_workflow.workflow_public_by_run(db, run.id)
+    base["workflow"] = wf
+    base["workflowStages"] = wf.get("stages") if wf else []
+    if wf:
+        request_snapshot = _report_workflow.request_snapshot_for_workflow(wf)
+        base["requestSnapshot"] = request_snapshot
+        # Compare the stored conversation user message with the frozen request snapshot.
+        # This is an explicit server-side consistency check, not a second source of truth.
+        matched = False
+        user_message_id = None
+        if run.assistant_message_id:
+            assistant_message = db.get(AiMessage, run.assistant_message_id)
+            if assistant_message is not None:
+                user_message = (
+                    db.query(AiMessage)
+                    .filter(
+                        AiMessage.conversation_id == assistant_message.conversation_id,
+                        AiMessage.role == "user",
+                        AiMessage.id < assistant_message.id,
+                    )
+                    .order_by(AiMessage.id.desc())
+                    .first()
+                )
+                if user_message is not None:
+                    user_message_id = user_message.id
+                    matched = user_message.content == request_snapshot.get("prompt")
+        base["requestSnapshotCheck"] = {
+            "userMessageContentMatches": bool(matched),
+            "conversationUserMessageId": user_message_id,
+            "assistantMessageId": run.assistant_message_id,
+            "messagesHash": request_snapshot.get("messagesHash"),
+        }
     return success_response(data=base)
 
 

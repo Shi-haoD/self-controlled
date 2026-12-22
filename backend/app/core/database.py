@@ -45,6 +45,8 @@ from app.models.ai import (
     AiMessage,
     AiProvider,
     AiQuestion,
+    AiReportStage,
+    AiReportWorkflow,
     AiRun,
     AiRunContext,
     AiRunLease,

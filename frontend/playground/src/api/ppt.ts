@@ -140,6 +140,59 @@ export interface OctopPromptPreview {
   warnings?: string[];
 }
 
+/** 一次 S0–S6 报告工作流的持久化阶段记录。 */
+export interface OctopWorkflowStage {
+  id?: number;
+  taskId?: string;
+  key: string;
+  name?: string;
+  status?: string;
+  attempt?: number;
+  startedAt?: number | null;
+  finishedAt?: number | null;
+  durationMs?: number;
+  providerName?: string;
+  model?: string;
+  inputSummary?: string;
+  inputRef?: any;
+  outputText?: string;
+  outputJson?: any;
+  error?: string | null;
+  usage?: Record<string, any>;
+  events?: Array<Record<string, any>>;
+  createTime?: number | null;
+  updateTime?: number | null;
+}
+
+/** 报告/PPT 工作流在数据库中的唯一可信轨迹（和任务列表共用 AiReportWorkflow）。 */
+export interface OctopWorkflow {
+  id?: string;
+  taskId?: string;
+  userId?: number;
+  conversationId?: number | null;
+  runId?: number | null;
+  previewId?: string;
+  status?: string;
+  retryable?: boolean;
+  title?: string;
+  reportKind?: string;
+  format?: string;
+  stageKey?: string;
+  stageTitle?: string;
+  attempts?: number;
+  error?: string;
+  createdAt?: number;
+  startedAt?: number;
+  finishedAt?: number | null;
+  heartbeatAt?: number;
+  snapshot?: Record<string, any>;
+  state?: Record<string, any>;
+  markdown?: string;
+  artifactId?: number | null;
+  docId?: number | null;
+  stages?: OctopWorkflowStage[];
+}
+
 export const pptApi = {
   list: () => requestClient.get<PptTemplate[]>('/biz/pptTemplates'),
 
@@ -240,6 +293,8 @@ export const pptApi = {
     requestClient.get('/report/ppt/octop/tasks', { params: { limit } }),
   octopTask: (id: string) =>
     requestClient.get<any>(`/report/ppt/octop/task/${id}`, { timeout: 30_000 }),
+  octopTaskRetry: (id: string) =>
+    requestClient.post<any>(`/report/ppt/octop/task/${id}/retry`, {}, { timeout: 30_000 }),
 
   /** octop 专家：写文字报告（Markdown） */
   octopReport: (body: any) =>

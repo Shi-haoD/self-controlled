@@ -752,3 +752,65 @@ class AiPromptPreview(Base):
     expires_at = Column(DateTime, nullable=False, index=True)
     used_at = Column(DateTime, nullable=True)
     create_time = Column(DateTime, default=datetime.now)
+
+
+class AiReportWorkflow(Base):
+    """持久化的文字报告工作流（S0–S6 状态、输出与可恢复快照）。"""
+
+    __tablename__ = "ai_report_workflow"
+
+    id = Column(Integer, primary_key=True, index=True)
+    task_id = Column(String(32), nullable=False, unique=True, index=True)
+    user_id = Column(Integer, ForeignKey("sys_user.id"), nullable=False, index=True)
+    conversation_id = Column(Integer, nullable=True)
+    run_id = Column(Integer, nullable=True, index=True)
+    preview_id = Column(String(64), nullable=True)
+    status = Column(String(24), nullable=False, default="running", index=True)
+    stage_key = Column(String(16), nullable=True)
+    stage_title = Column(String(200), nullable=False, default="")
+    attempts = Column(Integer, nullable=False, default=1)
+    lease_token = Column(String(64), nullable=True)
+    heartbeat_at = Column(DateTime, nullable=False, default=datetime.now, index=True)
+    started_at = Column(DateTime, nullable=False, default=datetime.now)
+    finished_at = Column(DateTime, nullable=True)
+    error = Column(Text, nullable=True)
+    title = Column(String(200), nullable=False, default="")
+    report_kind = Column(String(32), nullable=False, default="monthly")
+    format = Column(String(16), nullable=False, default="md")
+    snapshot = Column(_AI_JSON, nullable=False)
+    state = Column(_AI_JSON, nullable=False, default=dict)
+    markdown = Column(Text, nullable=True)
+    artifact_id = Column(Integer, nullable=True)
+    doc_id = Column(Integer, nullable=True)
+    create_time = Column(DateTime, default=datetime.now, index=True)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class AiReportStage(Base):
+    """报告 S0–S6 阶段记录：每次模型调用/校验/重试/工具事件都落库。"""
+
+    __tablename__ = "ai_report_stage"
+
+    id = Column(Integer, primary_key=True, index=True)
+    workflow_id = Column(Integer, ForeignKey("ai_report_workflow.id"), nullable=False, index=True)
+    task_id = Column(String(32), nullable=False, index=True)
+    stage_key = Column(String(16), nullable=False)
+    stage_name = Column(String(200), nullable=False, default="")
+    status = Column(String(24), nullable=False, default="pending")
+    attempt = Column(Integer, nullable=False, default=0)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    duration_ms = Column(Integer, nullable=False, default=0)
+    provider_name = Column(String(100), nullable=True)
+    model = Column(String(100), nullable=True)
+    input_summary = Column(Text, nullable=False, default="")
+    input_ref = Column(_AI_JSON, nullable=False, default=dict)
+    output_text = Column(Text, nullable=True)
+    output_json = Column(_AI_JSON, nullable=False, default=dict)
+    error = Column(Text, nullable=True)
+    usage = Column(_AI_JSON, nullable=False, default=dict)
+    events = Column(_AI_JSON, nullable=False, default=list)
+    create_time = Column(DateTime, default=datetime.now, index=True)
+    update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (UniqueConstraint("workflow_id", "stage_key", name="uq_ai_report_stage_workflow_key"),)

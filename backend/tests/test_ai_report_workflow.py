@@ -1,0 +1,151 @@
+"""Regression tests for R5 report quality gates and frozen-data digest."""
+import json
+from app.api.v1 import octop_ppt as octop
+from app.services import ai_report_workflow as rwf
+
+
+def _sample_outline():
+    return {"title": "2026 月报", "sections": [
+        {"title": "本月概览", "purpose": "概述", "targetChars": 400, "requiredData": [], "dataKeywords": []},
+        {"title": "项目进展", "purpose": "进展", "targetChars": 400, "requiredData": [], "dataKeywords": []},
+        {"title": "下月计划", "purpose": "计划", "targetChars": 400, "requiredData": [], "dataKeywords": []},
+    ]}
+
+
+def _sample_data_slice():
+    return {"text": "总工时1772.0；项目A524.0；项目B99.5；项目数39；已完成3个；2026-07；22.0；16.0；255.0；248.0；84.5；84.0；32.5", "sources": ["关键指标"]}
+
+
+def test_numeric_traceability_accepts_verifiable_arithmetic_and_rejects_invented_value():
+    outline = _sample_outline()
+    policy = rwf.quality_policy("monthly")
+    slices = [_sample_data_slice() for _ in outline["sections"]]
+    text = (
+        "## 本月概览\n\n"
+        "总工时 1772.0 小时，项目 A 524.0 小时，剩余项目 1248.0 小时；项目 A 比 B 多 424.5 小时。"
+        "共 39 个项目，已完成 3 个，还剩 36 个。2026 年 7 月记录了 22.0 与 16.0 的构成，合计 38.0。"
+        "另有 84.5 与 84.0 合计 168.5，255.0 与 248.0 合计 503.0，39 与 32.5 合计 71.5。"
+    )
+    drafts = [{"title": s["title"], "text": text, "citations": ["关键指标"]} for s in outline["sections"]]
+    markdown = rwf.compose_report_markdown(outline, drafts)
+    det = rwf.deterministic_checks(outline, drafts, markdown, policy, slices, "按大纲写月报")
+    numeric = next(c for c in det["checks"] if c["key"] == "numeric_traceability")
+    assert numeric["passed"] is True, numeric
+    assert "1248.0" in det["derivedNumbers"] and "36" in det["derivedNumbers"]
+    assert "7" not in det["derivedNumbers"]  # 07 in frozen data and 7 in prose are the same direct value
+
+    bad = [{"title": s["title"], "text": text + " 另需 9999 小时。", "citations": ["关键指标"]} for s in outline["sections"]]
+    bad_md = rwf.compose_report_markdown(outline, bad)
+    bad_det = rwf.deterministic_checks(outline, bad, bad_md, policy, slices, "按大纲写月报")
+    bad_numeric = next(c for c in bad_det["checks"] if c["key"] == "numeric_traceability")
+    assert bad_numeric["passed"] is False and "9999" in bad_numeric["detail"]
+
+
+def test_review_prompt_includes_authoritative_frozen_data_and_stops_false_requirements():
+    outline = _sample_outline()
+    policy = rwf.quality_policy("monthly")
+    drafts = [{"title": s["title"], "text": "## %s\n\n正文" % s["title"], "citations": []} for s in outline["sections"]]
+    msgs = rwf.build_review_messages(outline, "## 本月概览", drafts, policy, source_data="SOURCE-ONLY-987 状态=已完成")
+    content = msgs[-1]["content"]
+    assert "SOURCE-ONLY-987" in content and "状态=已完成" in content
+    assert "唯一权威事实来源" in content and "以冻结数据为准" in content
+    assert "数据未提供的指标" in content and "不要要求编造" in content
+    assert "简单加减" in content
+
+
+def test_digest_lists_every_ledger_row_without_truncating_status(monkeypatch):
+    from app.api.v1 import dataset
+    rows = []
+    for i in range(32):
+        status = "待处理" if i < 5 else ("处理中" if i == 5 else "已完成")
+        rows.append({"日期": "2026-12-%02d" % (i + 1), "项目": "项目%02d" % i,
+                     "事项": ("长事项" * 40) if i == 4 else "事项%02d" % i,
+                     "类型": "功能", "紧急度": "高", "状态": status,
+                     "来源": "self-controlled-learning-record-%02d" % i})
+    data = {"rows": rows, "rowCount": 32, "truncated": False, "digest": {"total": 32, "byStatus": {"已完成": 26, "待处理": 5, "处理中": 1}}}
+    monkeypatch.setitem(dataset.DATASETS, "ledger", {"name": "工作台账", "fn": lambda db, user, body: data})
+    md = octop._build_digest(object(), object(), ["ledger"], 2026)
+    detail = [json.loads(line[2:]) for line in md.splitlines() if line.startswith("· ")]
+    assert len(detail) == 32
+    assert sum(1 for r in detail if r["状态"] == "待处理") == 5
+    long_row = next(r for r in detail if r["事项"].startswith("长事项"))
+    assert long_row["状态"] == "待处理" and len(json.dumps(long_row, ensure_ascii=False)) > 220
+    assert json.dumps(rows[4], ensure_ascii=False) in md
+    assert "未返回的行视为未提供" in md
+
+
+def test_digest_marks_hidden_non_ledger_rows_as_not_provided(monkeypatch):
+    from app.api.v1 import dataset
+    rows = [{"项目": "项目%02d" % i, "工时": i} for i in range(25)]
+    data = {"rows": rows, "rowCount": 25, "truncated": False, "digest": {"hours": 300}}
+    monkeypatch.setitem(dataset.DATASETS, "daily_by_project", {"name": "按项目汇总工时", "fn": lambda db, user, body: data})
+    md = octop._build_digest(object(), object(), ["daily_by_project"], 2026)
+    shown = [line for line in md.splitlines() if line.startswith("· ")]
+    assert len(shown) == 20
+    assert "明细仅展示前 20 行 / 共 25 行" in md and "禁止推断" in md
+
+
+def test_numeric_traceability_accepts_verifiable_ratio_and_rejects_invented_ratio():
+    outline = _sample_outline()
+    policy = rwf.quality_policy("monthly")
+    slices = [_sample_data_slice() for _ in outline["sections"]]
+    text = "## 本月概览\n\n总工时 1772.0 小时，覆盖 39 个项目；项目数占总工时的比例按 39.0 ÷ 1772.0 × 100% ≈ 2.2%。"
+    drafts = [{"title": s["title"], "text": text, "citations": ["关键指标"]} for s in outline["sections"]]
+    markdown = rwf.compose_report_markdown(outline, drafts)
+    det = rwf.deterministic_checks(outline, drafts, markdown, policy, slices, "按大纲写月报")
+    numeric = next(c for c in det["checks"] if c["key"] == "numeric_traceability")
+    assert numeric["passed"] is True, numeric
+    assert "2.2%" in det["derivedNumbers"]
+    assert "÷" in det["derivedNumbers"]["2.2%"]
+
+    bad = [{"title": s["title"], "text": text + " 另称占比为 99.9%。", "citations": ["关键指标"]} for s in outline["sections"]]
+    bad_md = rwf.compose_report_markdown(outline, bad)
+    bad_det = rwf.deterministic_checks(outline, bad, bad_md, policy, slices, "按大纲写月报")
+    bad_numeric = next(c for c in bad_det["checks"] if c["key"] == "numeric_traceability")
+    assert bad_numeric["passed"] is False and "99.9%" in bad_numeric["detail"]
+
+
+def test_section_prompt_forbids_process_leak_but_allows_four_operations():
+    outline = _sample_outline()
+    policy = rwf.quality_policy("monthly")
+    msgs = rwf.build_section_messages([{"role": "system", "content": "护栏"}, {"role": "user", "content": "原始要求"}], outline, 0, _sample_data_slice(), policy)
+    text = msgs[-1]["content"]
+    assert "四则运算" in text and "占比" in text and "100%" in text
+    assert "切片" in text and "不要出现" in text
+
+
+def test_numeric_traceability_accepts_natural_language_ratio_with_denominator_and_rejects_unquantified_percent():
+    outline = _sample_outline()
+    policy = rwf.quality_policy("monthly")
+    data = {"text": "工作台账 32 项。缺失功能 20 项；技术债 9 项；风险 2 项；新增需求 1 项。", "sources": ["工作台账"]}
+    slices = [data for _ in outline["sections"]]
+    text = "## 本月概览\n\n按类型看，缺失功能 20 项（62.5%）、技术债 9 项（28.1%）、风险 2 项（6.3%）、新增需求 1 项（3.1%），各项占比均以台账 32 项为分母。"
+    drafts = [{"title": s["title"], "text": text, "citations": ["工作台账"]} for s in outline["sections"]]
+    markdown = rwf.compose_report_markdown(outline, drafts)
+    det = rwf.deterministic_checks(outline, drafts, markdown, policy, slices, "按大纲写月报")
+    numeric = next(c for c in det["checks"] if c["key"] == "numeric_traceability")
+    assert numeric["passed"] is True, numeric
+    assert "28.1%" in det["derivedNumbers"] and "3.1%" in det["derivedNumbers"]
+
+    bad = [dict(d, text=d["text"] + " 另称占比为 99.9%。") for d in drafts]
+    bad_md = rwf.compose_report_markdown(outline, bad)
+    bad_det = rwf.deterministic_checks(outline, bad, bad_md, policy, slices, "按大纲写月报")
+    bad_numeric = next(c for c in bad_det["checks"] if c["key"] == "numeric_traceability")
+    assert bad_numeric["passed"] is False and "99.9%" in bad_numeric["detail"]
+
+
+def test_word_target_is_enforced_as_a_real_interval():
+    outline = _sample_outline()
+    policy = rwf.quality_policy("monthly")
+    assert 1200 == policy["targetMin"] and 9000 == policy["targetMax"]
+    slices = [{"text": "总工时 1772.0", "sources": ["关键指标"]} for _ in outline["sections"]]
+    body = "总工时 1772.0 小时。" * 40
+    drafts = [{"title": s["title"], "text": "## %s\n\n%s" % (s["title"], body), "citations": ["关键指标"]} for s in outline["sections"]]
+    markdown = rwf.compose_report_markdown(outline, drafts)
+    det = rwf.deterministic_checks(outline, drafts, markdown, policy, slices, "按大纲写月报")
+    word = next(c for c in det["checks"] if c["key"] == "word_target")
+    assert word["passed"] is True, word
+    long_markdown = markdown + ("补充说明" * 2000)
+    det2 = rwf.deterministic_checks(outline, drafts, long_markdown, policy, slices, "按大纲写月报")
+    word2 = next(c for c in det2["checks"] if c["key"] == "word_target")
+    assert word2["passed"] is False and "超出目标" in word2["detail"]

@@ -16,9 +16,10 @@ import ModelPicker from '#/components/model-picker/index.vue';
 import { useAvailableModels } from '#/components/model-picker/use-available-models';
 import { requestClient } from '#/api/request';
 import { pptApi } from '#/api/ppt';
-import type { OctopPromptPreview } from '#/api/ppt';
+import type { OctopPromptPreview, OctopWorkflow } from '#/api/ppt';
 import { reportApi } from '#/api/report';
 import { useAuthStore } from '#/store';
+import ReportWorkflowTimeline from './ReportWorkflowTimeline.vue';
 
 const apiBase =
   (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
@@ -83,48 +84,6 @@ const dsList = ref<any[]>([]);
 const dsSel = ref<string[]>(['daily_work', 'daily_by_project']);
 const pptUploading = ref(false);
 const pptOut = ref<any>(null);
-
-const pptHistory = ref<any[]>([]);
-
-function fmtTs(ts?: number) {
-  if (!ts) return '';
-  const d = new Date(ts * 1000);
-  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-}
-
-async function loadPptHistory() {
-  try {
-    const r: any = await pptApi.octopTasks(50);
-    const body = r?.data ?? r;
-    pptHistory.value = Array.isArray(body) ? body : body?.items || [];
-  } catch {
-    pptHistory.value = [];
-  }
-}
-
-function openPptTask(h: any) {
-  pptOpen.value = true;
-  pptTaskId.value = h.id;
-  pptRunning.value = h.status !== 'done' && h.status !== 'error';
-  const did = Number(h.docId || 0) || null;
-  pptDocId.value = did;
-  if (h.title) pptTitle.value = h.title;
-  localStorage.setItem('sc_ppt_task', h.id);
-  pptPages.value = [];
-  rightTab.value = 'steps';
-  // 历史记录点击即可看到成品：先同步状态，再拉预览图并切到预览
-  void (async () => {
-    try {
-      await pollPpt();
-    } catch {
-      /* 忽略 */
-    }
-    if (did) {
-      await loadDocSlides(did);
-      rightTab.value = 'result';
-    }
-  })();
-}
 
 function onRightTab(key: string) {
   rightTab.value = key as any;
@@ -686,6 +645,8 @@ async function loadOctopPages(tid?: string) {
 async function openHistory(it: any) {
   histDetailLoading.value = true;
   histDetail.value = null;
+  pptWorkflow.value = null;
+  pptRetrying.value = false;
   // 先收起 octop 面板：否则普通报告的渲染条件（!pptOpen）不满足，预览会空白
   pptOpen.value = false;
   // 打开历史记录时丢弃尚未确认的提示词预览，避免旧预览盖住历史过程
@@ -707,18 +668,20 @@ async function openHistory(it: any) {
     histDetailLoading.value = false;
     try {
       const d: any = await pptApi.octopTask(tid);
+      pptWorkflow.value = d?.workflow || null;
       pptSteps.value = d?.steps || pptSteps.value;
       if (d?.prompt) pptPrompt.value = String(d.prompt);
       pptRunning.value = String(d?.status || '') === 'running';
       const out = d?.output || {};
       const md = String(out.markdown || '');
       const kind = String(d?.kind || '');
+      octopKind.value = kind === 'ppt' ? 'ppt' : 'report';
       if (kind === 'report' || md) {
         // 文字报告：直接落到报告预览
         pptOpen.value = false;
         result.value = {
           markdown: md,
-          period: it?.period || '',
+          period: it?.period || d?.period || d?.workflow?.snapshot?.entry?.payload?.period || '',
           title: it?.title || d?.title || '',
           aiUsed: true,
           taskId: tid,
@@ -729,7 +692,8 @@ async function openHistory(it: any) {
         } as any;
         editMd.value = md;
         previewFmt.value = (out.format || d?.format || 'md') as any;
-        rightTab.value = 'result';
+        // 新的报告工作流要留在可展开的 S0–S6 过程；旧记录仍可直接看正文。
+        rightTab.value = pptWorkflow.value ? 'steps' : 'result';
         if (!md) message.warning('这条记录没有保存正文（旧数据），只能看执行过程');
       } else {
         pptOpen.value = true;
@@ -783,7 +747,6 @@ async function openHistory(it: any) {
 }
 
 watch(rightTab, (v) => {
-  if (v === 'history' && pptOpen.value) void loadPptHistory();
   if (v === 'history' && !histList.value.length) void loadHistory(true);
 });
 const previewFmt = ref<'docx' | 'md' | 'pdf' | 'pptx'>('md');
@@ -967,35 +930,9 @@ const pptFailed = ref(false);
 const pptErrorText = ref('');
 const pptQc = ref<string[]>([]);
 const pptStartAt = ref(0);
-const nowTick = ref(Date.now());
-let nowTimer: any = null;
-const pptElapsedText = computed(() => {
-  if (!pptStartAt.value) return '';
-  const sec = Math.max(0, Math.floor((nowTick.value - pptStartAt.value * 1000) / 1000));
-  return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
-});
-const pptPhaseText = computed(() => {
-  if (!pptRunning.value) return '';
-  const sec = pptStartAt.value ? (nowTick.value - pptStartAt.value * 1000) / 1000 : 0;
-  if (sec < 60) return '专家正在读模板…';
-  if (sec < 300) return '专家正在逐页改写内容…';
-  return '专家仍在工作（20 页通常 10-20 分钟），可以先去看别的';
-});
-watch(pptRunning, (v) => {
-  if (nowTimer) {
-    clearInterval(nowTimer);
-    nowTimer = null;
-  }
-  if (v) {
-    nowTimer = setInterval(() => {
-      nowTick.value = Date.now();
-    }, 1000);
-  }
-}, { immediate: true });
-onBeforeUnmount(() => {
-  if (nowTimer) clearInterval(nowTimer);
-});
 const pptSteps = ref<any[]>([]);
+const pptWorkflow = ref<OctopWorkflow | null>(null);
+const pptRetrying = ref(false);
 const pptPrompt = ref('');
 // 两阶段：预览只展示服务端组装的最终内容，确认后才创建/启动任务
 const promptOpen = ref(true);
@@ -1142,6 +1079,8 @@ async function pollPpt() {
   }
   try {
     const d = await pptApi.octopTask(pptTaskId.value);
+    pptWorkflow.value = (d as any)?.workflow || null;
+    if (d?.kind) octopKind.value = String(d.kind) === 'ppt' ? 'ppt' : 'report';
     if (!pptStartAt.value && d?.startedAt) pptStartAt.value = Number(d.startedAt);
     pptSteps.value = d?.steps || [];
     if (d?.prompt) pptPrompt.value = String(d.prompt);
@@ -1176,7 +1115,6 @@ async function pollPpt() {
           editMd.value = md;
           previewFmt.value = (out.format || format.value) as any;
           pptOpen.value = false;
-          rightTab.value = 'result';
           message.success('专家已生成报告');
           if (format.value !== 'md') {
             if (out.downloadUrl) {
@@ -1195,7 +1133,6 @@ async function pollPpt() {
         pptPages.value = d.previews;
         pptPageCount.value = d?.pageCount || d.previews.length;
       }
-      rightTab.value = 'result';
       // 预览图要现场转换，给几次重试
       for (let i = 0; i < 4 && pptDocId.value; i++) {
         try {
@@ -1225,6 +1162,26 @@ async function pollPpt() {
   }
 }
 
+/** 仅重试已失败/中断的持久化报告工作流；不会重新消费预览，也不会重跑已完成阶段。 */
+async function retryPptWorkflow() {
+  if (!pptTaskId.value || pptRetrying.value) return;
+  pptRetrying.value = true;
+  try {
+    await pptApi.octopTaskRetry(pptTaskId.value);
+    pptFailed.value = false;
+    pptErrorText.value = '';
+    pptRunning.value = true;
+    pptTickCount = 0;
+    if (pptTimer) clearInterval(pptTimer);
+    pptTimer = setInterval(pollPpt, 2000);
+    void pollPpt();
+  } catch (e: any) {
+    message.error(e?.response?.data?.message || e?.message || '重试失败，请稍后再试');
+  } finally {
+    pptRetrying.value = false;
+  }
+}
+
 async function resetOctopPreviewState(kind: 'ppt' | 'report') {
   octopKind.value = kind;
   pptPreparing.value = true;
@@ -1233,6 +1190,8 @@ async function resetOctopPreviewState(kind: 'ppt' | 'report') {
   pptPreviewError.value = '';
   pptPrompt.value = '';
   pptSteps.value = [];
+  pptWorkflow.value = null;
+  pptRetrying.value = false;
   pptTaskId.value = '';
   pptDocId.value = null;
   pptPages.value = [];
@@ -1349,6 +1308,8 @@ async function confirmOctopPreview() {
     pptErrorText.value = '';
     pptQc.value = [];
     pptSteps.value = [];
+    pptWorkflow.value = null;
+    pptRetrying.value = false;
     pptDocId.value = null;
     pptPages.value = [];
     pptPageCount.value = 0;
@@ -1429,19 +1390,25 @@ onMounted(async () => {
     } catch {
       d0 = null;
     }
+    if (d0) {
+      pptWorkflow.value = d0.workflow || null;
+      if (d0.kind) octopKind.value = String(d0.kind) === 'ppt' ? 'ppt' : 'report';
+      if (d0.prompt) pptPrompt.value = String(d0.prompt);
+    }
     const st0 = String(d0?.status || '').toLowerCase();
     if (!d0 || ['done', 'failed', 'error'].includes(st0)) {
       localStorage.removeItem('sc_ppt_task');
       if (d0) {
-        pptOpen.value = true;
+        pptOpen.value = octopKind.value === 'ppt';
         pptTaskId.value = last;
         pptSteps.value = d0.steps || [];
         pptFailed.value = ['failed', 'error'].includes(st0);
         pptErrorText.value = String(d0.error || '');
-        rightTab.value = pptFailed.value ? 'steps' : 'result';
+        // 刷新后仍先回到持久化过程；展示成品由用户主动切换「结果」。
+        rightTab.value = 'steps';
       }
     } else {
-      pptOpen.value = true;
+      pptOpen.value = octopKind.value === 'ppt';
       pptTaskId.value = last;
       pptRunning.value = true;
       rightTab.value = 'steps';
@@ -1758,7 +1725,7 @@ onMounted(async () => {
           </span>
         </div>
 <div v-if="!digest.records && !digest.hours" class="rounded-md bg-gray-50 px-2 py-2 text-[11px] leading-relaxed text-gray-400 dark:bg-gray-800">
-          旧记录未保存数据摘要；新生成的报告会带「记录 / 工时 / 问题 / 学习 / 计划」统计。
+           此记录没有保存数据摘要统计；新生成的报告会带「记录 / 工时 / 问题 / 学习 / 计划」统计。
         </div>
         <div v-else class="grid grid-cols-2 gap-1.5">
           <div v-for="c in statCards" :key="c.label" class="rounded-md bg-gray-50 px-2 py-1.5 dark:bg-gray-800">
@@ -1833,57 +1800,69 @@ onMounted(async () => {
         <!-- 执行过程 -->
         <!-- PPT 执行过程 -->
         <div
-          v-if="rightTab === 'steps' && (pptOpen || pptSteps.length || pptTaskId || pptPreview)"
-          class="mb-3 rounded-xl bg-white ring-1 ring-gray-200/70 dark:bg-gray-900 dark:ring-gray-700/60"
+          v-if="rightTab === 'steps' && (pptOpen || pptSteps.length || pptTaskId || pptPreview || pptWorkflow)"
+          class="mb-3"
         >
-          <div class="flex items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
-            <span class="text-xs font-medium text-gray-600 dark:text-gray-300">{{ octopKind === 'report' ? 'octop 专家执行过程' : 'PPT 生成过程（octop 专家）' }}</span>
-            <span v-if="pptPreview" class="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700">待确认 · 尚未发送</span>
-            <span v-if="pptRunning" class="animate-pulse text-[11px] font-medium text-blue-600">进行中…</span>
-            <span v-if="pptRunning && pptElapsedText" class="rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700">
-              已等待 {{ pptElapsedText }}
-            </span>
-            <span v-if="pptFailed" class="rounded bg-rose-50 px-1.5 py-0.5 text-[11px] font-medium text-rose-700">生成失败</span>
-            <span v-if="pptQc.length" class="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700" :title="pptQc.join('；')">
-              自检 {{ pptQc.length }} 项待改
-            </span>
-            <span class="text-[11px] text-gray-400">共 {{ pptSteps.length }} 步</span>
-            <span v-if="pptRunning && pptPhaseText" class="truncate text-[11px] text-gray-400">· {{ pptPhaseText }}</span>
-            <div class="ml-auto text-[11px] text-gray-400">
-              {{ pptTaskId ? '任务 ' + pptTaskId : pptPreview ? '尚未发送' : '尚未开始' }}
+          <div class="mb-3 rounded-xl bg-white ring-1 ring-gray-200/70 dark:bg-gray-900 dark:ring-gray-700/60">
+            <div class="flex flex-wrap items-center gap-2 border-b px-3 py-2 dark:border-gray-700">
+              <span class="text-xs font-medium text-gray-600 dark:text-gray-300">{{ octopKind === 'report' ? '报告执行过程' : 'PPT 生成过程（octop 专家）' }}</span>
+              <span v-if="pptPreview" class="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700">待确认 · 尚未发送</span>
+              <span v-if="pptRunning" class="animate-pulse text-[11px] font-medium text-blue-600">进行中…</span>
+              <span v-if="pptFailed" class="rounded bg-rose-50 px-1.5 py-0.5 text-[11px] font-medium text-rose-700">生成失败</span>
+              <span v-if="pptQc.length" class="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700" :title="pptQc.join('；')">
+                自检 {{ pptQc.length }} 项待改
+              </span>
+              <span v-if="pptTaskId" class="text-[11px] text-gray-400">任务 {{ pptTaskId }}</span>
+              <span v-if="pptWorkflow" class="text-[11px] text-gray-400">
+                {{ pptWorkflow.stageKey || '—' }} · {{ pptWorkflow.stageTitle || '等待服务端记录阶段' }}
+              </span>
+              <span v-if="pptFailed && !pptWorkflow" class="rounded bg-rose-50 px-1.5 py-0.5 text-[11px] font-medium text-rose-700">旧记录 · 无完整过程</span>
+              <div class="ml-auto text-[11px] text-gray-400">
+                {{ pptPreview ? '尚未发送' : pptTaskId ? (pptWorkflow ? '阶段与用量来自服务端持久化记录' : '旧记录 · 无完整过程') : '尚未开始' }}
+              </div>
+            </div>
+            <div v-if="pptPrompt" class="border-b px-3 py-2 dark:border-gray-700">
+              <div class="flex items-center gap-2">
+                <span class="text-[11px] font-medium text-gray-600 dark:text-gray-300">{{ pptPreview ? '将发送给专家的完整提示词（请核对）' : '本次实际发送的完整提示词（冻结快照）' }}</span>
+                <span class="text-[11px] text-gray-400">{{ pptPrompt.length }} 字</span>
+                <button class="ml-auto text-[11px] text-primary hover:underline" @click="promptOpen = !promptOpen">
+                  {{ promptOpen ? '收起' : '展开查看全文' }}
+                </button>
+              </div>
+              <pre v-if="promptOpen" class="mt-1 max-h-[520px] overflow-auto whitespace-pre-wrap break-words rounded bg-gray-50 p-2 text-[11px] leading-5 text-gray-600 dark:bg-gray-800 dark:text-gray-300">{{ pptPrompt }}</pre>
+            </div>
+            <div v-if="pptPreview" class="px-3 py-2 text-[11px] text-gray-400">
+              确认并发送后，这里会按 S0–S6 显示真实阶段、输入来源、模型输出与质量门。
+            </div>
+            <div v-else-if="pptTaskId && !pptWorkflow && pptSteps.length" class="px-3 py-2 text-[11px] text-gray-500">
+              <div class="font-medium text-amber-700">旧记录 · 无完整过程</div>
+              <div class="mt-0.5 text-gray-400">该任务早于持久化工作流，只保留了简略步骤；无法恢复每一步的完整输入、输出与质量检查。</div>
+              <details class="mt-1.5">
+                <summary class="cursor-pointer text-gray-500">展开旧任务的简略步骤（{{ pptSteps.length }} 条）</summary>
+                <div class="mt-1 space-y-1">
+                  <div v-for="(s, i) in pptSteps" :key="i" class="flex items-start gap-2 rounded px-1.5 py-1 text-[11px] leading-5">
+                    <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full" :class="['failed', 'fail', 'error'].includes(String(s.status)) ? 'bg-rose-500' : s.status === 'warn' ? 'bg-amber-500' : s.status === 'run' ? 'animate-pulse bg-blue-500' : 'bg-emerald-500'"></span>
+                    <span class="text-gray-700 dark:text-gray-200">{{ s.title }}</span>
+                    <span v-if="s.detail" class="ml-auto max-w-[55%] text-[10px] text-gray-400">{{ s.detail }}</span>
+                  </div>
+                </div>
+              </details>
+            </div>
+            <div v-else-if="pptTaskId && !pptWorkflow && !pptSteps.length && !pptRunning && !pptFailed" class="px-3 py-3 text-[11px] text-gray-400">
+              旧记录没有可恢复的完整执行过程。
+            </div>
+            <div v-else-if="pptFailed && !pptWorkflow" class="px-3 py-2 text-[11px] text-rose-700">
+              <div>生成失败：{{ pptErrorText || '没有产出可用文件' }}</div>
+              <button class="mt-1 rounded border border-rose-300 px-2 py-0.5 text-[11px] text-rose-700 hover:bg-rose-100" @click="generate">重新生成（需再次确认）</button>
+            </div>
+            <div v-else-if="pptRunning && !pptWorkflow" class="px-3 py-2 text-[11px] text-gray-500">
+              正在等待服务端写入阶段记录；页面只展示真实的已保存事件。
+            </div>
+            <div v-else-if="!pptPreview && !pptTaskId" class="px-3 py-6 text-center text-[11px] text-gray-400">
+              左侧选好设置点「生成报告」，这里会显示真实阶段与执行证据。
             </div>
           </div>
-          <div v-if="pptPrompt" class="border-b px-3 py-2 dark:border-gray-700">
-            <div class="flex items-center gap-2">
-              <span class="text-[11px] font-medium text-gray-600 dark:text-gray-300">{{ pptPreview ? '将发送给专家的完整提示词（请核对）' : '发给专家的提示词' }}</span>
-              <span class="text-[11px] text-gray-400">{{ pptPrompt.length }} 字</span>
-              <button class="ml-auto text-[11px] text-primary hover:underline" @click="promptOpen = !promptOpen">
-                {{ promptOpen ? '收起' : '展开查看全文' }}
-              </button>
-            </div>
-            <pre v-if="promptOpen" class="mt-1 max-h-[520px] overflow-auto whitespace-pre-wrap break-words rounded bg-gray-50 p-2 text-[11px] leading-5 text-gray-600 dark:bg-gray-800 dark:text-gray-300">{{ pptPrompt }}</pre>
-          </div>
-          <div class="space-y-1 p-2">
-            <div v-for="(s, i) in pptSteps" :key="i" class="flex items-start gap-2 rounded px-1.5 py-1 text-[11px] leading-5">
-              <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full" :class="['failed', 'fail', 'error'].includes(String(s.status)) ? 'bg-rose-500' : s.status === 'warn' ? 'bg-amber-500' : s.status === 'run' ? 'animate-pulse bg-blue-500' : 'bg-emerald-500'"></span>
-              <span class="text-gray-700 dark:text-gray-200">{{ s.title }}</span>
-              <span v-if="s.detail" class="ml-auto max-w-[55%] truncate text-[10px] text-gray-400">{{ s.detail }}</span>
-            </div>
-            <div v-if="pptPreview && !pptSteps.length" class="px-2 py-2 text-center text-[11px] text-gray-400">
-              确认并发送后，这里会实时显示专家执行步骤
-            </div>
-            <div v-else-if="!pptSteps.length" class="px-2 py-6 text-center text-[11px] text-gray-400">
-              左侧选好设置点「生成报告」，这里会实时显示专家在做什么
-            </div>
-            <div v-else-if="pptFailed" class="mt-1 space-y-1.5 rounded-lg bg-rose-50 px-2.5 py-2 text-[11px] text-rose-700">
-              <div>生成失败：{{ pptErrorText || '未产出可用的 pptx（已排除模板文件）' }}</div>
-              <button class="rounded border border-rose-300 px-2 py-0.5 text-[11px] text-rose-700 hover:bg-rose-100" @click="generate">重新生成（需再次确认）</button>
-            </div>
-            <div v-else-if="pptRunning" class="mt-1 flex items-center gap-2 rounded-lg bg-gray-50 px-2.5 py-2 text-[11px] text-gray-500">
-              <span class="h-1.5 w-1.5 animate-ping rounded-full bg-blue-500"></span>
-              专家还在工作，进度每 20 秒自动刷新；页数多会久一些（20 页约 10-20 分钟）
-            </div>
-          </div>
+          <ReportWorkflowTimeline v-if="pptWorkflow" :workflow="pptWorkflow" :retrying="pptRetrying" @retry="retryPptWorkflow" />
         </div>
 
         <!-- PPT 结果 -->
@@ -2065,42 +2044,6 @@ onMounted(async () => {
 
         <!-- 历史记录 -->
         <div v-if="rightTab === 'history'" class="space-y-3">
-          <div v-if="pptOpen" class="rounded-xl bg-white ring-1 ring-gray-200/70 dark:bg-gray-900 dark:ring-gray-700/60">
-            <div class="flex items-center gap-2 border-b border-gray-100 px-3 py-2 dark:border-gray-700">
-              <span class="text-xs font-semibold">PPT 生成记录（octop 专家）</span>
-              <span class="text-[11px] text-gray-400">点任意一条可在右栏重新打开执行过程</span>
-              <button class="ml-auto rounded-lg border border-gray-200 px-2 py-1 text-[11px] text-gray-600" @click="loadPptHistory()">
-                刷新
-              </button>
-            </div>
-            <div v-if="!pptHistory.length" class="px-3 py-6 text-center text-xs text-gray-400">
-              还没有用专家生成过 PPT
-            </div>
-            <div v-else class="max-h-[42vh] divide-y divide-gray-100 overflow-y-auto dark:divide-gray-800">
-              <div
-                v-for="h in pptHistory"
-                :key="h.id"
-                class="flex cursor-pointer items-center gap-3 px-3 py-2.5 hover:bg-gray-50 dark:hover:bg-gray-800/60"
-                @click="openPptTask(h)"
-              >
-                <span
-                  class="rounded px-1.5 py-0.5 text-[10px]"
-                  :class="
-                    h.status === 'done'
-                      ? 'bg-emerald-100 text-emerald-700'
-                      : h.status === 'error'
-                        ? 'bg-rose-100 text-rose-700'
-                        : 'bg-amber-100 text-amber-700'
-                  "
-                >{{ h.status === 'done' ? '已完成' : h.status === 'error' ? '失败' : '进行中' }}</span>
-                <span class="min-w-0 flex-1 truncate text-xs">{{ h.title }}</span>
-                <span class="text-[11px] text-gray-400">{{ h.pages ? h.pages + ' 页' : '' }}</span>
-                <span class="text-[11px] text-gray-400">{{ h.steps }} 步</span>
-                <span class="text-[11px] text-gray-400">{{ fmtTs(h.createdAt) }}</span>
-              </div>
-            </div>
-          </div>
-
           <div class="flex flex-wrap items-center gap-2">
             <div class="flex items-center gap-1 rounded-lg bg-gray-100 p-1 text-xs dark:bg-gray-800">
               <button
@@ -2139,7 +2082,7 @@ onMounted(async () => {
           <div v-if="histLoading" class="py-16 text-center text-sm text-gray-400">加载中…</div>
           <div v-else-if="!histList.length" class="py-16 text-center text-sm text-gray-400">
             还没有历史记录<br />
-            <span class="text-xs">生成过的报告 / 企微周报都会自动记在这里，服务器重启也不会丢</span>
+            <span class="text-xs">生成过的报告 / 企微周报 / PPT 都会自动记在这里，服务器重启也不会丢</span>
           </div>
           <div v-else class="space-y-2">
             <div
@@ -2158,6 +2101,8 @@ onMounted(async () => {
                   class="text-[11px]"
                   :class="it.status === 'error' ? 'text-rose-600' : it.status === 'running' ? 'text-amber-600' : 'text-emerald-600'"
                 >{{ it.status === 'error' ? '失败' : it.status === 'running' ? '生成中' : '已完成' }}</span>
+                <span v-if="it.hasWorkflow" class="rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] text-emerald-700">S0–S6 持久化过程</span>
+                <span v-else class="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] text-amber-700">旧记录 · 无完整过程</span>
               </div>
               <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-gray-400">
                 <span>{{ it.createdAt }}</span>
@@ -2167,6 +2112,7 @@ onMounted(async () => {
                 <span v-if="it.aiModel" class="truncate">{{ it.aiModel }}</span>
                 <span v-if="it.durationMs">耗时 {{ Math.round(it.durationMs / 1000) }}s</span>
                 <span v-if="it.hasFile" class="text-emerald-600">有导出文件</span>
+                <span v-if="it.stageKey">{{ it.stageKey }} · {{ it.stageTitle || '' }}</span>
               </div>
             </div>
           </div>

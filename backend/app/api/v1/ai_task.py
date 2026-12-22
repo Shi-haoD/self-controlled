@@ -2639,7 +2639,7 @@ def username_of(user: User) -> str:
 
 @router.get(
     "/report/tasks/history",
-    summary="AI 生成历史（分页）",
+    summary="AI 生成历史（分页，统一读取持久化报告工作流）",
     dependencies=[Depends(require_perm("report.ai.view"))],
 )
 async def tasks_history(
@@ -2653,114 +2653,208 @@ async def tasks_history(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    """统一历史：旧 BizAiTask + 新持久化报告/PPT 工作流 + 旧 Octop 临时任务。
+
+    新工作流的所有阶段都保存在 ai_report_workflow / ai_report_stage，不再只依赖
+    JSON 临时文件。列表和详情必须读到同一份数据，因此这里把工作流行直接并入一个
+    排序后的内存集合，再做筛选和分页。旧 JSON 任务仅作为真正没有工作流的旧记录
+    保留（写有 旧记录 · 无完整过程），同 id 的工作流行优先。
+    """
     from datetime import datetime as _dt
+    from app.models.ai import AiReportWorkflow
 
     page = max(1, page)
     page_size = max(1, min(100, page_size))
-    query = db.query(BizAiTask)
     is_admin = is_superuser(current_user, db)
+    qn = (q or "").strip()
+    dt_from = dt_to = None
+    try:
+        dt_from = _dt.strptime(date_from, "%Y-%m-%d") if date_from else None
+    except ValueError:
+        dt_from = None
+    try:
+        dt_to = _dt.strptime(date_to, "%Y-%m-%d") if date_to else None
+    except ValueError:
+        dt_to = None
+
+    def _date_ok(value) -> bool:
+        if value is None:
+            return True
+        d = value.date() if isinstance(value, _dt) else value
+        if dt_from is not None and d < dt_from.date():
+            return False
+        if dt_to is not None and d > dt_to.date():
+            return False
+        return True
+
+    merged: List[Dict[str, Any]] = []
+
+    # 1) 旧 biz_ai_task（本地回顾报告、企微周报等），保留原字段约定。
+    query = db.query(BizAiTask)
     if not is_admin:
         query = query.filter(BizAiTask.user_id == current_user.id)
     if mode:
         query = query.filter(BizAiTask.mode == mode)
     if status:
         query = query.filter(BizAiTask.status == status)
-    if q:
-        like = f"%{q.strip()}%"
+    if qn:
+        like = f"%{qn}%"
         query = query.filter(
             (BizAiTask.title.like(like)) | (BizAiTask.period.like(like)) | (BizAiTask.content.like(like))
         )
-    if date_from:
-        try:
-            query = query.filter(BizAiTask.create_time >= _dt.strptime(date_from, "%Y-%m-%d"))
-        except ValueError:
-            pass
-    if date_to:
-        try:
-            query = query.filter(
-                BizAiTask.create_time < _dt.strptime(date_to, "%Y-%m-%d") + timedelta(days=1)
-            )
-        except ValueError:
-            pass
-    total = query.count()
-    rows = (
-        query.order_by(BizAiTask.create_time.desc(), BizAiTask.id.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-        .all()
-    )
-    items = []
-    for r in rows:
-        items.append(
-            {
-                "taskId": r.task_id,
-                "mode": r.mode or "report",
-                "kind": r.kind or "",
-                "format": r.format or "md",
-                "status": r.status or "done",
-                "title": r.title or (r.period or "") or "（无标题）",
-                "period": r.period or "",
-                "aiUsed": bool(r.ai_used),
-                "aiModel": r.ai_model or "",
-                "promptSource": r.prompt_source or "",
-                "chars": len(r.content or ""),
-                "username": r.username or "",
-                "createdAt": r.create_time.strftime("%Y-%m-%d %H:%M") if r.create_time else "",
-                "durationMs": r.duration_ms or 0,
-                "pageCount": r.page_count or 0,
-                "hasFile": bool(r.output_file_path),
-            }
-        )
-    # 把 octop 专家跑的 PPT 任务也并进来（它们不在 biz_ai_task 里），这样执行记录能看到全过程
-    if page == 1 and (not mode or mode in ("ppt", "")):
+    if dt_from is not None:
+        query = query.filter(BizAiTask.create_time >= dt_from)
+    if dt_to is not None:
+        query = query.filter(BizAiTask.create_time < dt_to + timedelta(days=1))
+    for r in query.order_by(BizAiTask.create_time.desc(), BizAiTask.id.desc()).all():
+        merged.append({
+            "_sort": r.create_time.timestamp() if r.create_time else 0.0,
+            "taskId": r.task_id,
+            "mode": r.mode or "report",
+            "kind": r.kind or "",
+            "format": r.format or "md",
+            "status": r.status or "done",
+            "title": r.title or (r.period or "") or "（无标题）",
+            "period": r.period or "",
+            "aiUsed": bool(r.ai_used),
+            "aiModel": r.ai_model or "",
+            "promptSource": r.prompt_source or "",
+            "chars": len(r.content or ""),
+            "username": r.username or "",
+            "createdAt": r.create_time.strftime("%Y-%m-%d %H:%M") if r.create_time else "",
+            "durationMs": r.duration_ms or 0,
+            "pageCount": r.page_count or 0,
+            "hasFile": bool(r.output_file_path),
+        })
+
+    # 2) 新报告/PPT 持久化工作流（all pages, owner/status filters apply）。
+    wq = db.query(AiReportWorkflow)
+    if not is_admin:
+        wq = wq.filter(AiReportWorkflow.user_id == current_user.id)
+    wf_rows = wq.order_by(AiReportWorkflow.create_time.desc(), AiReportWorkflow.id.desc()).all()
+    workflow_ids = {str(w.task_id) for w in wf_rows}
+    for w in wf_rows:
+        wmode = "ppt" if (str(w.format or "").lower() == "pptx" or str(w.report_kind or "").lower() == "ppt") else "report"
+        if mode and mode != wmode:
+            continue
+        if w.status == "done":
+            wst = "done"
+        elif w.status == "running":
+            wst = "running"
+        elif w.status in ("failed", "interrupted", "cancelled", "error"):
+            wst = "error"
+        else:
+            wst = w.status or "running"
+        if status and status != wst:
+            continue
+        snap = w.snapshot if isinstance(w.snapshot, dict) else {}
+        entry = snap.get("entry") if isinstance(snap.get("entry"), dict) else {}
+        state = w.state if isinstance(w.state, dict) else {}
+        rt = snap.get("runtime") if isinstance(snap.get("runtime"), dict) else {}
+        title = w.title or "（无标题）"
+        period = str(entry.get("period") or snap.get("period") or "")
+        stext = (title + " " + period + " " + (w.markdown or "") + " " + (w.error or "")).lower()
+        if qn and qn.lower() not in stext:
+            continue
+        if not _date_ok(w.create_time):
+            continue
+        dms = 0
+        if w.started_at and w.finished_at:
+            dms = max(0, int((w.finished_at - w.started_at).total_seconds() * 1000))
+        elif w.create_time and w.finished_at:
+            dms = max(0, int((w.finished_at - w.create_time).total_seconds() * 1000))
+        merged.append({
+            "_sort": w.create_time.timestamp() if w.create_time else (w.started_at.timestamp() if w.started_at else 0.0),
+            "taskId": w.task_id,
+            "mode": wmode,
+            "kind": "octop",
+            "format": w.format or "md",
+            "status": wst,
+            "title": title,
+            "period": period,
+            "aiUsed": True,
+            "aiModel": str(rt.get("model") or rt.get("resolvedModel") or state.get("model") or state.get("aiModel") or ""),
+            "promptSource": "提示词库",
+            "chars": len(w.markdown or ""),
+            "username": str(entry.get("username") or ""),
+            "createdAt": w.create_time.strftime("%Y-%m-%d %H:%M") if w.create_time else "",
+            "durationMs": dms,
+            "pageCount": int(state.get("pageCount") or 0),
+            "hasFile": bool(w.artifact_id or w.doc_id or w.markdown),
+            "octopTaskId": w.task_id,
+            "runId": w.run_id,
+            "conversationId": w.conversation_id,
+            "hasWorkflow": True,
+            "workflowStatus": w.status,
+            "retryable": bool(w.status in ("failed", "interrupted")),
+            "stageKey": w.stage_key or "",
+            "stageTitle": w.stage_title or "",
+            "reportKind": w.report_kind or "",
+            "error": w.error or "",
+        })
+
+    # 3) 旧 Octop 临时 JSON 任务：只有真正没有工作流的旧记录才显示。
+    if (not mode or mode == "ppt"):
         try:
             import glob as _glob
-            import json as _json
-
-            oct_items = []
             for fp in _glob.glob("/app/uploads/ppt-tasks/*.json"):
                 try:
-                    tt = _json.load(open(fp, encoding="utf-8"))
+                    with open(fp, encoding="utf-8") as fh:
+                        tt = json.load(fh)
                 except Exception:  # noqa: BLE001
                     continue
-                # octop_ppt 写的任务文件：有 agent 字段，或显式 mode=octop
                 if "agent" not in tt and (tt.get("mode") or "") != "octop":
                     continue
-                stt = tt.get("status") or "running"
+                ttid = str(tt.get("id") or os.path.basename(fp).rsplit(".", 1)[0])
+                if not is_admin and str(tt.get("username") or "").strip() != str(current_user.username or ""):
+                    continue
+                if ttid in workflow_ids or ttid in {str(x.get("taskId") or "") for x in merged if x.get("hasWorkflow")}:
+                    continue
+                raw_status = tt.get("status") or "running"
                 _st = float(tt.get("start") or 0)
-                if stt == "running" and _st and (time.time() - _st) > 1800:
-                    stt = "stale"
+                if raw_status == "running" and _st and (time.time() - _st) > 1800:
+                    raw_status = "stale"
+                stt = "error" if raw_status in ("failed", "error", "stale") else raw_status
                 if status and stt != status:
                     continue
                 title = tt.get("title") or "述职 PPT（octop 专家）"
-                if q and q.strip() not in title:
+                if qn and qn.lower() not in title.lower():
                     continue
                 st = float(tt.get("start") or 0)
-                oct_items.append(
-                    {
-                        "taskId": tt.get("id") or os.path.basename(fp).rsplit(".", 1)[0],
-                        "mode": "ppt",
-                        "kind": "octop",
-                        "format": "pptx",
-                        "status": stt,
-                        "title": title,
-                        "period": "",
-                        "aiUsed": True,
-                        "aiModel": "octop 专家",
-                        "promptSource": "提示词库 · ppt_octop",
-                        "chars": 0,
-                        "username": tt.get("username") or "",
-                        "createdAt": time.strftime("%Y-%m-%d %H:%M", time.localtime(st)) if st else "",
-                        "durationMs": int((float(tt.get("end") or 0) - st) * 1000) if (st and tt.get("end")) else 0,
-                        "pageCount": int(tt.get("pageCount") or tt.get("pages") or 0),
-                        "hasFile": bool(tt.get("docId")),
-                        "octopTaskId": tt.get("id") or "",
-                        "steps": tt.get("steps") or [],
-                    }
-                )
-            oct_items.sort(key=lambda x: x["createdAt"], reverse=True)
-            items = (oct_items + items)[:page_size]
-            total += len(oct_items)
+                if st and not _date_ok(_dt.fromtimestamp(st)):
+                    continue
+                merged.append({
+                    "_sort": st,
+                    "taskId": ttid,
+                    "mode": "ppt",
+                    "kind": "octop",
+                    "format": "pptx",
+                    "status": stt,
+                    "title": title,
+                    "period": "",
+                    "aiUsed": True,
+                    "aiModel": "octop 专家",
+                    "promptSource": "提示词库 · ppt_octop",
+                    "chars": 0,
+                    "username": tt.get("username") or "",
+                    "createdAt": time.strftime("%Y-%m-%d %H:%M", time.localtime(st)) if st else "",
+                    "durationMs": int((float(tt.get("end") or 0) - st) * 1000) if (st and tt.get("end")) else 0,
+                    "pageCount": int(tt.get("pageCount") or tt.get("pages") or 0),
+                    "hasFile": bool(tt.get("docId")),
+                    "octopTaskId": tt.get("id") or "",
+                    "steps": tt.get("steps") or [],
+                    "hasWorkflow": False,
+                    "workflowStatus": raw_status,
+                    "reportKind": "ppt",
+                })
         except Exception as exc:  # noqa: BLE001
-            logger.warning("合并 octop 任务失败：%s", exc)
+            logger.warning("合并 octop 遗留任务失败：%s", exc)
+
+    merged.sort(key=lambda x: x.get("_sort") or 0.0, reverse=True)
+    total = len(merged)
+    start = (page - 1) * page_size
+    items = merged[start:start + page_size]
+    for it in items:
+        it.pop("_sort", None)
+
     return success_response(data={"total": total, "page": page, "pageSize": page_size, "items": items})

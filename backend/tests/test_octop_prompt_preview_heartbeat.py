@@ -16,8 +16,9 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.api.v1 import octop_ppt as octop
-from app.models.ai import AiProvider, AiPromptPreview
+from app.models.ai import AiProvider, AiPromptPreview, AiReportStage, AiReportWorkflow
 from app.models.user import User
+from app.services import ai_report_workflow as rwf
 from app.services import ai_runtime
 
 USER = SimpleNamespace(id=101, username="alice")
@@ -84,6 +85,8 @@ def _isolate_state(monkeypatch, tmp_path):
         future=True,
     )
     AiPromptPreview.__table__.create(engine)
+    AiReportWorkflow.__table__.create(engine)
+    AiReportStage.__table__.create(engine)
     User.__table__.create(engine)
     PreviewSession = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     # The PPT preview prompt is built from the login user's owner row in the
@@ -97,6 +100,7 @@ def _isolate_state(monkeypatch, tmp_path):
         )
         db.commit()
     monkeypatch.setattr(octop, "SessionLocal", PreviewSession)
+    monkeypatch.setattr(rwf, "SessionLocal", PreviewSession)
     monkeypatch.setattr(octop, "_mcp_audit_steps", lambda tid: None)
     monkeypatch.delenv("OCTOP_PREVIEW_TTL", raising=False)
     monkeypatch.delenv("OCTOP_PREVIEW_MAX", raising=False)
@@ -506,8 +510,16 @@ def test_confirmed_worker_consumes_frozen_prompt_and_digest(
 
     assert len(captured) == 1
     call = captured[0]
-    assert call["messages"][-1] == {"role": "user", "content": preview["prompt"]}
-    assert call["user_content"] == preview["prompt"]
+    if kind == "report":
+        # R5 的第一步是 S2 大纲生成：冻结的确认提示词必须原样嵌入提示，
+        # 不得重新拼装/改写，但最外层 user 消息已追加结构化的提纲指令。
+        outline_prompt = call["messages"][-1]["content"]
+        assert preview["prompt"] in outline_prompt
+        assert "结构化大纲" in outline_prompt or "targetChars" in outline_prompt
+        assert call["user_content"] == outline_prompt
+    else:
+        assert call["messages"][-1] == {"role": "user", "content": preview["prompt"]}
+        assert call["user_content"] == preview["prompt"]
     assert preview["dataDigest"] in call["messages"][0]["content"]
     assert call["user_id"] == 101 and call["conversation_id"] == 1
     assert call["model"] == ("report-model" if kind == "report" else "ppt-model")

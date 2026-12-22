@@ -23,7 +23,7 @@ import httpx
 
 from app.core.config import settings
 from app.core.database import SessionLocal
-from app.models.ai import AiApproval, AiQuestion, AiRunContext, AiRunStep
+from app.models.ai import AiApproval, AiQuestion, AiRun, AiRunContext, AiRunStep
 from app.models.user import User
 from app.api.v1 import ai_tools
 from app.services import ai_agent, ai_documents
@@ -301,17 +301,15 @@ def _approval_events(run_id: int, seen: Dict[int, str]) -> List[Dict[str, Any]]:
     return events
 
 
-def _step_events(run_id: int, seen_started: set, seen_done: set) -> List[Dict[str, Any]]:
+def _step_events(run_id: int, seen_started: set, seen_done: set, step_after_id: int = 0) -> List[Dict[str, Any]]:
     """短 Session 读取该 run 的步骤：新行 → tool_start；已完成行 → tool_result。"""
     events: List[Dict[str, Any]] = []
     db = SessionLocal()
     try:
-        steps = (
-            db.query(AiRunStep)
-            .filter(AiRunStep.run_id == run_id)
-            .order_by(AiRunStep.seq.asc(), AiRunStep.id.asc())
-            .all()
-        )
+        query = db.query(AiRunStep).filter(AiRunStep.run_id == run_id)
+        if step_after_id:
+            query = query.filter(AiRunStep.id > int(step_after_id))
+        steps = query.order_by(AiRunStep.seq.asc(), AiRunStep.id.asc()).all()
         for step in steps:
             if step.id not in seen_started:
                 seen_started.add(step.id)
@@ -393,9 +391,10 @@ async def _read_runtime_stream(
     service_token: str,
     payload: Dict[str, Any],
     secrets: List[Any],
+    timeout_seconds: Optional[int] = None,
 ) -> None:
     try:
-        timeout = httpx.Timeout(max(float(RUNTIME_TIMEOUT_SECONDS) + 30.0, 30.0), connect=15.0)
+        timeout = httpx.Timeout(max(float(timeout_seconds or RUNTIME_TIMEOUT_SECONDS) + 30.0, 30.0), connect=15.0)
         headers = {"Authorization": "Bearer " + service_token, "Accept": "text/event-stream"}
         async with AsyncClient(timeout=timeout) as client:
             async with client.stream("POST", url + "/v1/runs", json=payload, headers=headers) as resp:
@@ -430,13 +429,13 @@ async def _read_runtime_stream(
         await queue.put(("reader_error", "AI Runtime 连接失败：" + ai_agent.safe_exception_text(exc, secrets)))
 
 
-async def _poll_steps(queue: "asyncio.Queue[tuple[str, Any]]", run_id: int, seen_started: set, seen_done: set, seen_approvals: Optional[Dict[int, str]] = None, seen_questions: Optional[Dict[int, str]] = None) -> None:
+async def _poll_steps(queue: "asyncio.Queue[tuple[str, Any]]", run_id: int, seen_started: set, seen_done: set, seen_approvals: Optional[Dict[int, str]] = None, seen_questions: Optional[Dict[int, str]] = None, step_after_id: int = 0) -> None:
     approval_state: Dict[int, str] = {} if seen_approvals is None else seen_approvals
     question_state: Dict[int, str] = {} if seen_questions is None else seen_questions
     try:
         while True:
             await asyncio.sleep(max(0.01, float(STEP_POLL_INTERVAL_SECONDS)))
-            for event in _step_events(run_id, seen_started, seen_done):
+            for event in _step_events(run_id, seen_started, seen_done, step_after_id):
                 await queue.put(("step_event", event))
             for event in _approval_events(run_id, approval_state):
                 await queue.put(("step_event", event))
@@ -446,8 +445,8 @@ async def _poll_steps(queue: "asyncio.Queue[tuple[str, Any]]", run_id: int, seen
         raise
 
 
-async def _deadline(queue: "asyncio.Queue[tuple[str, Any]]") -> None:
-    await asyncio.sleep(max(0.01, float(RUNTIME_TIMEOUT_SECONDS)))
+async def _deadline(queue: "asyncio.Queue[tuple[str, Any]]", seconds: Optional[int] = None) -> None:
+    await asyncio.sleep(max(0.01, float(seconds or RUNTIME_TIMEOUT_SECONDS)))
     await queue.put(("timeout", None))
 
 
@@ -526,6 +525,13 @@ async def run_runtime_agent_events(
     expert_meta: Optional[Dict[str, Any]] = None,
     expert_hash: str = "",
     excluded_tool_names: Optional[List[str]] = None,
+    existing_run_id: Optional[int] = None,
+    defer_finalize: bool = False,
+    timeout_seconds: Optional[int] = None,
+    max_model_rounds: Optional[int] = None,
+    max_tool_calls: Optional[int] = None,
+    step_after_id: int = 0,
+    usage_estimate: bool = True,
 ) -> AsyncIterator[Dict[str, Any]]:
     """octop-harness 引擎的一次 Agent run；事件契约与 ai_agent.run_agent_events 一致。"""
     started_at = time.time() if started is None else started
@@ -535,6 +541,9 @@ async def run_runtime_agent_events(
     usage_total: Dict[str, Any] = {}
     status = "error"
     error_msg = ""
+    timeout_budget = max(1, int(timeout_seconds or RUNTIME_TIMEOUT_SECONDS))
+    rounds_budget = max(1, int(max_model_rounds or RUNTIME_MAX_MODEL_ROUNDS))
+    tools_budget = max(0, int(max_tool_calls if max_tool_calls is not None else RUNTIME_MAX_TOOL_CALLS))
 
     def elapsed_ms() -> int:
         return int((time.time() - started_at) * 1000)
@@ -552,25 +561,41 @@ async def run_runtime_agent_events(
 
     trace_id = uuid.uuid4().hex
     engine_version = RUNTIME_ENGINE_VERSION
-    try:
-        run_id = ai_agent.claim_run(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            model=model,
-            lease_token=run_lease_token,
-            engine=RUNTIME_ENGINE,
-            engine_version=engine_version,
-            trace_id=trace_id,
-        )
-    except ai_agent.AgentRunBusy as exc:
-        yield {"type": "error", "error": str(exc), "conversationId": conversation_id}
-        yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": {}}
-        return
-    except Exception as exc:
-        msg = "启动 Agent 失败：" + ai_agent.safe_exception_text(exc, secrets)
-        yield {"type": "error", "error": msg, "conversationId": conversation_id}
-        yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": {}}
-        return
+    reused_run = existing_run_id is not None
+    if reused_run:
+        run_id = int(existing_run_id or 0)
+        try:
+            with SessionLocal() as check_db:
+                prior = check_db.get(AiRun, run_id)
+                if prior is None:
+                    raise ValueError("找不到要续接的运行记录")
+                trace_id = prior.trace_id or trace_id
+                engine_version = prior.engine_version or engine_version
+        except Exception as exc:
+            msg = "续接 Agent 运行失败：" + ai_agent.safe_exception_text(exc, secrets)
+            yield {"type": "error", "error": msg, "conversationId": conversation_id}
+            yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": {}}
+            return
+    else:
+        try:
+            run_id = ai_agent.claim_run(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                model=model,
+                lease_token=run_lease_token,
+                engine=RUNTIME_ENGINE,
+                engine_version=engine_version,
+                trace_id=trace_id,
+            )
+        except ai_agent.AgentRunBusy as exc:
+            yield {"type": "error", "error": str(exc), "conversationId": conversation_id}
+            yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": {}}
+            return
+        except Exception as exc:
+            msg = "启动 Agent 失败：" + ai_agent.safe_exception_text(exc, secrets)
+            yield {"type": "error", "error": msg, "conversationId": conversation_id}
+            yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": {}}
+            return
 
     document_context_token = None
     reader_task: Optional[asyncio.Task] = None
@@ -621,42 +646,43 @@ async def run_runtime_agent_events(
             strict=strict_tool_scope,
         )
 
-        try:
-            ctx_db = SessionLocal()
+        if not reused_run:
             try:
-                ctx_skill = skill_meta or {}
-                ctx_expert = expert_meta or {}
-                ctx = AiRunContext(
-                    run_id=run_id,
-                    conversation_id=conversation_id,
-                    user_id=user_id,
-                    expert_code=ctx_expert.get("code"),
-                    expert_name=ctx_expert.get("name"),
-                    expert_version=str(ctx_expert.get("version")) if ctx_expert.get("version") is not None else None,
-                    expert_hash=expert_hash or "",
-                    skill_id=(int(ctx_skill["id"]) if ctx_skill.get("id") is not None else None),
-                    skill_code=ctx_skill.get("code"),
-                    skill_name=ctx_skill.get("name") or ctx_skill.get("title"),
-                    skill_version=(str(ctx_skill.get("version")) if ctx_skill.get("version") is not None else None),
-                    allowed_tools=list(allowed_names),
-                )
-                ctx_db.add(ctx)
-                ctx_db.flush()
-                from app.services.ai_skill_bindings import save_run_manifest
+                ctx_db = SessionLocal()
+                try:
+                    ctx_skill = skill_meta or {}
+                    ctx_expert = expert_meta or {}
+                    ctx = AiRunContext(
+                        run_id=run_id,
+                        conversation_id=conversation_id,
+                        user_id=user_id,
+                        expert_code=ctx_expert.get("code"),
+                        expert_name=ctx_expert.get("name"),
+                        expert_version=str(ctx_expert.get("version")) if ctx_expert.get("version") is not None else None,
+                        expert_hash=expert_hash or "",
+                        skill_id=(int(ctx_skill["id"]) if ctx_skill.get("id") is not None else None),
+                        skill_code=ctx_skill.get("code"),
+                        skill_name=ctx_skill.get("name") or ctx_skill.get("title"),
+                        skill_version=(str(ctx_skill.get("version")) if ctx_skill.get("version") is not None else None),
+                        allowed_tools=list(allowed_names),
+                    )
+                    ctx_db.add(ctx)
+                    ctx_db.flush()
+                    from app.services.ai_skill_bindings import save_run_manifest
 
-                save_run_manifest(
-                    ctx_db, run_id=run_id, conversation_id=conversation_id, user_id=user_id,
-                    expert_meta=expert_meta, skill_meta=skill_meta, allowed_tools=allowed_names,
-                )
-                ctx_db.commit()
-            finally:
-                ctx_db.close()
-        except Exception as exc:
-            print("Agent run context 保存失败: %s" % exc)
+                    save_run_manifest(
+                        ctx_db, run_id=run_id, conversation_id=conversation_id, user_id=user_id,
+                        expert_meta=expert_meta, skill_meta=skill_meta, allowed_tools=allowed_names,
+                    )
+                    ctx_db.commit()
+                finally:
+                    ctx_db.close()
+            except Exception as exc:
+                print("Agent run context 保存失败: %s" % exc)
 
         document_context_token = ai_documents.bind_run_context(run_id, conversation_id, user_id)
         system_prompt, chat_messages = _split_messages(messages)
-        token_ttl = max(RUN_TOKEN_TTL_SECONDS, int(RUNTIME_TIMEOUT_SECONDS) + 60)
+        token_ttl = max(RUN_TOKEN_TTL_SECONDS, timeout_budget + 60)
         run_token = create_run_token(
             run_id=run_id,
             user_id=user_id,
@@ -674,19 +700,19 @@ async def run_runtime_agent_events(
             "systemPrompt": system_prompt,
             "messages": chat_messages,
             "allowedTools": list(allowed_names),
-            "maxModelRounds": int(RUNTIME_MAX_MODEL_ROUNDS),
-            "maxToolCalls": int(RUNTIME_MAX_TOOL_CALLS),
-            "timeoutSeconds": int(RUNTIME_TIMEOUT_SECONDS),
+            "maxModelRounds": rounds_budget,
+            "maxToolCalls": tools_budget,
+            "timeoutSeconds": timeout_budget,
         }
 
         reader_task = asyncio.create_task(
             _read_runtime_stream(
                 queue, url=runtime_url(), service_token=runtime_service_token(),
-                payload=payload, secrets=secrets,
+                payload=payload, secrets=secrets, timeout_seconds=timeout_budget,
             )
         )
-        poll_task = asyncio.create_task(_poll_steps(queue, run_id, seen_started, seen_done, seen_approvals, seen_questions))
-        deadline_task = asyncio.create_task(_deadline(queue))
+        poll_task = asyncio.create_task(_poll_steps(queue, run_id, seen_started, seen_done, seen_approvals, seen_questions, step_after_id))
+        deadline_task = asyncio.create_task(_deadline(queue, timeout_budget))
 
         while True:
             kind, data = await queue.get()
@@ -705,7 +731,7 @@ async def run_runtime_agent_events(
                     yield {"type": "error", "error": error_msg, "conversationId": conversation_id}
                 break
             if kind == "timeout":
-                error_msg = "AI Runtime 调用超时（超过 %g 秒）" % float(RUNTIME_TIMEOUT_SECONDS)
+                error_msg = "AI Runtime 调用超时（超过 %g 秒）" % float(timeout_budget)
                 status = "error"
                 need_cancel = True
                 if not error_event_emitted:
@@ -812,7 +838,7 @@ async def run_runtime_agent_events(
         if document_context_token is not None:
             ai_documents.reset_run_context(document_context_token)
         reply = "".join(assistant_parts)
-        if not usage_total and reply:
+        if not usage_total and reply and usage_estimate:
             usage_total = {
                 "prompt_tokens": len(user_content or ""),
                 "completion_tokens": len(reply),
@@ -825,25 +851,26 @@ async def run_runtime_agent_events(
             if not usage_total.get("total_tokens"):
                 usage_total["total_tokens"] = int(usage_total.get("prompt_tokens") or 0) + int(usage_total.get("completion_tokens") or 0)
         latency_ms = elapsed_ms()
-        try:
-            ai_agent._finalize_run(
-                run_id=run_id,
-                conversation_id=conversation_id,
-                user_id=user_id,
-                provider_id=provider_id,
-                provider_name=provider_name,
-                model=model,
-                user_content=user_content,
-                assistant_content=reply,
-                usage=usage_total,
-                latency_ms=latency_ms,
-                status=status,
-                error_msg=error_msg,
-                engine=RUNTIME_ENGINE,
-                engine_version=engine_version,
-                trace_id=trace_id,
-            )
-        except Exception as exc:
-            print("Agent run finalize 失败: %s" % exc)
+        if not defer_finalize:
+            try:
+                ai_agent._finalize_run(
+                    run_id=run_id,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                    provider_id=provider_id,
+                    provider_name=provider_name,
+                    model=model,
+                    user_content=user_content,
+                    assistant_content=reply,
+                    usage=usage_total,
+                    latency_ms=latency_ms,
+                    status=status,
+                    error_msg=error_msg,
+                    engine=RUNTIME_ENGINE,
+                    engine_version=engine_version,
+                    trace_id=trace_id,
+                )
+            except Exception as exc:
+                print("Agent run finalize 失败: %s" % exc)
 
-    yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": usage_total}
+    yield {"type": "done", "done": True, "conversationId": conversation_id, "latencyMs": elapsed_ms(), "usage": usage_total, "status": status}

@@ -7,6 +7,7 @@ ai_runtime.run_runtime_agent_events + SQLite 验证 frozen prompt、owner 绑定
 import asyncio
 import json
 import os
+import re
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,19 +15,34 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
 
+
+@compiles(JSONB, "sqlite")
+def _compile_jsonb_for_sqlite(element, compiler, **kw):
+    return "JSON"
+
 from app.api.v1 import ai_task, ai_tools, octop_ppt as octop
+from app.api.v1 import ai_platform
 from app.api.v1 import ppt as ppt_api
-from app.models.ai import AiArtifact, AiConversation, AiDocumentUsage, AiExpert, AiProvider, AiPromptPreview
+from app.models.ai import (
+    AiApproval, AiApprovalLease, AiArtifact, AiConversation, AiDocumentUsage, AiExpert,
+    AiMessage, AiProvider, AiPromptPreview, AiQuestion, AiReportStage, AiReportWorkflow,
+    AiRun, AiRunContext, AiRunLease, AiRunSkillManifest, AiRunStep, AiUsage,
+)
 from app.models.base import Base
-from app.models.biz import BizPptDoc, BizPptTemplate
-from app.models.user import User
-from app.services import ai_documents, ai_runtime
+from app.models.biz import BizAiTask, BizPptDoc, BizPptTemplate
+from app.models.user import Role, User
+from app.services import ai_agent, ai_documents, ai_report_workflow as rwf, ai_runtime
 
 USER = SimpleNamespace(id=101, username="alice")
 OTHER = SimpleNamespace(id=202, username="bob")
-DATA_MD = "# 工作数据摘要\n总工时：123.4h\n项目：Alpha\n"
+DATA_MD = (
+    "# 工作数据摘要\n\n## 关键指标\n总工时：123.4h\n项目：Alpha\n\n"
+    "## 项目进展\n项目：Alpha 已完成阶段交付。\n"
+)
 DOCX_BYTES = b"PK-fake-docx-bytes-for-runtime-report"
 
 
@@ -88,9 +104,23 @@ def env(tmp_path, monkeypatch):
             AiConversation.__table__,
             AiArtifact.__table__,
             AiDocumentUsage.__table__,
+            AiRun.__table__,
+            AiRunStep.__table__,
+            AiRunLease.__table__,
+            AiRunContext.__table__,
+            AiRunSkillManifest.__table__,
+            AiMessage.__table__,
+            AiUsage.__table__,
+            AiApproval.__table__,
+            AiApprovalLease.__table__,
+            AiQuestion.__table__,
             AiPromptPreview.__table__,
+            AiReportWorkflow.__table__,
+            AiReportStage.__table__,
+            BizAiTask.__table__,
             BizPptDoc.__table__,
             BizPptTemplate.__table__,
+            Role.__table__,
             User.__table__,
         ],
     )
@@ -133,6 +163,8 @@ def env(tmp_path, monkeypatch):
         }
 
     monkeypatch.setattr(octop, "SessionLocal", Session)
+    monkeypatch.setattr(rwf, "SessionLocal", Session)
+    monkeypatch.setattr(ai_agent, "SessionLocal", Session)
     monkeypatch.setattr(octop, "TASKS", {})
     monkeypatch.setattr(octop, "TASK_DIR", str(tmp_path / "tasks"))
     monkeypatch.setattr(octop, "_mcp_audit_steps", lambda tid: None)
@@ -173,7 +205,30 @@ def env(tmp_path, monkeypatch):
 
 
 def _runtime_success_events(markdown="# 2026 月报\n正文 42 项。"):
+    """Stage-aware fake for the R5 report workflow.
+
+    Calls are dispatched by the stage marker in the user prompt: S2 returns a
+    valid JSON outline, S3 returns a substantial section draft, and S4 returns
+    a passing strict-JSON quality review. It keeps only digits already present
+    in the frozen data/prompt so deterministic numeric traceability passes.
+    """
+    title = "2026 月报"
+    if isinstance(markdown, str) and markdown.startswith("# "):
+        title = markdown.splitlines()[0][2:].strip() or title
+    outline = {
+        "title": title,
+        "sections": [
+            {"title": "本月概览", "purpose": "总结本月核心指标与整体进展", "targetChars": 400,
+             "requiredData": ["总工时"], "dataKeywords": ["总工时"]},
+            {"title": "项目进展", "purpose": "说明主要项目推进情况", "targetChars": 400,
+             "requiredData": ["项目"], "dataKeywords": ["项目"]},
+            {"title": "下月计划", "purpose": "提出下一阶段可执行的计划", "targetChars": 400,
+             "requiredData": ["项目"], "dataKeywords": ["项目"]},
+        ],
+    }
+
     def build(kwargs):
+        prompt = str((kwargs.get("messages") or [{}])[-1].get("content") or "")
         yield {
             "type": "run_start",
             "runId": 777,
@@ -182,22 +237,42 @@ def _runtime_success_events(markdown="# 2026 月报\n正文 42 项。"):
             "engineVersion": "1.0.15",
             "traceId": "t" * 32,
         }
-        yield {"type": "delta", "delta": markdown.split("正文")[0]}
-        yield {
-            "type": "tool_start",
-            "stepId": 5,
-            "name": "project_overview",
-            "title": "项目总览",
-            "args": {},
-        }
-        yield {"type": "tool_result", "stepId": 5, "ok": True, "result": "ok", "durationMs": 12}
-        yield {"type": "delta", "delta": "正文" + markdown.split("正文", 1)[1]}
+        usage = {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
+        if "【阶段 S2 · 先输出报告大纲，不要写正文】" in prompt:
+            yield {
+                "type": "tool_start",
+                "stepId": 5,
+                "name": "project_overview",
+                "title": "项目总览",
+                "args": {},
+            }
+            yield {"type": "tool_result", "stepId": 5, "ok": True, "result": "ok", "durationMs": 12}
+            yield {"type": "delta", "delta": json.dumps(outline, ensure_ascii=False)}
+        elif "【阶段 S3 · 报告分节撰写：第" in prompt:
+            match = re.search(r"【本节任务】\n标题：([^\n]+)", prompt)
+            sec_title = match.group(1).strip() if match else "正文"
+            seed = (
+                sec_title + "依据已确认的冻结数据切片回顾事实：总工时记录为 123.4 小时，"
+                "主要项目为 Alpha。进展、限制与后续安排均以切片内容为准，不使用未提供的数据。"
+                "本章围绕原始要求说明重点成果、边界条件和执行安排，确保结论能够追溯到冻结数据。"
+            )
+            text = seed
+            while len(re.sub(r"\s+", "", text)) < 650:
+                text += seed
+            yield {"type": "delta", "delta": "\n## " + sec_title + "\n\n" + text}
+        elif "【阶段 S4 · 报告质量复核】" in prompt:
+            yield {"type": "delta", "delta": json.dumps(
+                {"passed": True, "summary": "结构与数字均可追溯，未发现需要修订的问题。", "issues": []},
+                ensure_ascii=False,
+            )}
+        else:
+            yield {"type": "delta", "delta": "ok"}
         yield {
             "type": "done",
             "done": True,
             "conversationId": kwargs["conversation_id"],
             "latencyMs": 88,
-            "usage": {"total_tokens": 100},
+            "usage": usage,
         }
 
     return build
@@ -255,9 +330,21 @@ def test_confirm_uses_octop_harness_frozen_prompt_and_success_artifacts(env, mon
     assert t["status"] == "done" and t["error"] is None and t["finished"] is True
     assert t["engine"] == "octop-harness"
     assert t["runId"] == 777 and t["engineVersion"] == "1.0.15"
-    assert any(s["title"] == "self octop-harness 已启动" for s in t["steps"])
-    assert any(s["title"].startswith("工具 · ") and s["status"] == "run" for s in t["steps"])
-    assert t["output"]["markdown"] == "# 2026 月报\n正文 42 项。"
+    wf = rwf.workflow_public(tid)
+    assert wf and wf["status"] == "done" and wf["runId"] == 777
+    stages = {s["key"]: s for s in wf["stages"]}
+    assert list(stages) == ["S0", "S1", "S2", "S3", "S4", "S5", "S6"]
+    assert all(s["status"] == "ok" for s in stages.values())
+    assert stages["S0"]["outputJson"]["promptSha256"]
+    assert stages["S2"]["outputJson"]["outline"]["sections"]
+    assert len(stages["S3"]["outputJson"]["sections"]) == 3
+    s2_events = stages["S2"]["events"]
+    assert any(e["kind"] == "tool_start" and e.get("tool") == "project_overview" for e in s2_events)
+    assert any(e["kind"] == "tool_result" and e.get("ok") is True for e in s2_events)
+    assert any(e["kind"] == "run_start" for e in s2_events)
+    assert stages["S4"]["outputJson"].get("deterministic", {}).get("passed") is True
+    assert t["output"]["markdown"].startswith("# 2026 月报")
+    assert "## 本月概览" in t["output"]["markdown"] and "123.4" in t["output"]["markdown"]
     assert t["output"]["engine"] == "octop-harness"
     assert t["output"]["format"] == "docx"
     assert t["output"]["fileName"] == "2026 月报.docx"
@@ -269,7 +356,7 @@ def test_confirm_uses_octop_harness_frozen_prompt_and_success_artifacts(env, mon
     assert env.saved_files and env.saved_files[0]["data"] == DOCX_BYTES
 
     # 传给 runtime 的 run owner / provider / messages 必须正确
-    assert len(captured) == 1
+    assert len(captured) == 5
     call = captured[0]
     assert call["user_id"] == 101
     assert call["provider"].id == env.provider_id
@@ -277,13 +364,14 @@ def test_confirm_uses_octop_harness_frozen_prompt_and_success_artifacts(env, mon
     assert call["model"] == "report-model"
     assert call["provider_id"] == env.provider_id
     assert call["conversation_id"] > 0
-    assert call["messages"][-1] == {"role": "user", "content": preview["prompt"]}
+    assert "【阶段 S2 · 先输出报告大纲，不要写正文】" in call["messages"][-1]["content"]
+    assert preview["prompt"] in call["messages"][-1]["content"]
     system = call["messages"][0]["content"]
     assert call["messages"][0]["role"] == "system"
     assert DATA_MD in system and "【工作数据摘要（冻结预览）】" in system
     assert "inbox/data.md" not in system and "outbox" not in system
     assert "不要调用 write_file" in system
-    assert call["user_content"] == preview["prompt"]
+    assert preview["prompt"] in call["user_content"]
 
     excluded = set(call["excluded_tool_names"])
     assert set(ai_tools.WRITE_TOOL_NAMES) <= excluded
@@ -359,10 +447,11 @@ def test_runtime_report_md_format_and_preview_owner_binding(env, monkeypatch):
         conv = db.query(AiConversation).one()
         assert conv.user_id == 101
     assert DATA_MD in captured[0]["messages"][0]["content"]
-    direct_prompt = captured[0]["messages"][-1]["content"]
-    assert direct_prompt == preview["prompt"]
-    assert "在最终回答中直接输出完整 Markdown 正文" in direct_prompt
-    assert "outbox/report.md" not in direct_prompt and "query_readonly" not in direct_prompt
+    outline_prompt = captured[0]["messages"][-1]["content"]
+    assert preview["prompt"] in outline_prompt
+    assert "【阶段 S2 · 先输出报告大纲，不要写正文】" in outline_prompt
+    assert "在最终回答中直接输出完整 Markdown 正文" in outline_prompt
+    assert "outbox/report.md" not in outline_prompt and "query_readonly" not in outline_prompt
 
 def test_owner_isolation_expiry_and_runtime_config_do_not_consume_preview(env, monkeypatch):
     preview = asyncio.run(octop.octop_prepare(_report_body("docx"), USER))["data"]
@@ -435,29 +524,36 @@ def test_approval_required_is_surfaced_not_auto_approved(env, monkeypatch):
     asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
     tid, payload = threads[0].kwargs["args"]
 
+    staged = _runtime_success_events()
+    injected = {"done": False}
+
     def events(kwargs):
-        yield {"type": "run_start", "runId": 999, "conversationId": kwargs["conversation_id"], "engineVersion": "1.0.15", "traceId": "y" * 32}
-        yield {
-            "type": "approval_required",
-            "approvalId": 9,
-            "runId": 999,
-            "stepId": 3,
-            "name": "write_file",
-            "title": "写入工作区文件",
-            "args": {},
-            "status": "pending",
-        }
-        yield {"type": "approval_resolved", "approvalId": 9, "status": "rejected"}
-        yield {"type": "delta", "delta": "# 报告\n审批被拒后模型仍给出了正文。"}
-        yield {"type": "done", "done": True, "conversationId": kwargs["conversation_id"], "usage": {}}
+        for ev in staged(kwargs):
+            if ev.get("type") == "run_start" and not injected["done"]:
+                injected["done"] = True
+                yield ev
+                yield {
+                    "type": "approval_required",
+                    "approvalId": 9,
+                    "runId": 999,
+                    "stepId": 3,
+                    "name": "write_file",
+                    "title": "写入工作区文件",
+                    "args": {},
+                    "status": "pending",
+                }
+                yield {"type": "approval_resolved", "approvalId": 9, "status": "rejected"}
+            else:
+                yield ev
 
     monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", _fail_runtime_events(events))
     octop._run_report_runtime(tid, payload)
     task = octop.TASKS[tid]
     assert task["status"] == "done"
-    warns = [s for s in task["steps"] if s["title"] == "等待人工审批"]
-    assert warns and warns[0]["status"] == "warn"
-    assert any(s["title"] == "人工审批已处理" for s in task["steps"])
+    wf = rwf.workflow_public(tid)
+    evs = [e for s in wf["stages"] for e in s["events"]]
+    assert any(e["kind"] == "approval_required" for e in evs)
+    assert any(e["kind"] == "approval_resolved" and "rejected" in e.get("detail", "") for e in evs)
     resolved = ai_runtime  # approval_required 没被 worker 当成功自动批准
     assert resolved is ai_runtime
 
@@ -963,7 +1059,8 @@ def test_ppt_confirm_routes_to_runtime_before_consuming_preview(env, monkeypatch
 
 
 def test_ppt_runtime_single_outline_then_native_render_success(env, monkeypatch):
-    rec = _install_ppt_worker_doubles(env, monkeypatch, pages=3)
+    # 无模板生成器会在 3 页大纲后追加 1 页数据图表；最终页数必须如实记成 4。
+    rec = _install_ppt_worker_doubles(env, monkeypatch, pages=4)
     preview = asyncio.run(octop.octop_prepare(_ppt_body(), USER))["data"]
     captured = []
     base_fake = _fail_runtime_events(_ppt_outline_events(_ppt_outline_text()))
@@ -993,7 +1090,7 @@ def test_ppt_runtime_single_outline_then_native_render_success(env, monkeypatch)
     assert task["error"] is None and task["finished"] is True
     assert task["engine"] == "octop-harness" and task["mode"] == "octop" and task["kind"] == "ppt"
     assert task["runId"] == 777 and task["engineVersion"] == "1.0.15"
-    assert task["docId"] and task["pageCount"] == 3
+    assert task["docId"] and task["pageCount"] == 4
     assert task["previews"] and len(task["previews"]) == 2
     assert task["title"] == "季度工作汇报"
     file_name = task["fileName"]
@@ -1002,14 +1099,23 @@ def test_ppt_runtime_single_outline_then_native_render_success(env, monkeypatch)
     assert task["fileUrl"] == "/uploads/ppt-out/%s.pptx" % tid
     assert task["format"] == "pptx"
     out = task["output"]
-    assert out["docId"] == task["docId"] and out["pageCount"] == 3
+    assert out["docId"] == task["docId"] and out["pageCount"] == 4
     assert out["fileName"] == file_name
     assert out["downloadUrl"] == "/api/v1/report/file/" + tid
     assert out["format"] == "pptx" and out["engine"] == "octop-harness"
     assert out["artifactId"] == task["artifactId"]
     assert out["artifactDownloadUrl"] == "/api/v1/ai/artifacts/%d/download" % task["artifactId"]
     assert out["sha256"] and out["sizeBytes"] == len(PPT_RUNTIME_BYTES)
-    assert any(s["title"] == "self octop-harness 已启动" for s in task["steps"])
+    wf = rwf.workflow_public(tid)
+    assert wf["status"] == "done"
+    assert [s["key"] for s in wf["stages"]] == ["S0", "S1", "S2", "S3", "S4", "S5", "S6"]
+    assert all(s["status"] in ("ok", "skipped") for s in wf["stages"]), [(s["key"], s["status"]) for s in wf["stages"]]
+    s2_ok = next(s for s in wf["stages"] if s["key"] == "S2")
+    assert s2_ok["attempt"] == 1 and len(s2_ok["outputJson"]["outline"]) == 3
+    assert next(s for s in wf["stages"] if s["key"] == "S3")["status"] == "skipped"
+    assert next(s for s in wf["stages"] if s["key"] == "S4")["outputJson"]["deterministic"]["passed"] is True
+    s5_ok = next(s for s in wf["stages"] if s["key"] == "S5")
+    assert s5_ok["outputJson"]["outlinePages"] == 3 and s5_ok["outputJson"]["chartPages"] == 1
     assert any(s["title"] == "解析大纲" and s["status"] == "ok" for s in task["steps"])
 
     assert len(captured) == 1
@@ -1056,7 +1162,7 @@ def test_ppt_runtime_single_outline_then_native_render_success(env, monkeypatch)
         doc = db.query(BizPptDoc).one()
         assert doc.id == task["docId"] and doc.name == "季度工作汇报"
         assert doc.username == "alice" and doc.source == "ai" and doc.doc_type == "pptx"
-        assert doc.task_id == tid and doc.slide_count == 3
+        assert doc.task_id == tid and doc.slide_count == 4
         assert doc.file_url == "/uploads/ppt-out/%s.pptx" % tid
         assert doc.template_id is None and doc.cover_color == "#1E293B"
         slides = json.loads(doc.slides)
@@ -1144,10 +1250,12 @@ def test_ppt_runtime_uses_frozen_template_and_trims_to_template_slide_count(env,
         assert doc.template_id == tpl_id and doc.slide_count == 2
 
 
-def test_ppt_runtime_invalid_outline_uses_data_driven_fallback(env, monkeypatch):
+def test_ppt_runtime_invalid_outline_is_retried_then_succeeds(env, monkeypatch):
     tid, payload = _prepare_and_confirm_ppt(monkeypatch)
+    attempts = []
 
     async def fake(**kwargs):
+        attempts.append(kwargs["messages"][-1]["content"])
         yield {
             "type": "run_start",
             "runId": 778,
@@ -1155,18 +1263,54 @@ def test_ppt_runtime_invalid_outline_uses_data_driven_fallback(env, monkeypatch)
             "engineVersion": "1.0.15",
             "traceId": "f" * 32,
         }
+        text = "这不是 JSON，只是一段解释。" if len(attempts) == 1 else _ppt_outline_text()
+        yield {"type": "delta", "delta": text}
+        yield {"type": "done", "done": True, "conversationId": kwargs["conversation_id"], "usage": {"total_tokens": 90}}
+
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", fake)
+    rec = _install_ppt_worker_doubles(env, monkeypatch, pages=3)
+    octop._run_ppt_runtime(tid, payload)
+    task = octop.TASKS[tid]
+    assert task["status"] == "done", task.get("error")
+    assert len(attempts) == 2
+    assert "上一轮 PPT 大纲未通过程序校验" in attempts[1]
+    wf = rwf.workflow_public(tid)
+    s2 = next(s for s in wf["stages"] if s["key"] == "S2")
+    assert s2["status"] == "ok" and s2["attempt"] == 2
+    assert len(s2["outputJson"]["outline"]) == 3
+    assert rec["render"]["outline"]
+    assert any(s["title"] == "大纲校验未通过" and s["status"] == "warn" for s in task["steps"])
+    assert len(s2["outputJson"].get("_priorAttempts") or []) == 1
+    assert "未通过" in (s2["outputJson"]["_priorAttempts"][0].get("error") or "")
+
+
+def test_ppt_runtime_invalid_outline_fails_after_two_repairs_without_fallback(env, monkeypatch):
+    tid, payload = _prepare_and_confirm_ppt(monkeypatch)
+    attempts = []
+
+    async def fake(**kwargs):
+        attempts.append(1)
+        yield {
+            "type": "run_start", "runId": 778, "conversationId": kwargs["conversation_id"],
+            "engineVersion": "1.0.15", "traceId": "f" * 32,
+        }
         yield {"type": "delta", "delta": "这不是 JSON，只是一段解释。"}
         yield {"type": "done", "done": True, "conversationId": kwargs["conversation_id"], "usage": {}}
 
     monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", fake)
-    rec = _install_ppt_worker_doubles(env, monkeypatch, pages=2)
+    rec = _install_ppt_worker_doubles(env, monkeypatch, pages=3)
     octop._run_ppt_runtime(tid, payload)
     task = octop.TASKS[tid]
-    assert task["status"] == "done", task.get("error")
-    assert task["output"]["docId"] == task["docId"]
-    assert rec["render"]["outline"]
-    warns = [s for s in task["steps"] if s["title"] == "解析大纲" and s["status"] == "warn"]
-    assert warns and "改用数据驱动大纲" in warns[0]["detail"]
+    assert task["status"] == "failed" and task["finished"] is True
+    assert "PPT 大纲质量校验连续失败" in task["error"]
+    assert len(attempts) == 3
+    assert "render" not in rec
+    wf = rwf.workflow_public(tid)
+    assert wf["status"] == "failed" and wf["stageKey"] == "S2"
+    s2 = next(s for s in wf["stages"] if s["key"] == "S2")
+    assert s2["status"] == "failed" and s2["attempt"] == 3
+    assert next(s for s in wf["stages"] if s["key"] == "S0")["status"] == "ok"
+    assert all(s["key"] not in ("S3", "S4", "S5", "S6") for s in wf["stages"])
 
 
 def test_ppt_runtime_render_error_is_a_failed_task_without_artifact_or_doc(env, monkeypatch):
@@ -1200,7 +1344,7 @@ def test_ppt_runtime_quota_failure_is_visible_and_does_not_deliver(env, monkeypa
         "run_runtime_agent_events",
         _fail_runtime_events(_ppt_outline_events(_ppt_outline_text())),
     )
-    _install_ppt_worker_doubles(env, monkeypatch, pages=2)
+    _install_ppt_worker_doubles(env, monkeypatch, pages=3)
     now = datetime.now()
     with env.Session() as db:
         db.add_all(
@@ -1230,12 +1374,12 @@ def test_ppt_runtime_oversized_render_is_failed_without_archive(env, monkeypatch
         "run_runtime_agent_events",
         _fail_runtime_events(_ppt_outline_events(_ppt_outline_text())),
     )
-    _install_ppt_worker_doubles(env, monkeypatch, pages=2)
+    _install_ppt_worker_doubles(env, monkeypatch, pages=3)
 
     def huge_render(out_path, *args, **kwargs):
         with open(out_path, "wb") as fh:
             fh.write(b"x" * (ai_documents.MAX_ARTIFACT_BYTES + 1))
-        return 2
+        return 3
 
     monkeypatch.setattr(ai_task, "_render_pptx", huge_render)
     octop._run_ppt_runtime(tid, payload)
@@ -1275,3 +1419,639 @@ def test_ppt_runtime_error_event_is_failed_without_render_or_archive(env, monkey
     assert "render" not in rec
     with env.Session() as db:
         assert db.query(AiArtifact).count() == 0 and db.query(BizPptDoc).count() == 0
+
+
+def test_failed_report_stage_resumes_after_retry_without_rerunning_done_stages(env, monkeypatch):
+    captured = []
+    state = {"fail": True}
+    base = _runtime_success_events()
+
+    def events(kwargs):
+        prompt = str((kwargs.get("messages") or [{}])[-1].get("content") or "")
+        captured.append(prompt)
+        if (
+            state["fail"]
+            and "【阶段 S3 · 报告分节撰写：第" in prompt
+            and "【本节任务】\n标题：项目进展" in prompt
+        ):
+            raise RuntimeError("模拟 S3 第二节中断")
+        for ev in base(kwargs):
+            yield ev
+
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", _fail_runtime_events(events))
+    threads = _spy_threads(monkeypatch)
+    preview = asyncio.run(octop.octop_prepare(_report_body("docx"), USER))["data"]
+    r = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
+    assert r["code"] == 0 and len(threads) == 1
+    tid, payload = threads[0].kwargs["args"]
+
+    octop._run_report_runtime(tid, payload)
+    task = octop.TASKS[tid]
+    assert task["status"] == "failed" and "模拟 S3 第二节中断" in task["error"]
+    wf = rwf.workflow_public(tid)
+    assert wf["status"] == "failed" and wf["stageKey"] == "S3"
+    stages = {s["key"]: s for s in wf["stages"]}
+    assert [stages[k]["status"] for k in ("S0", "S1", "S2")] == ["ok", "ok", "ok"]
+    assert stages["S3"]["status"] == "failed"
+    section_marker = "【本节任务】\n标题："
+    stage_labels = []
+    for item in captured:
+        if "【阶段 S2 · 先输出报告大纲，不要写正文】" in item:
+            stage_labels.append("S2")
+        elif "【阶段 S3 · 报告分节撰写：第" in item:
+            title = item.split(section_marker, 1)[1].split("\n", 1)[0] if section_marker in item else "?"
+            stage_labels.append("S3:" + title)
+        elif "【阶段 S4 · 报告质量复核】" in item:
+            stage_labels.append("S4")
+    assert stage_labels == ["S2", "S3:本月概览", "S3:项目进展"], stage_labels
+
+    state["fail"] = False
+    before = len(captured)
+    with env.Session() as db:
+        retry = asyncio.run(octop.octop_task_retry(tid, db=db, user=USER))
+    assert retry["code"] == 0 and retry["data"]["retried"] is True
+    assert retry["data"]["fromStage"] == "S3" and retry["data"]["attempts"] == 2
+    assert len(threads) == 2
+    tid2, payload2 = threads[1].kwargs["args"]
+    assert tid2 == tid and payload2["_prepared"] == payload["_prepared"]
+
+    octop._run_report_runtime(tid, payload2)
+    assert octop.TASKS[tid]["status"] == "done"
+    wf_done = rwf.workflow_public(tid)
+    assert wf_done["status"] == "done"
+    done_stages = {s["key"]: s for s in wf_done["stages"]}
+    assert all(s["status"] == "ok" for s in done_stages.values())
+    assert done_stages["S2"]["attempt"] == 1 and done_stages["S3"]["attempt"] == 2
+    after = captured[before:]
+    assert len(after) == 4
+    assert not any("【阶段 S2" in p for p in after)
+    assert sum("【阶段 S3" in p for p in after) == 3
+    assert any("【阶段 S4" in p for p in after)
+    with env.Session() as db:
+        assert db.query(AiPromptPreview).filter_by(preview_id=preview["previewId"]).one().used_at is not None
+
+
+def test_stale_running_report_is_interrupted_then_retryable(env, monkeypatch):
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", _fail_runtime_events(_runtime_success_events()))
+    threads = _spy_threads(monkeypatch)
+    preview = asyncio.run(octop.octop_prepare(_report_body("md"), USER))["data"]
+    r = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
+    assert r["code"] == 0 and len(threads) == 1
+    tid, payload = threads[0].kwargs["args"]
+    assert rwf.workflow_get(tid)["status"] == "running"
+
+    with env.Session() as db:
+        row = db.query(AiReportWorkflow).filter_by(task_id=tid).one()
+        row.heartbeat_at = datetime.now() - timedelta(seconds=rwf.REPORT_STALE_SECONDS + 60)
+        db.commit()
+        got = asyncio.run(octop.octop_task(tid, db=db, user=USER))
+        assert got["code"] == 0
+        assert got["data"]["workflow"]["status"] == "interrupted"
+        assert got["data"]["status"] == "failed" and got["data"]["finished"] is True
+        assert "心跳超时" in got["data"]["error"]
+        retry = asyncio.run(octop.octop_task_retry(tid, db=db, user=USER))
+    assert retry["code"] == 0 and retry["data"]["fromStage"] == "S0"
+    assert retry["data"]["attempts"] == 2 and len(threads) == 2
+    tid2, payload2 = threads[1].kwargs["args"]
+    assert tid2 == tid
+    octop._run_report_runtime(tid, payload2)
+    assert octop.TASKS[tid]["status"] == "done"
+    assert rwf.workflow_public(tid)["status"] == "done"
+
+
+def test_real_ai_run_is_finalized_exactly_once_with_aggregated_usage(env, monkeypatch):
+    finalize_calls = []
+    base = _runtime_success_events()
+
+    def events(kwargs):
+        with env.Session() as db:
+            if db.get(AiRun, 777) is None:
+                db.add(
+                    AiRun(
+                        id=777,
+                        conversation_id=int(kwargs["conversation_id"]),
+                        user_id=101,
+                        mode="agent",
+                        status="running",
+                        model="report-model",
+                        engine="octop-harness",
+                        engine_version="1.0.15",
+                        trace_id="t" * 32,
+                    )
+                )
+                db.commit()
+        for ev in base(kwargs):
+            yield ev
+
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", _fail_runtime_events(events))
+    original_finalize = ai_agent._finalize_run
+
+    def spy_finalize(**kwargs):
+        finalize_calls.append(kwargs)
+        return original_finalize(**kwargs)
+
+    monkeypatch.setattr(ai_agent, "_finalize_run", spy_finalize)
+    threads = _spy_threads(monkeypatch)
+    preview = asyncio.run(octop.octop_prepare(_report_body("docx"), USER))["data"]
+    asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
+    tid, payload = threads[0].kwargs["args"]
+    octop._run_report_runtime(tid, payload)
+    assert octop.TASKS[tid]["status"] == "done"
+    assert len(finalize_calls) == 1
+    assert finalize_calls[0]["run_id"] == 777 and finalize_calls[0]["user_content"] == preview["prompt"]
+    assert finalize_calls[0]["usage"]["total_tokens"] == 150
+    assert rwf.workflow_public(tid)["state"]["finalized"] is True
+    with env.Session() as db:
+        run = db.get(AiRun, 777)
+        assert run.status == "success" and run.assistant_message_id
+        msgs = db.query(AiMessage).order_by(AiMessage.id).all()
+        assert [m.role for m in msgs] == ["user", "assistant"]
+        assert msgs[0].content == preview["prompt"]
+        assert msgs[1].content == octop.TASKS[tid]["output"]["markdown"]
+        usage = db.query(AiUsage).one()
+        assert usage.scene == "agent" and usage.total_tokens == 150
+        assert usage.prompt_tokens == 50 and usage.completion_tokens == 100
+        assert db.query(AiConversation).one().message_count == 2
+        detail = ai_platform.get_run_detail(777, db=db, current_user=db.get(User, 101))
+        assert detail["code"] == 0
+        request_snapshot = detail["data"]["requestSnapshot"]
+        assert request_snapshot["messageCount"] == 2
+        assert request_snapshot["messagesHash"]
+        assert request_snapshot["prompt"] == preview["prompt"]
+        assert detail["data"]["requestSnapshotCheck"]["userMessageContentMatches"] is True
+        assert detail["data"]["workflowStages"] == detail["data"]["workflow"]["stages"]
+
+
+def test_unknown_report_usage_stays_unknown_not_zero(env, monkeypatch):
+    base = _runtime_success_events()
+
+    def events(kwargs):
+        for ev in base(kwargs):
+            if ev.get("type") == "done":
+                ev = dict(ev)
+                ev["usage"] = {}
+            yield ev
+
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", _fail_runtime_events(events))
+    threads = _spy_threads(monkeypatch)
+    preview = asyncio.run(octop.octop_prepare(_report_body("md"), USER))["data"]
+    asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
+    tid, payload = threads[0].kwargs["args"]
+    octop._run_report_runtime(tid, payload)
+    task = octop.TASKS[tid]
+    assert task["status"] == "done" and task.get("usage") is None
+    wf = rwf.workflow_public(tid)
+    assert wf["status"] == "done" and not wf["state"].get("usageTotal")
+    assert all(not s["usage"] for s in wf["stages"])
+
+
+def _history_workflow(db, *, task_id, user_id, title, status, kind, fmt, when,
+                      markdown="", period="2026-12", stage_key="S6", error=None,
+                      doc_id=None, page_count=0):
+    """Seed the persisted workflow fields the unified history reads directly."""
+    w = AiReportWorkflow(
+        task_id=task_id, user_id=user_id, status=status, stage_key=stage_key,
+        stage_title="阶段 " + str(stage_key), attempts=1,
+        heartbeat_at=when, started_at=when,
+        finished_at=when if status in ("done", "failed", "interrupted") else None,
+        error=error, title=title, report_kind=kind, format=fmt,
+        snapshot={"entry": {"period": period, "username": "alice"},
+                  "runtime": {"model": "deepseek-chat"}},
+        state={"pageCount": page_count}, markdown=markdown, doc_id=doc_id,
+        create_time=when,
+    )
+    db.add(w)
+    return w
+
+
+def test_unified_history_merges_workflow_and_legacy_rows_paginates_filters_and_admin(env, monkeypatch):
+    import glob
+    monkeypatch.setattr(glob, "glob", lambda _pattern: [])
+    with env.Session() as db:
+        alice = db.get(User, 101)
+        bob = db.get(User, 202)
+        assert alice is not None and bob is not None
+        monthly_body = "2026 年十二月已完成交付，工时 123.4 小时。"
+        db.add(BizAiTask(
+            task_id="hist-legacy-1", user_id=101, username="alice", mode="report",
+            kind="monthly", format="md", status="done", period="2026-10",
+            title="旧月报 2026-10", content="旧月报正文", ai_used=True,
+            ai_model="old-model", prompt_source="default",
+            create_time=datetime(2026, 12, 22, 10, 0), duration_ms=1234,
+            page_count=0,
+        ))
+        db.add(BizAiTask(task_id="hist-legacy-bob", user_id=202, username="bob", mode="report",
+                         kind="monthly", format="md", status="done", title="Bob 的旧月报",
+                         content="只给 Bob", create_time=datetime(2026, 12, 22, 9, 0)))
+        _history_workflow(db, task_id="hist-monthly-1", user_id=101, title="十二月月报",
+                          status="done", kind="monthly", fmt="md",
+                          when=datetime(2026, 12, 22, 12, 0), markdown=monthly_body,
+                          stage_key="S6")
+        _history_workflow(db, task_id="hist-weekly-fail", user_id=101, title="周报失败示例",
+                          status="failed", kind="weekly", fmt="docx",
+                          when=datetime(2026, 12, 22, 13, 0), period="2026-W51",
+                          stage_key="S2", error="模拟失败")
+        _history_workflow(db, task_id="hist-ppt-1", user_id=101, title="年度述职 PPT",
+                          status="done", kind="ppt", fmt="pptx",
+                          when=datetime(2026, 12, 22, 14, 0), doc_id=9, page_count=12)
+        _history_workflow(db, task_id="hist-bob-1", user_id=202, title="Bob 的机密月报",
+                          status="done", kind="monthly", fmt="md",
+                          when=datetime(2026, 12, 22, 15, 0), markdown="Bob secret")
+        db.commit()
+
+        def call(**kw):
+            args = dict(mode="", status="", q="", date_from="", date_to="",
+                        page=1, page_size=20, db=db, current_user=alice)
+            args.update(kw)
+            return asyncio.run(ai_task.tasks_history(**args))["data"]
+
+        first = call(page=1, page_size=2)
+        assert first["total"] == 4 and len(first["items"]) == 2
+        assert [x["taskId"] for x in first["items"]] == ["hist-ppt-1", "hist-weekly-fail"]
+        ppt = first["items"][0]
+        assert ppt["mode"] == "ppt" and ppt["hasWorkflow"] is True
+        assert ppt["workflowStatus"] == "done" and ppt["pageCount"] == 12
+        assert ppt["hasFile"] is True and ppt["stageKey"] == "S6"
+        failed = first["items"][1]
+        assert failed["status"] == "error" and failed["workflowStatus"] == "failed"
+        assert failed["retryable"] is True and failed["error"] == "模拟失败"
+        assert failed["mode"] == "report" and failed["stageKey"] == "S2"
+        assert all(x["taskId"] != "hist-bob-1" for x in first["items"])
+
+        second = call(page=2, page_size=2)
+        assert [x["taskId"] for x in second["items"]] == ["hist-monthly-1", "hist-legacy-1"]
+        m = second["items"][0]
+        assert m["chars"] == len(monthly_body) and m["period"] == "2026-12"
+        assert m["aiModel"] == "deepseek-chat" and m["hasWorkflow"] is True
+        assert m["stageKey"] == "S6" and m["title"] == "十二月月报"
+        legacy = second["items"][1]
+        assert not legacy.get("hasWorkflow") and legacy["period"] == "2026-10"
+        assert legacy["chars"] == len("旧月报正文")
+
+        assert [x["taskId"] for x in call(mode="ppt")["items"]] == ["hist-ppt-1"]
+        assert [x["taskId"] for x in call(status="error")["items"]] == ["hist-weekly-fail"]
+        assert [x["taskId"] for x in call(q="十二月")["items"]] == ["hist-monthly-1"]
+        assert {x["taskId"] for x in call(mode="report")["items"]} == {
+            "hist-monthly-1", "hist-weekly-fail", "hist-legacy-1"}
+        assert call(date_from="2026-12-21", date_to="2026-12-21")["total"] == 0
+
+        # 管理员能看到所有用户，但普通用户只能看到自己的旧 + 新记录。
+        role = Role(role_name="超级管理员", role_code="admin", status=1, permissions=[])
+        db.add(role)
+        db.flush()
+        admin = User(id=303, username="root", password="x", real_name="Root", role_id=role.id)
+        db.add(admin)
+        db.commit()
+        all_data = call(current_user=admin, page_size=100)
+        assert all_data["total"] == 6
+        assert {"hist-bob-1", "hist-legacy-bob"} <= {x["taskId"] for x in all_data["items"]}
+        bob_data = call(current_user=bob)
+        assert {x["taskId"] for x in bob_data["items"]} == {"hist-bob-1", "hist-legacy-bob"}
+
+
+def test_unified_history_dedupes_legacy_octop_json_and_hides_other_users(env, monkeypatch, tmp_path):
+    import glob
+    import time
+
+    now = time.time()
+    old_alice = tmp_path / "old-ppt-hist.json"
+    old_alice.write_text(json.dumps({
+        "id": "old-ppt-hist", "agent": "octop", "status": "failed", "title": "旧 PPT 成功前失败",
+        "username": "alice", "start": now - 3600, "steps": [{"title": "旧步骤"}],
+    }, ensure_ascii=False), encoding="utf-8")
+    old_bob = tmp_path / "old-bob-photo.json"
+    old_bob.write_text(json.dumps({
+        "id": "old-bob-photo", "agent": "octop", "status": "done", "title": "Bob 的旧 PPT",
+        "username": "bob", "start": now - 60,
+    }), encoding="utf-8")
+    duplicate = tmp_path / "wf-ppt-hist.json"
+    duplicate.write_text(json.dumps({
+        "id": "wf-ppt-hist", "agent": "octop", "status": "done", "title": "旧 JSON 重复版",
+        "username": "alice", "start": now - 120,
+    }), encoding="utf-8")
+    ignored = tmp_path / "other.json"
+    ignored.write_text(json.dumps({"id": "not-octop", "status": "done", "title": "ignored"}),
+                       encoding="utf-8")
+    monkeypatch.setattr(glob, "glob", lambda _pattern: [str(x) for x in (old_alice, old_bob, duplicate, ignored)])
+
+    with env.Session() as db:
+        alice = db.get(User, 101)
+        _history_workflow(db, task_id="wf-ppt-hist", user_id=101, title="新工作流 PPT",
+                          status="done", kind="ppt", fmt="pptx",
+                          when=datetime.now(), doc_id=3, page_count=5)
+        db.commit()
+        args = dict(mode="", status="", q="", date_from="", date_to="", page=1,
+                    page_size=50, db=db, current_user=alice)
+        data = asyncio.run(ai_task.tasks_history(**args))["data"]
+        assert data["total"] == 2
+        by_id = {x["taskId"]: x for x in data["items"]}
+        assert set(by_id) == {"wf-ppt-hist", "old-ppt-hist"}
+        assert by_id["wf-ppt-hist"]["hasWorkflow"] is True
+        assert by_id["wf-ppt-hist"]["title"] == "新工作流 PPT"
+        old = by_id["old-ppt-hist"]
+        assert old["hasWorkflow"] is False and old["status"] == "error"
+        assert old["workflowStatus"] == "failed" and old["octopTaskId"] == "old-ppt-hist"
+
+        errors = asyncio.run(ai_task.tasks_history(**dict(args, status="error")))["data"]
+        assert [x["taskId"] for x in errors["items"]] == ["old-ppt-hist"]
+
+def _ppt_outline_only_events(captured):
+    def events(kwargs):
+        prompt = str((kwargs.get("messages") or [{}])[-1].get("content") or "")
+        captured.append(prompt)
+        for ev in _ppt_outline_events(_ppt_outline_text())(kwargs):
+            yield ev
+
+    return events
+
+
+def test_failed_ppt_render_resumes_without_regenerating_outline(env, monkeypatch):
+    _install_ppt_worker_doubles(
+        env, monkeypatch, pages=3, render_error=RuntimeError("模拟 S5 渲染中断")
+    )
+    captured = []
+    monkeypatch.setattr(
+        ai_runtime,
+        "run_runtime_agent_events",
+        _fail_runtime_events(_ppt_outline_only_events(captured)),
+    )
+    threads = _spy_threads(monkeypatch)
+    preview = asyncio.run(octop.octop_prepare(_ppt_body(), USER))["data"]
+    asyncio.run(
+        octop.octop_confirm(
+            {"previewId": preview["previewId"], "previewHash": preview["previewHash"]},
+            USER,
+        )
+    )
+    tid, payload = threads[0].kwargs["args"]
+    octop._run_ppt_runtime(tid, payload)
+    task = octop.TASKS[tid]
+    assert task["status"] == "failed" and "模拟 S5 渲染中断" in task["error"]
+    wf = rwf.workflow_public(tid)
+    assert wf["status"] == "failed" and wf["stageKey"] == "S5"
+    failed_stages = {s["key"]: s for s in wf["stages"]}
+    assert failed_stages["S2"]["attempt"] == 1 and failed_stages["S5"]["status"] == "failed"
+    assert len(captured) == 1
+
+    # 渲染恢复后重试只从失败的 S5 继续，不能重新生成已通过的 S2 大纲。
+    _install_ppt_worker_doubles(env, monkeypatch, pages=3)
+    with env.Session() as db:
+        retry = asyncio.run(octop.octop_task_retry(tid, db=db, user=USER))
+    assert retry["code"] == 0 and retry["data"]["retried"] is True
+    assert retry["data"]["fromStage"] == "S5" and retry["data"]["attempts"] == 2
+    assert len(threads) == 2
+    tid2, payload2 = threads[1].kwargs["args"]
+    assert tid2 == tid
+    octop._run_ppt_runtime(tid, payload2)
+    assert octop.TASKS[tid]["status"] == "done"
+    done_wf = rwf.workflow_public(tid)
+    done_stages = {s["key"]: s for s in done_wf["stages"]}
+    assert done_wf["status"] == "done"
+    assert done_stages["S2"]["attempt"] == 1 and done_stages["S5"]["attempt"] == 2
+    assert len(captured) == 1
+
+
+def test_stale_running_ppt_is_interrupted_then_retryable(env, monkeypatch):
+    _install_ppt_worker_doubles(env, monkeypatch, pages=3)
+    captured = []
+    monkeypatch.setattr(
+        ai_runtime,
+        "run_runtime_agent_events",
+        _fail_runtime_events(_ppt_outline_only_events(captured)),
+    )
+    threads = _spy_threads(monkeypatch)
+    preview = asyncio.run(octop.octop_prepare(_ppt_body(), USER))["data"]
+    r = asyncio.run(
+        octop.octop_confirm(
+            {"previewId": preview["previewId"], "previewHash": preview["previewHash"]},
+            USER,
+        )
+    )
+    assert r["code"] == 0 and len(threads) == 1
+    tid, _payload = threads[0].kwargs["args"]
+    with env.Session() as db:
+        row = db.query(AiReportWorkflow).filter_by(task_id=tid).one()
+        row.heartbeat_at = datetime.now() - timedelta(seconds=rwf.REPORT_STALE_SECONDS + 60)
+        db.commit()
+        got = asyncio.run(octop.octop_task(tid, db=db, user=USER))
+        assert got["code"] == 0
+        assert got["data"]["workflow"]["status"] == "interrupted"
+        assert got["data"]["status"] == "failed" and got["data"]["finished"] is True
+        assert "心跳超时" in got["data"]["error"]
+        retry = asyncio.run(octop.octop_task_retry(tid, db=db, user=USER))
+    assert retry["code"] == 0 and retry["data"]["fromStage"] == "S0"
+    assert retry["data"]["attempts"] == 2 and len(threads) == 2
+    tid2, payload2 = threads[1].kwargs["args"]
+    assert tid2 == tid
+    octop._run_ppt_runtime(tid, payload2)
+    assert octop.TASKS[tid]["status"] == "done"
+    assert rwf.workflow_public(tid)["status"] == "done"
+
+
+def test_ppt_real_ai_run_is_finalized_once_with_aggregated_usage(env, monkeypatch):
+    _install_ppt_worker_doubles(env, monkeypatch, pages=3)
+    finalize_calls = []
+    base = _ppt_outline_events(_ppt_outline_text())
+
+    def events(kwargs):
+        with env.Session() as db:
+            if db.get(AiRun, 777) is None:
+                db.add(
+                    AiRun(
+                        id=777,
+                        conversation_id=int(kwargs["conversation_id"]),
+                        user_id=101,
+                        mode="agent",
+                        status="running",
+                        model="report-model",
+                        engine="octop-harness",
+                        engine_version="1.0.15",
+                        trace_id="p" * 32,
+                    )
+                )
+                db.commit()
+        for ev in base(kwargs):
+            yield ev
+
+    monkeypatch.setattr(
+        ai_runtime, "run_runtime_agent_events", _fail_runtime_events(events)
+    )
+    original_finalize = ai_agent._finalize_run
+
+    def spy_finalize(**kwargs):
+        finalize_calls.append(kwargs)
+        return original_finalize(**kwargs)
+
+    monkeypatch.setattr(ai_agent, "_finalize_run", spy_finalize)
+    threads = _spy_threads(monkeypatch)
+    preview = asyncio.run(octop.octop_prepare(_ppt_body(), USER))["data"]
+    asyncio.run(
+        octop.octop_confirm(
+            {"previewId": preview["previewId"], "previewHash": preview["previewHash"]},
+            USER,
+        )
+    )
+    tid, payload = threads[0].kwargs["args"]
+    octop._run_ppt_runtime(tid, payload)
+    assert octop.TASKS[tid]["status"] == "done"
+    assert len(finalize_calls) == 1
+    assert finalize_calls[0]["run_id"] == 777
+    assert finalize_calls[0]["user_content"] == preview["prompt"]
+    assert finalize_calls[0]["usage"]["total_tokens"] == 90
+    wf_public = rwf.workflow_public(tid)
+    assert wf_public["state"]["finalized"] is True
+    with env.Session() as db:
+        assert rwf.workflow_public_by_run(db, 777)["stages"] == wf_public["stages"]
+        run = db.get(AiRun, 777)
+        assert run.status == "success" and run.assistant_message_id
+        msgs = db.query(AiMessage).order_by(AiMessage.id).all()
+        assert [m.role for m in msgs] == ["user", "assistant"]
+        assert msgs[0].content == preview["prompt"]
+        assert msgs[1].content == wf_public["markdown"]
+        usage = db.query(AiUsage).one()
+        assert usage.scene == "agent" and usage.total_tokens == 90
+        assert db.query(AiConversation).one().message_count == 2
+
+
+def test_preview_shows_real_r5_budget_word_target_and_template_limitation(env, monkeypatch):
+    preview = asyncio.run(octop.octop_prepare(_report_body("docx"), USER))["data"]
+    assert preview["limits"]["maxModelRounds"] == rwf.REPORT_MAX_MODEL_ROUNDS == 6
+    assert preview["limits"]["maxToolCalls"] == rwf.REPORT_MAX_TOOL_CALLS == 16
+    assert preview["limits"]["timeoutSeconds"] == rwf.REPORT_STAGE_TIMEOUT_SECONDS == 300
+    warnings = " ".join(preview["warnings"])
+    assert "目标字数" in warnings and "1200–9000" in warnings
+    assert "占位符" in warnings and "数字不可追溯" in warnings
+    assert not any("上传的报告模板" in w for w in preview["warnings"])
+
+    # 上传的报告模板不能被预览文案误导为“版式已经生效”。
+    monkeypatch.setattr(
+        octop,
+        "_resolve_template_info",
+        lambda _tid: {"id": 9, "name": "年度月报模板", "fileName": "annual.docx"},
+    )
+    body = _report_body("docx")
+    body["templateId"] = 9
+    with_tpl = asyncio.run(octop.octop_prepare(body, USER))["data"]
+    assert any("不会套用其字体" in w for w in with_tpl["warnings"])
+    template_att = [a for a in with_tpl["attachments"] if a["type"] == "template"][-1]
+    assert "不套用" in template_att["note"] and "内置样式" in template_att["note"]
+
+    weekly = _report_body("md")
+    weekly["reportKind"] = "weekly"
+    week_preview = asyncio.run(octop.octop_prepare(weekly, USER))["data"]
+    assert "500–5000" in " ".join(week_preview["warnings"])
+
+    ppt = asyncio.run(octop.octop_prepare(_ppt_body(), USER))["data"]
+    assert ppt["limits"]["maxModelRounds"] == rwf.REPORT_MAX_MODEL_ROUNDS
+    assert ppt["limits"]["maxToolCalls"] == rwf.REPORT_MAX_TOOL_CALLS
+
+
+def test_failed_quality_gate_keeps_last_deterministic_and_review_evidence(env, monkeypatch):
+    captured = []
+    fake = _runtime_success_events()
+
+    def events(kwargs):
+        captured.append(str((kwargs.get("messages") or [{}])[-1].get("content") or ""))
+        yield from fake(kwargs)
+
+    monkeypatch.setattr(ai_runtime, "run_runtime_agent_events", _fail_runtime_events(events))
+    orig_det = rwf.deterministic_checks
+
+    def injected_failure(*args, **kwargs):
+        det = orig_det(*args, **kwargs)
+        det["passed"] = False
+        det["checks"] = list(det.get("checks") or []) + [
+            {"key": "injected_failure", "label": "注入失败", "passed": False, "detail": "注入的确定性失败"}
+        ]
+        det["issues"] = list(det.get("issues") or []) + [
+            {"section": "*", "severity": "major", "problem": "注入的确定性失败", "fix": "保留失败证据"}
+        ]
+        return det
+
+    monkeypatch.setattr(rwf, "deterministic_checks", injected_failure)
+    threads = _spy_threads(monkeypatch)
+    preview = asyncio.run(octop.octop_prepare(_report_body("md"), USER))["data"]
+    rec = asyncio.run(octop.octop_confirm({"previewId": preview["previewId"], "previewHash": preview["previewHash"]}, USER))
+    assert rec["code"] == 0 and len(threads) == 1
+    tid, payload = threads[0].kwargs["args"]
+    octop._run_report_runtime(tid, payload)
+
+    task = octop.TASKS[tid]
+    assert task["status"] == "failed" and "质量门未通过" in task["error"]
+    wf = rwf.workflow_public(tid)
+    assert wf["status"] == "failed" and wf["stageKey"] == "S4"
+    s4 = next(s for s in wf["stages"] if s["key"] == "S4")
+    assert s4["status"] == "failed"
+    out = s4["outputJson"]
+    assert out["passed"] is False and out["rounds"] == 3
+    assert out["deterministic"]["passed"] is False
+    assert out["deterministic"]["checks"][-1]["key"] == "injected_failure"
+    assert "passed" in out["review"]
+    assert wf["state"]["quality"]["passed"] is False
+    # The review call must carry the authoritative frozen digest, not just the outline.
+    assert any("【阶段 S4 · 报告质量复核】" in p and "## 关键指标" in p for p in captured)
+
+
+def test_retry_reactivates_failed_ai_run_for_runtime_gateway(env, monkeypatch):
+    captured = []
+    state = {'fail': True}
+    base = _runtime_success_events()
+
+    def events(kwargs):
+        with env.Session() as db:
+            if db.get(AiRun, 777) is None:
+                db.add(AiRun(id=777, conversation_id=int(kwargs['conversation_id']), user_id=101, mode='agent',
+                             status='running', model='report-model', engine='octop-harness',
+                             engine_version='1.0.15', trace_id='g' * 32))
+                db.commit()
+        prompt = str((kwargs.get('messages') or [{}])[-1].get('content') or '')
+        captured.append(prompt)
+        if state['fail'] and '【阶段 S3 · 报告分节撰写：第' in prompt and '【本节任务】\n标题：项目进展' in prompt:
+            raise RuntimeError('模拟 S3 第二节中断，网关 run 变为 error')
+        for ev in base(kwargs):
+            yield ev
+
+    monkeypatch.setattr(ai_runtime, 'run_runtime_agent_events', _fail_runtime_events(events))
+    threads = _spy_threads(monkeypatch)
+    preview = asyncio.run(octop.octop_prepare(_report_body('md'), USER))['data']
+    r = asyncio.run(octop.octop_confirm({'previewId': preview['previewId'], 'previewHash': preview['previewHash']}, USER))
+    assert r['code'] == 0 and len(threads) == 1
+    tid, payload = threads[0].kwargs['args']
+    octop._run_report_runtime(tid, payload)
+    assert octop.TASKS[tid]['status'] == 'failed'
+    with env.Session() as db:
+        old = db.get(AiRun, 777)
+        assert old is not None and old.status == 'error' and old.finish_time is not None
+        old_conv_id = old.conversation_id
+        # 同一用户已有别的 running 任务时，重试必须直接拒绝，且不能把失败工作流留在 running。
+        db.add(AiRun(id=888, conversation_id=old_conv_id, user_id=101, mode='agent', status='running',
+                     model='report-model', engine='octop-harness', engine_version='1.0.15', trace_id='h' * 32))
+        db.commit()
+    with env.Session() as db:
+        busy = asyncio.run(octop.octop_task_retry(tid, db=db, user=USER))
+    assert busy['code'] == 4009 and '其他运行中的任务' in busy['message']
+    assert rwf.workflow_public(tid)['status'] == 'failed'
+    assert rwf.workflow_public(tid)['stageKey'] == 'S3'
+    assert rwf.workflow_public(tid)['attempts'] == 1
+    assert octop.TASKS[tid]['status'] == 'failed'
+    assert len(threads) == 1
+    with env.Session() as db:
+        db.get(AiRun, 888).status = 'success'
+        db.commit()
+
+    state['fail'] = False
+    with env.Session() as db:
+        retry = asyncio.run(octop.octop_task_retry(tid, db=db, user=USER))
+    assert retry['code'] == 0 and retry['data']['fromStage'] == 'S3'
+    with env.Session() as db:
+        db.expire_all()
+        resumed = db.get(AiRun, 777)
+        assert resumed.status == 'running' and resumed.finish_time is None and resumed.error is None
+    tid2, payload2 = threads[1].kwargs['args']
+    octop._run_report_runtime(tid2, payload2)
+    assert octop.TASKS[tid]['status'] == 'done'
+    with env.Session() as db:
+        db.expire_all()
+        final = db.get(AiRun, 777)
+        assert final.status == 'success' and final.assistant_message_id is not None
+        assert db.query(AiUsage).filter_by(user_id=101, scene='agent').count() == 1

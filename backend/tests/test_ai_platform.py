@@ -32,6 +32,7 @@ from app.models.ai import (
     AiWebProvider, AiWebSetting,
     AiScheduleRun, AiSkill, AiSkillVersion, AiTeam, AiUsage, AiWriteAction,
     AiPromptPreference, AiPromptPreview, AiPromptRevision,
+    AiReportWorkflow, AiReportStage,
     AiExpertSkill, AiExpertSkillConfig, AiExpertSkillConfigRevision,
     AiExpertSkillPackage, AiRunSkillManifest, AiSkillPackage, AiSkillPackageItem,
 )
@@ -64,6 +65,7 @@ ALL_TABLES += [
     AiArtifact.__table__, AiDocumentUsage.__table__,
     AiQuestion.__table__,
     AiPromptRevision.__table__, AiPromptPreference.__table__, AiPromptPreview.__table__, BizPrompt.__table__,
+    AiReportWorkflow.__table__, AiReportStage.__table__,
     AiSkillPackage.__table__, AiSkillPackageItem.__table__,
     AiExpertSkill.__table__, AiExpertSkillPackage.__table__,
     AiExpertSkillConfig.__table__, AiExpertSkillConfigRevision.__table__,
