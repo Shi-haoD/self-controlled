@@ -1,7 +1,7 @@
 # Self Controlled：AI 可信使用、运行可视化与系统重构计划（v3）
 
 日期：2026-12-22  
-状态：**已批准执行 v3（2026-12-22）。批次 1 / R1 已完成并上线（提交 `34dde8a`）；后续 R2–R11 按 §13 逐包推进，每包完成后再记录实测证据。**
+状态：**已批准执行 v3（2026-12-22）。批次 1 / R1 已完成并上线（提交 `34dde8a`）；R2–R3 已完成并上线（代码提交 `0fce90a`，记录见 §15）。后续 R4–R11 按 §13 逐包推进，每包完成后再记录实测证据。**
 基线：`dc33c26`（上一阶段收尾提交；写本计划前工作区干净）  
 前置计划：`docs/plans/2026-12-18-ai-experts-runtime-remediation-plan.md`
 
@@ -494,4 +494,14 @@ R10 更新的「哪些值得迁」清单我会在第 0 步之后拿给你选，�
 - 部署：备份 /opt/self-controlled/backups/ai-model-catalog-backend-20261222193655（backend-before.tgz）；前端备份 backups/frontend-dist-before-ai-model-catalog-20261222193743.tgz；rsync -a --delete 替换后 manifest 全等（748 files，43M）；公网 index/entry/chunk sha 验证与 nginx -t/reload 成功；docs 200，providers/available 未登录 401，OpenAPI 有路由，engine=octop_harness。磁盘 40G 用 30G，余 8.0G（79%）。
 - 线上 R1 验收（.tmp/r1_accept.py → .tmp/r1_accept_state.json，stamp 1222-193814）：部署后 /ai/providers/available ids [3,1]（version 7a77cbe94a7dc8fdc9f0），defaultProviderId=3/deepseek-chat，火山 id2 不在其中；禁用 enabled=true 但非 default 的 id1 本地 Qwen3-8B 后，目录隐藏（version 7c2e03f323508f490a72），/ai/providers/1/models 返回 code4003 含停用，POST /ai/chat/stream providerId=1 回 HTTP200 application/json code4003「该服务商已停用，请选择可用模型」且非 SSE、无上游调用；finally 已 PUT enabled true 并断言审计后恢复：目录 ids [3,1]（version a2c0f97d67214d546323），defaultProviderId=3，name/isDefault 未变，restored=true。
 - 线上浏览器（管理员已登录，?_v=ai-model-catalog-ui 强制重载）/#/ai/chat 模型下拉只显示 deepseek-chat、deepseek-flash、qwen3-8b（DeepSeek 2个、本地 Qwen3-8B 1个），全页无火山/doubao；Network 显示 GET /api/ai/providers/available 200，未调用全量管理员 providers。FAB AI 助手打开后默认模型下拉 visible 项为「默认模型（DeepSeek · deepseek-chat）/deepseek-chat/deepseek-flash/qwen3-8b」，无火山；console total 0 / errors 0 / warnings 0。截图：.browser-output/page-2026-12-22T11-39-31-963Z.png（chat 下拉）、page-2026-12-22T11-40-37-503Z.png（FAB 下拉）。普通用户 API 由自动化测试覆盖，**未另建或登录生产普通账号做 UI**。
-- 后续：R2/R3 提示词注册表、完整发送前确认（含 system/专家/技能/数据/hash 快照）——当前尚未实施。
+
+### 2026-12-22：批次 2 / R2–R3 提示词注册表与冻结预览确认 — 已完成并上线（代码提交 `0fce90a`）
+
+- R2 新增 `backend/app/services/ai_prompt_registry.py`：`PromptSpec` 共 11 项并分层。L0 `guard_agent` / `guard_delegation` / `guard_task` 只读，实证修改被拒（4030）；L1 `report_runtime` / `ppt_runtime` 与 L2 `weekly` / `monthly` / `yearly` / `述职` / `wecom` 可编辑；旧 `ppt_octop` 仅只读存档且 `in_use=false`。生效文本取“版本修订 → 默认”并附加用户个人补充；声明变量、拒绝未知占位符；保存写 `AiPromptRevision`（版本、内容、sha256、操作者、时间），可恢复默认或回滚上一版本。
+- 新增 `/api/v1/ai/prompts*` 与 `/api/v1/ai/prompt-preferences/me`；管理员 UI 增加「提示词」页，展示最终生效文本、可用变量、与默认差异、版本历史，管理员按权限编辑/恢复，所有登录账号可读。个人设置含 `confirmChat`（默认开启）与个人补充（≤4000 字）；实际验收后已恢复原提示词和原偏好。
+- R3 新增 `backend/app/services/ai_prompt_preview.py` 与持久化 `AiPromptPreview`：预览保存实际完整 messages（系统提示、历史、数据与用户输入）、params、工具白名单和审批限制、模型与告警，以规范化快照 SHA-256 冻结 30 分钟；确认通过原子 `used_at` 一次性消费，hash/模式/归属/过期/重复使用分别拒绝（4020/4004/4030/4009），篡改 hash 和重放实测被拒。`confirmChat` 开时聊天无预览返回 4020；带 previewId + previewHash 的发送只重放冻结快照。
+- 聊天、FAB、报告、PPT 共用 `frontend/playground/src/components/ai-prompt-preview/PromptPreviewDialog.vue`（「本次将发送的提示词」、尚未发送、完整消息与工具/限制、预览指纹、剩余有效期；可编辑本次输入，但必须「按修改重新预览」得到新指纹才能确认）。报告/PPT 的 prepare 从内存预览改为 DB 快照，confirm 校验并消费同一份快照，旧直接发送入口返回 4020；报告页前端删除了本地模型直发分支。线上报告 API 验收 run 66 / conversation 69 / doc 67 / artifact 16 对账：1178 字、3627 ms、7781 tokens，含验收 marker。
+- 线上验收发现并修复两类接入缺陷：报告页首次加载在异步专家列表返回前仍是旧 `drcnet-report` → 初始值改空，`generate` 先 `await loadPptOptions()`，`onMounted` 预加载；报告预览「服务商 / 模型」显示 `—` → 后端 manifest 透传 `providerId/providerName/requestedModel/resolvedModel`，报告页优先使用服务端值，共享对话框显示 `resolvedModel || model`，同时保留顶层 `model` 的请求值兼容原测试。修复后重建部署并实测：首次加载专家即 `小办 · 办公自动化（office-automation）`，预览显示 `服务商 DeepSeek / 模型 deepseek-chat`。
+- 全量后端 `pytest tests -q -p no:cacheprovider` → 235 passed, 1650 warnings, 207.52 s（R1 后基线 229；含新增 R2/R3 覆盖）；聚焦 33 passed。前端同步后 Vite 生产构建成功：757 files / 40,156,846 bytes；入口 `index-index-DiJCWXXt.js`（sha256 `e715bac358c9d2a59c4061de40e3682bad3a4862f1158b44aa01bb07c5e3eb80`），`PromptPreviewDialog-CsPgXKiX.js` sha256 `149b7c68455e37c9eee4bce3e0b5cc93d2aeb626dd04584ca4e331c5b9d6b304`。前端备份 `/opt/self-controlled/backups/frontend-dist-before-ai-r2-prompt-fix-20261222224048.tgz`，`MANIFEST_MATCH` 757 files，公网 chunks/hash/grep 校验通过，nginx -t/reload 成功；浏览器 console 0 errors / 0 warnings。
+- 线上 UI 验收（管理员，`?_v=ai-r2-prompt-*` 强刷）：提示词页 11 卡按 L0/L1/L2 分组并可看版本历史；聊天「查看本次将发送」打开未发送对话框，改本次输入并「按修改重新预览」后指纹 `0097cc…` → `dfa5a2…`，取消后未发送且无新会话；最终报告页首次加载即小办，点「生成报告」后预览显示 DeepSeek / deepseek-chat，取消后对话框关闭且仍未发送。截图 `.browser-output/page-2026-12-22T14-44-02-217Z.png`（报告预览对话框）、`.browser-output/page-2026-12-22T14-44-35-307Z.png`（取消后）。普通用户权限拒绝由自动测试覆盖，未另建生产普通账号做 UI；R4–R11 仍未完成，不把本包当成 v3 全量完成。
+- 前端类型校验：最终 `vue-tsc --noEmit --skipLibCheck` 退出 2，共 126 条既有错误（R1 记录基线 127，无新增）；新预览组件、`providerName` / `resolvedModel` 相关 0 条，`report/ai/index.vue` 的 3 条属于未改动旧行（1098/1920/2029）。
