@@ -23,6 +23,12 @@ const routes: RouteRecordRaw[] = [
         meta: { fullPathKey: false, icon: 'lucide:book-open', title: '学习资料' },
         component: () => import('#/views/learn/docs/index.vue'),
       },
+      {
+        path: '/learn/ai',
+        name: 'LearnAi',
+        meta: { fullPathKey: false, icon: 'lucide:brain', title: 'AI 学习' },
+        component: () => import('#/views/learn/ai/index.vue'),
+      },
     ],
   },
 ];

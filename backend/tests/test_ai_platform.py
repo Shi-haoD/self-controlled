@@ -36,6 +36,10 @@ from app.models.ai import (
     AiExpertSkill, AiExpertSkillConfig, AiExpertSkillConfigRevision,
     AiExpertSkillPackage, AiRunSkillManifest, AiSkillPackage, AiSkillPackageItem,
 )
+from app.models.ai_knowledge import (
+    AiKnowledgeChunk, AiKnowledgeRetrievalLog, AiKnowledgeSource,
+)
+from app.models.ai_learning import AiLearningProgress, AiLearningQuizAttempt
 from app.models.base import Base
 from app.models.biz import BizAiTask, BizIssue, BizPrompt, SysDict, SysDictItem
 from app.models.host import ManagedHost
@@ -70,6 +74,8 @@ ALL_TABLES += [
     AiExpertSkill.__table__, AiExpertSkillPackage.__table__,
     AiExpertSkillConfig.__table__, AiExpertSkillConfigRevision.__table__,
     AiRunSkillManifest.__table__,
+    AiKnowledgeSource.__table__, AiKnowledgeChunk.__table__, AiKnowledgeRetrievalLog.__table__,
+    AiLearningProgress.__table__, AiLearningQuizAttempt.__table__,
 ]
 
 BASE_TOOLS = [

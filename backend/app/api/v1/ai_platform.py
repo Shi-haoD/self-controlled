@@ -800,6 +800,10 @@ def delete_knowledge(
         return fail_response(message="知识文档不存在", code=4004)
     if not _is_admin(current_user, db) and doc.owner_id != current_user.id:
         return fail_response(message="无权删除该文档", code=4003)
+    from app.models.ai_knowledge import AiKnowledgeChunk, AiKnowledgeRetrievalLog, AiKnowledgeSource
+    db.query(AiKnowledgeChunk).filter(AiKnowledgeChunk.doc_id == doc_id).delete(synchronize_session=False)
+    db.query(AiKnowledgeSource).filter(AiKnowledgeSource.doc_id == doc_id).delete(synchronize_session=False)
+    db.query(AiKnowledgeRetrievalLog).filter(AiKnowledgeRetrievalLog.doc_id == doc_id).delete(synchronize_session=False)
     db.delete(doc)
     db.commit()
     return success_response(data={"id": doc_id}, message="已删除")

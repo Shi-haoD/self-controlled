@@ -349,7 +349,7 @@ onMounted(async () => { await loadAll(); });
       </nav>
       <div class="ailab-side-links">
         <button class="ailab-textlink" @click="goDiagnostics">旧网关原始诊断 →</button>
-        <button class="ailab-textlink" @click="goLearn">旧 AI 学习入口（R9 将重做）→</button>
+        <button class="ailab-textlink" @click="goLearn">AI 学习中心 →</button>
       </div>
       <p class="ailab-side-note">仅管理员。所有预设、运行、数据集、配方、任务与适配器记录都落在 Self 数据库；未记录的字段不会伪装成 0。</p>
     </aside>

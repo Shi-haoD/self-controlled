@@ -9,6 +9,7 @@ import ArtifactsPanel from './ArtifactsPanel.vue';
 import EvalPanel from './EvalPanel.vue';
 import ExpertsPanel from './ExpertsPanel.vue';
 import KnowledgePanel from './KnowledgePanel.vue';
+import KnowledgeSourcesPanel from './KnowledgeSourcesPanel.vue';
 import MemoryPanel from './MemoryPanel.vue';
 import OverviewPanel from './OverviewPanel.vue';
 import PromptPanel from './PromptPanel.vue';
@@ -29,6 +30,7 @@ type AgentTab =
   | 'experts'
   | 'governance'
   | 'knowledge'
+  | 'knowledge-sources'
   | 'memory'
   | 'overview'
   | 'packages'
@@ -54,6 +56,7 @@ const allTabs: Array<{ key: AgentTab; label: string }> = [
   { key: 'experts', label: '专家' },
   { key: 'prompts', label: '提示词' },
   { key: 'knowledge', label: '知识库' },
+  { key: 'knowledge-sources', label: '知识源/RAG' },
   { key: 'artifacts', label: '文档' },
   { key: 'teams', label: '团队' },
   { key: 'governance', label: '审批与定时' },
@@ -76,7 +79,7 @@ const tabGroups = computed<AgentTabGroup[]>(() => {
     [
       { key: 'operations', label: '运行与评测', tabs: ['overview', 'runs', 'eval'] },
       { key: 'capabilities', label: '技能与专家', tabs: ['skills', 'packages', 'experts', 'prompts'] },
-      { key: 'knowledge', label: '知识与产出', tabs: ['knowledge', 'memory', 'artifacts'] },
+      { key: 'knowledge', label: '知识与产出', tabs: ['knowledge', 'knowledge-sources', 'memory', 'artifacts'] },
       { key: 'collaboration', label: '团队与治理', tabs: ['teams', 'governance', 'web'] },
     ] as Array<{ key: string; label: string; tabs: AgentTab[] }>
   )
@@ -206,6 +209,10 @@ function refreshCurrent() {
         <KnowledgePanel
           v-else-if="activeTab === 'knowledge'"
           :key="'knowledge-' + refreshKey"
+        />
+        <KnowledgeSourcesPanel
+          v-else-if="activeTab === 'knowledge-sources'"
+          :key="'knowledge-sources-' + refreshKey"
         />
         <ArtifactsPanel
           v-else-if="activeTab === 'artifacts'"

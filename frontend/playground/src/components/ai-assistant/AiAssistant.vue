@@ -895,6 +895,9 @@ function citationMeta(citation: AiCitation) {
   if (citation.docId !== undefined && citation.docId !== null) {
     parts.push('知识 #' + citation.docId);
   }
+  if (citation.chunkIndex !== undefined && citation.chunkIndex !== null) {
+    parts.push('片段 #' + citation.chunkIndex);
+  }
   return parts.join(' · ');
 }
 
@@ -911,6 +914,33 @@ function safeCitationUrl(citation: AiCitation): string | undefined {
     /* 非法 URL 退回纯文本标题 */
   }
   return undefined;
+}
+
+/** 仅真正带 chunkId 的 R9 知识引用可直达引用片段；旧 docId 引用没有片段。 */
+function citationChunkId(citation: AiCitation): number | undefined {
+  const value =
+    typeof citation.chunkId === 'number' ? citation.chunkId : Number(citation.chunkId);
+  return Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+function citationChunkHref(citation: AiCitation): string | undefined {
+  const chunkId = citationChunkId(citation);
+  return chunkId
+    ? router.resolve({
+        path: '/ai/agent',
+        query: { tab: 'knowledge-sources', chunk: String(chunkId) },
+      }).href
+    : undefined;
+}
+
+function openCitationChunk(citation: AiCitation) {
+  const chunkId = citationChunkId(citation);
+  if (!chunkId) return;
+  open.value = false;
+  void router.push({
+    path: '/ai/agent',
+    query: { tab: 'knowledge-sources', chunk: String(chunkId) },
+  });
 }
 
 function approvalStatusLabel(status?: string) {
@@ -3645,6 +3675,15 @@ onBeforeUnmount(() => {
                                   :href="safeCitationUrl(citation)"
                                   target="_blank"
                                   rel="noopener noreferrer"
+                                >
+                                  {{ citationTitle(citation) }}
+                                </a>
+                                <a
+                                  v-else-if="citationChunkHref(citation)"
+                                  class="sc-ai-citation-title sc-ai-citation-link"
+                                  :href="citationChunkHref(citation)"
+                                  :title="'打开引用片段原文'"
+                                  @click.prevent="openCitationChunk(citation)"
                                 >
                                   {{ citationTitle(citation) }}
                                 </a>

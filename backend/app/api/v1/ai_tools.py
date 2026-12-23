@@ -835,36 +835,10 @@ def _search_knowledge(db: Session, user: User, a: Dict[str, Any]) -> Dict[str, A
     if not q:
         raise ValueError("query 不能为空")
     lim = _as_int(a.get("limit"), 5, 1, 5)
-    query = db.query(AiKnowledgeDoc).filter(AiKnowledgeDoc.enabled.is_(True))
-    cond = knowledge_visibility_condition(user, db)
-    if cond is not None:
-        query = query.filter(cond)
-    like = "%" + q + "%"
-    rows = (
-        query.filter(
-            or_(
-                AiKnowledgeDoc.title.ilike(like),
-                AiKnowledgeDoc.source.ilike(like),
-                AiKnowledgeDoc.content.ilike(like),
-                cast(AiKnowledgeDoc.tags, Text).ilike(like),
-            )
-        )
-        .order_by(AiKnowledgeDoc.id.desc())
-        .limit(lim)
-        .all()
+    from app.services import ai_knowledge as ai_knowledge_svc
+    return ai_knowledge_svc.search_chunks(
+        db, user, q, limit=lim, doc_id=a.get("doc_id"), source_id=a.get("source_id")
     )
-    items = [
-        {
-            "docId": d.id,
-            "title": d.title,
-            "source": d.source or "",
-            "tags": _doc_tags(d.tags),
-            "preview": (d.content or "")[:300],
-        }
-        for d in rows
-    ]
-    return {"items": items, "citations": [_doc_citation(d) for d in rows]}
-
 
 def _get_knowledge_doc(db: Session, user: User, a: Dict[str, Any]) -> Dict[str, Any]:
     try:

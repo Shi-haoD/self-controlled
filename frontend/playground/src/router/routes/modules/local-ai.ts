@@ -75,7 +75,7 @@ const routes: RouteRecordRaw[] = [
       {
         name: 'LocalAiLearn',
         path: '/local-ai/learn',
-        component: () => import('#/views/local-ai/learn/index.vue'),
+        redirect: '/learn/ai',
         meta: { hideInMenu: true, icon: 'lucide:graduation-cap', title: 'AI 学习' },
       },
       {

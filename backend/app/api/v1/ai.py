@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
-from app.models.ai import AiApproval, AiApprovalLease, AiArtifact, AiConfig, AiConversation, AiExpert, AiMessage, AiProvider, AiQuestion, AiRun, AiRunContext, AiRunSkillManifest, AiRunStep, AiUsage, AiWriteAction
+from app.models.ai import AiApproval, AiApprovalLease, AiArtifact, AiConfig, AiConversation, AiExpert, AiMessage, AiProvider, AiQuestion, AiRun, AiRunContext, AiRunEvent, AiRunSkillManifest, AiRunStep, AiUsage, AiWriteAction
 from app.models.user import User
 from app.services import ai_prompt_preview, ai_prompt_registry, ai_provider_catalog
 from app.utils.response import fail_response, success_response
@@ -1736,6 +1736,7 @@ def delete_conversation(
         db.query(AiRunSkillManifest).filter(AiRunSkillManifest.run_id.in_(run_ids)).delete(synchronize_session=False)
         db.query(AiRunContext).filter(AiRunContext.run_id.in_(run_ids)).delete(synchronize_session=False)
         db.query(AiQuestion).filter(AiQuestion.run_id.in_(run_ids)).delete(synchronize_session=False)
+        db.query(AiRunEvent).filter(AiRunEvent.run_id.in_(run_ids)).delete(synchronize_session=False)
         db.query(AiRunStep).filter(AiRunStep.run_id.in_(run_ids)).delete(synchronize_session=False)
     db.query(AiArtifact).filter(
         AiArtifact.conversation_id == conv.id,

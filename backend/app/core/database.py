@@ -76,6 +76,12 @@ from app.models.ai_lab import (
     AiLabTrainingJob,
     AiLabTrainingRecipe,
 )
+from app.models.ai_knowledge import (
+    AiKnowledgeChunk,
+    AiKnowledgeRetrievalLog,
+    AiKnowledgeSource,
+)
+from app.models.ai_learning import AiLearningProgress, AiLearningQuizAttempt
 from app.models.biz import (
     BizDaily,
     BizIssue,

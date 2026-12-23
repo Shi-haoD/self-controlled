@@ -517,11 +517,26 @@ def extract_citations(value: Any) -> List[Dict[str, Any]]:
             except (TypeError, ValueError):
                 doc_id = None
             if doc_id is not None:
-                key = ("docId", doc_id)
+                raw_chunk = item.get("chunkId")
+                chunk_id = None
+                if raw_chunk is not None and not isinstance(raw_chunk, bool):
+                    try:
+                        chunk_id = int(raw_chunk)
+                    except (TypeError, ValueError):
+                        chunk_id = None
+                key = ("chunkId", chunk_id) if chunk_id is not None else ("docId", doc_id)
                 if key in seen:
                     continue
                 seen.add(key)
-                out.append({"docId": doc_id, "title": str(item.get("title") or "")[:200], "source": str(item.get("source") or "")[:255]})
+                cited = {"docId": doc_id, "title": str(item.get("title") or "")[:200], "source": str(item.get("source") or "")[:255]}
+                if chunk_id is not None:
+                    cited["chunkId"] = chunk_id
+                    if isinstance(item.get("chunkIndex"), int) and not isinstance(item.get("chunkIndex"), bool):
+                        cited["chunkIndex"] = item["chunkIndex"]
+                    if isinstance(item.get("page"), int) and not isinstance(item.get("page"), bool):
+                        cited["page"] = item["page"]
+                    cited["snippet"] = str(item.get("snippet") or "")[:600]
+                out.append(cited)
                 continue
         url = item.get("url")
         if not isinstance(url, str):

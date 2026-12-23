@@ -1249,13 +1249,22 @@ def test_delete_conversation_refuses_while_agent_run_is_running(env):
     from app.api.v1 import ai as ai_api
 
     with env.session() as db:
+        run = AiRun(
+            conversation_id=env.conversation_id,
+            user_id=env.user_id,
+            mode="agent",
+            status="running",
+            model="unit-model",
+        )
+        db.add(run)
+        db.flush()
         db.add(
-            AiRun(
-                conversation_id=env.conversation_id,
-                user_id=env.user_id,
-                mode="agent",
-                status="running",
-                model="unit-model",
+            AiRunEvent(
+                run_id=run.id,
+                seq=1,
+                event_type="run_started",
+                dedupe_key="unit:run_started",
+                title="unit event",
             )
         )
         db.commit()
@@ -1280,6 +1289,7 @@ def test_delete_conversation_refuses_while_agent_run_is_running(env):
         assert deleted["code"] == 0
     with env.session() as db:
         assert db.query(AiRun).count() == 0
+        assert db.query(AiRunEvent).count() == 0
         assert db.query(AiMessage).count() == 0
 
 
