@@ -44,16 +44,16 @@ const routes: RouteRecordRaw[] = [
         component: () => import('#/views/ai/settings/index.vue'),
         meta: {
           icon: 'lucide:sliders-horizontal',
-          title: '配置与测试',
+          title: 'AI 设置',
         },
       },
       {
         name: 'AiManage',
         path: '/ai/manage',
-        component: () => import('#/views/ai/manage/index.vue'),
+        redirect: '/ai/settings?tab=providers',
         meta: {
           icon: 'lucide:key-round',
-          title: 'AI 管理',
+          title: '服务商与用量',
         },
       },
       {
@@ -77,10 +77,10 @@ const routes: RouteRecordRaw[] = [
       {
         name: 'AiSkillDocs',
         path: '/ai/skill',
-        component: () => import('#/views/ai/skill/index.vue'),
+        redirect: '/ai/agent?tab=packages',
         meta: {
           icon: 'lucide:book-open',
-          title: 'Skill 技能包',
+          title: '技能包',
         },
       },
       {

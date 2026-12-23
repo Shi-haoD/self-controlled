@@ -2997,3 +2997,130 @@ def test_overview_scopes_usage_and_disabled_provider_to_regular_user(env):
     assert card["availabilityReason"] and card["referencedBy"] == []
     assert adm["providerSummary"]["availableCount"] == 0
     assert adm["providerSummary"]["enabledCount"] == 0
+
+def test_r7_tool_catalog_reflects_real_permissions_and_dynamic_capabilities(env, monkeypatch):
+    from app.services import ai_sandbox
+
+    env.use("admin")
+    resp = env.get("/tool-catalog")
+    data = ok(resp)
+    assert "sk-unit-secret" not in resp.text
+    assert data["metrics"]["total"] == len(ai_tools.TOOLS) == 47
+    assert {g["key"] for g in data["groups"]} >= {
+        "data", "knowledge", "hosts", "workspace", "documents", "sandbox",
+        "web", "memory", "delegation", "schedule", "write", "interaction", "gated",
+    }
+    by_name = {t["name"]: t for t in data["tools"]}
+    assert by_name["project_overview"]["available"] is True
+    assert by_name["project_overview"]["requiresApproval"] is False
+    assert by_name["list_hosts"]["available"] is True  # superuser
+    assert by_name["execute"]["available"] is False and "沙箱" in by_name["execute"]["availabilityReason"]
+    assert by_name["tail_logs"]["available"] is False and "永久" in by_name["tail_logs"]["availabilityReason"]
+    assert by_name["query_readonly"]["available"] is False
+    assert by_name["web_fetch"]["available"] is False and "未启用" in by_name["web_fetch"]["availabilityReason"]
+    assert by_name["create_issue"]["requiresApproval"] is True
+    assert by_name["create_issue"]["requiredPermission"] == "ai.chat.write"
+    assert by_name["memory_search"]["requiredPermission"] == "ai.chat.memory"
+    assert data["capabilities"] and any(c["key"] == "web" and not c["ready"] for c in data["capabilities"])
+    assert any(g["key"] == "sandbox" and g["available"] == 0 for g in data["groups"])
+    assert data["sources"]["definitions"] == "app.api.v1.ai_tools.TOOLS"
+
+    # 沙箱服务就绪后，同一账号的目录立即反映真实 execute 资格。
+    monkeypatch.setattr(ai_sandbox, "sandbox_configured", lambda: True)
+    data2 = ok(env.get("/tool-catalog"))
+    assert {t["name"]: t for t in data2["tools"]}["execute"]["available"] is True
+
+    # 只读角色没有任何工具使用权限，目录不能伪装出可用工具。
+    env.use("viewer")
+    none = ok(env.get("/tool-catalog"))
+    assert none["metrics"]["available"] == 0
+    none_by_name = {t["name"]: t for t in none["tools"]}
+    assert "report.tools.use" in none_by_name["project_overview"]["availabilityReason"]
+
+    # 普通完整权限：有写权限，但不是管理员不能看主机，也不能改 C4 权限。
+    env.use("full")
+    full = ok(env.get("/tool-catalog"))
+    fb = {t["name"]: t for t in full["tools"]}
+    assert fb["project_overview"]["available"] is True
+    assert fb["create_issue"]["available"] is True
+    assert fb["write_file"]["available"] is True
+    assert fb["list_hosts"]["available"] is False and "管理员" in fb["list_hosts"]["availabilityReason"]
+    assert fb["memory_search"]["available"] is False and "ai.chat.memory" in fb["memory_search"]["availabilityReason"]
+    assert fb["web_fetch"]["available"] is False
+
+
+def test_r7_tool_catalog_reports_skill_package_expert_relationships(env):
+    with env.Session() as db:
+        sk = AiSkill(
+            code="r7_catalog_skill", title="R7目录测试技能", description="catalog fixture",
+            instructions="fixture", allowed_tools=["project_overview", "write_file"],
+            enabled=True, builtin=True,
+        )
+        db.add(sk)
+        db.flush()
+        pkg = AiSkillPackage(code="r7_catalog_pkg", name="R7目录测试包", description="fixture", enabled=True)
+        db.add(pkg)
+        db.flush()
+        db.add(AiSkillPackageItem(package_id=pkg.id, skill_id=sk.id, sort_order=0))
+        ex = AiExpert(code="r7_catalog_expert", name="R7目录测试专家", enabled=True, instructions="fixture")
+        db.add(ex)
+        db.flush()
+        db.add(AiExpertSkillConfig(expert_id=ex.id, version=1))
+        db.add(AiExpertSkill(expert_id=ex.id, skill_id=sk.id, sort_order=0))
+        db.commit()
+        skill_id, pkg_id, expert_id = sk.id, pkg.id, ex.id
+
+    env.use("admin")
+    data = ok(env.get("/tool-catalog"))
+    by_name = {t["name"]: t for t in data["tools"]}
+    po = by_name["project_overview"]
+    assert any(s["id"] == skill_id for s in po["relatedSkills"])
+    assert any(p["id"] == pkg_id for p in po["relatedPackages"])
+    assert any(e["id"] == expert_id for e in po["relatedExperts"])
+    # 同一个工具被多张表复用；写工具也会明确显示在关系与审批提示中。
+    assert by_name["write_file"]["requiresApproval"] is True
+    assert any(s["title"] == "R7目录测试技能" for s in by_name["write_file"]["relatedSkills"])
+
+
+def test_r7_tool_catalog_trial_is_real_readonly_audited_and_rejects_writes(env):
+    from app.services import ai_tool_catalog
+
+    env.use("admin")
+    data = ok(env.get("/tool-catalog"))
+    by_name = {t["name"]: t for t in data["tools"]}
+    assert by_name["project_overview"]["trialEligible"] is True
+    assert by_name["list_hosts"]["trialEligible"] is True  # admin only; still read-only
+    assert data["metrics"]["trialReady"] == sum(1 for t in data["tools"] if t["trialEligible"]) > 0
+    assert by_name["write_file"]["trialEligible"] is False and "审批" in by_name["write_file"]["trialReason"]
+    assert by_name["execute"]["trialEligible"] is False
+    assert by_name["web_fetch"]["trialEligible"] is False and "不可用" in by_name["web_fetch"]["trialReason"]
+    assert ai_tool_catalog._trial_eligibility("web_fetch", True, False)[0] is False
+    assert by_name["ask_agent"]["trialEligible"] is False
+    assert by_name["generate_document"]["trialEligible"] is False
+
+    # 真实只读工具走 _run_tool_sync：重新校验权限，结果序列化，并落现有工具审计。
+    before = len(env.audit_calls)
+    trial = ok(env.post("/tool-catalog/trial", json={"name": "current_time", "args": {}}))
+    assert trial["name"] == "current_time" and trial["ok"] is True, trial
+    assert trial["result"] and isinstance(trial["result"], str)
+    assert len(env.audit_calls) == before + 1
+    assert env.audit_calls[-1][0][2] == "current_time"
+
+    # 参数交由真实工具校验；不是用假的成功响应。
+    bad_args = ok(env.post("/tool-catalog/trial", json={"name": "describe_table", "args": {}}))
+    assert bad_args["ok"] is False and "参数" in (bad_args["error"] or "")
+
+    # 写工具不接受试运行入口，也不会调用 _audit 后就说成功。
+    before = len(env.audit_calls)
+    bad(env.post("/tool-catalog/trial", json={"name": "write_file", "args": {"path": "x.txt", "content": "nope"}}), 4003)
+    assert len(env.audit_calls) == before
+    bad(env.post("/tool-catalog/trial", json={"name": "no_such_tool", "args": {}}), 4004)
+    bad(env.post("/tool-catalog/trial", json={"name": "project_overview", "args": []}), 4000)
+
+    # 无权限用户即使猜中只读工具名，也不能试运行。
+    env.use("viewer")
+    none = ok(env.get("/tool-catalog"))
+    none_by_name = {t["name"]: t for t in none["tools"]}
+    assert none["metrics"]["trialReady"] == 0
+    assert none_by_name["project_overview"]["trialEligible"] is False
+    bad(env.post("/tool-catalog/trial", json={"name": "project_overview", "args": {}}), 4003)

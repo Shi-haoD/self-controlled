@@ -12,9 +12,11 @@
   --el-mask-color-extra-light: rgba(255, 255, 255, 0.3);
   box-sizing: border-box;
   height: calc(100vh - 88px);
-  overflow-x: hidden;
-  overflow-y: auto;
-  padding: 20px 20px 32px;
+  height: calc(100dvh - 88px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 20px 20px 0;
   background: var(--el-bg-color-page, #f5f7fa);
   color: var(--el-text-color-primary, #303133);
   font-size: 13px;
@@ -70,6 +72,9 @@ html.dark .aia-page {
 .aia-inner {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
   gap: 12px;
   max-width: 1680px;
   margin: 0 auto;
@@ -77,6 +82,7 @@ html.dark .aia-page {
 
 .aia-hero {
   display: flex;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
@@ -107,8 +113,52 @@ html.dark .aia-page {
   align-items: center;
 }
 
+.aia-nav {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.aia-group-tabs {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+
+.aia-group-tab {
+  flex: 0 0 auto;
+  padding: 5px 12px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 999px;
+  background: var(--el-bg-color, #ffffff);
+  color: var(--el-text-color-regular, #606266);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.aia-group-tab:hover {
+  border-color: var(--el-color-primary-light-5, #a0cfff);
+  color: var(--el-color-primary, #409eff);
+}
+
+.aia-group-tab.is-active {
+  border-color: var(--el-color-primary, #409eff);
+  background: var(--el-color-primary-light-9, #ecf5ff);
+  color: var(--el-color-primary, #409eff);
+  font-weight: 600;
+}
+
 .aia-tabs {
   display: flex;
+  flex: 0 0 auto;
   gap: 2px;
   align-items: center;
   overflow-x: auto;
@@ -158,7 +208,14 @@ html.dark .aia-page {
 }
 
 .aia-panel-area {
+  flex: 1 1 auto;
+  min-height: 0;
   min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-bottom: 28px;
+  scrollbar-width: thin;
 }
 
 .aia-governance {
@@ -729,9 +786,9 @@ html.dark .aia-page {
 
 @media (max-width: 760px) {
   .aia-page {
-    height: auto;
-    min-height: calc(100vh - 88px);
-    padding: 12px 12px 28px;
+    height: calc(100vh - 88px);
+    height: calc(100dvh - 88px);
+    padding: 12px 12px 0;
   }
 
   .aia-hero {
@@ -758,6 +815,20 @@ html.dark .aia-page {
     margin: 0 -12px;
     padding: 0 12px;
     scroll-padding-inline: 12px;
+  }
+
+  .aia-group-tabs {
+    margin: 0 -12px;
+    padding: 0 12px;
+    scroll-padding-inline: 12px;
+  }
+
+  .aia-group-tab {
+    min-height: 32px;
+  }
+
+  .aia-panel-area {
+    padding-bottom: 16px;
   }
 
   .aia-tab {
@@ -831,5 +902,39 @@ html.dark .aia-page {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
+  }
+}
+
+/* R7: AI 中心内容弹窗使用受限的 flex 列壳，头尾固定、仅正文滚动，小屏全屏。 */
+.aia-dialog-overlay .el-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 32px);
+  margin: 16px auto !important;
+}
+
+.aia-dialog-overlay .el-dialog__header,
+.aia-dialog-overlay .el-dialog__footer {
+  flex: 0 0 auto;
+}
+
+.aia-dialog-overlay .el-dialog__body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@media (max-width: 779px) {
+  .aia-dialog-overlay .el-dialog {
+    width: 100vw !important;
+    max-width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    margin: 0 !important;
+    border-radius: 0;
+  }
+
+  .aia-dialog-overlay .el-dialog__body {
+    padding: 12px 14px;
   }
 }

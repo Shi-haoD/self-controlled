@@ -761,4 +761,49 @@ function requestRepreview() {
     grid-template-columns: 1fr 1fr;
   }
 }
+
+/* 弹窗由 Element Plus teleport 到 body：把滚动约束放在弹窗自身，
+   桌面端只滚动内容区，窄屏（<780px）则占满可视区域，不产生第二根滚动条。 */
+:global(.sc-ai-preview-overlay .el-dialog) {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 32px);
+  margin: 16px auto !important;
+  overflow: hidden;
+}
+:global(.sc-ai-preview-overlay .el-dialog__header),
+:global(.sc-ai-preview-overlay .el-dialog__footer) {
+  flex: 0 0 auto;
+}
+:global(.sc-ai-preview-overlay .el-dialog__body) {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+:global(.sc-ai-preview-overlay .el-dialog .pp-body) {
+  max-height: none;
+  overflow: visible;
+}
+@media (max-width: 779px) {
+  :global(.sc-ai-preview-overlay .el-dialog) {
+    width: 100vw !important;
+    max-width: 100vw !important;
+    height: 100dvh;
+    max-height: 100dvh;
+    margin: 0 !important;
+    border-radius: 0;
+  }
+  :global(.sc-ai-preview-overlay .el-dialog__header),
+  :global(.sc-ai-preview-overlay .el-dialog__footer) {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  :global(.sc-ai-preview-overlay .el-dialog__body) {
+    padding: 12px;
+  }
+  :global(.sc-ai-preview-overlay .el-dialog .pp-body) {
+    padding-right: 0;
+  }
+}
 </style>

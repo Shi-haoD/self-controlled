@@ -2,6 +2,7 @@
 
 import time
 import inspect
+import json
 from functools import wraps
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -28,6 +29,7 @@ from app.services import ai_skill_bindings
 from app.services import ai_overview
 from app.services import ai_scheduler
 from app.services import ai_runtime
+from app.services import ai_tool_catalog
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -40,6 +42,53 @@ def get_ai_overview(
 ):
     """管理员看全局状态与全部服务商；其他账号看自己的用量、权限与相同边界。"""
     return success_response(data=ai_overview.build_overview(db, current_user))
+
+
+@router.get("/tool-catalog", summary="AI 工具与 MCP 能力目录（当前账号真实可用性）")
+def get_ai_tool_catalog(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    """从真实 TOOL 定义、账号权限、联网/沙箱开关与技能绑定生成，不另维护一份手写能力表。"""
+    return success_response(data=ai_tool_catalog.build_tool_catalog(db, current_user))
+
+
+@router.post("/tool-catalog/trial", summary="只读工具试运行（沿用账号权限、真实执行并记录审计）")
+def trial_ai_tool(
+    payload: Dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    """只试运行目录里标为 trialEligible 的工具；写/联网/交付/委派不会走这里绕过审批或配额。"""
+    name = str(payload.get("name") or "").strip()
+    raw_args = payload.get("args")
+    if raw_args is None:
+        raw_args = {}
+    if not name:
+        return fail_response("请选择要试运行的只读工具", 4000)
+    if not isinstance(raw_args, dict):
+        return fail_response("args 必须是 JSON 对象", 4000)
+    try:
+        if len(json.dumps(raw_args, ensure_ascii=False)) > 100000:
+            return fail_response("试运行参数过大", 4000)
+    except (TypeError, ValueError):
+        return fail_response("args 必须是可序列化的 JSON 对象", 4000)
+    catalog = ai_tool_catalog.build_tool_catalog(db, current_user)
+    tool = next((row for row in catalog.get("tools", []) if row.get("name") == name), None)
+    if tool is None:
+        return fail_response("工具不存在", 4004)
+    if not tool.get("trialEligible"):
+        return fail_response(str(tool.get("trialReason") or "这个工具不能在目录里试运行"), 4003)
+    outcome = ai_agent._run_tool_sync(int(current_user.id), name, raw_args)
+    return success_response(data={
+        "name": name,
+        "ok": bool(outcome.get("ok")),
+        "result": outcome.get("result"),
+        "error": outcome.get("error"),
+        "durationMs": int(outcome.get("durationMs") or 0),
+        "citations": outcome.get("citations") or [],
+    })
+
 
 def _value_error_guard(fn):
     """把校验用的 ValueError 转成统一 fail_response，而不是 HTTP 500。"""

@@ -728,8 +728,105 @@ export interface AiOverview {
   };
 }
 
+/** R7 真实工具目录：来自后端 tool-catalog，按当前账号实时计算。 */
+export interface AiToolCatalogArg {
+  name: string;
+  type?: string;
+  required?: boolean;
+  desc?: string;
+  description?: string;
+  enums?: unknown[];
+  enum?: unknown[];
+  [key: string]: unknown;
+}
+
+export interface AiToolCatalogRelation {
+  id: number;
+  code?: string;
+  title?: string;
+  name?: string;
+  enabled?: boolean;
+}
+
+export interface AiToolCatalogTool {
+  name: string;
+  title: string;
+  description: string;
+  group: string;
+  kind: 'read' | 'write' | string;
+  isWrite: boolean;
+  requiresApproval: boolean;
+  interactive: boolean;
+  available: boolean;
+  state: 'available' | 'unavailable' | string;
+  availabilityReason: string;
+  requiredPermission: string;
+  args: AiToolCatalogArg[];
+  example: Record<string, unknown>;
+  relatedSkills: AiToolCatalogRelation[];
+  relatedPackages: AiToolCatalogRelation[];
+  relatedExperts: AiToolCatalogRelation[];
+  trialEligible: boolean;
+  trialReason: string;
+}
+
+export interface AiToolCatalogGroup {
+  key: string;
+  label: string;
+  description: string;
+  total: number;
+  available: number;
+  needsApproval: number;
+}
+
+export interface AiToolCatalogCapability {
+  key: string;
+  label: string;
+  state: string;
+  ready: boolean;
+  reason: string;
+}
+
+export interface AiToolCatalog {
+  generatedAt: string;
+  viewer: {
+    id: null | number;
+    username: string;
+    isAdmin: boolean;
+    permissions: string[];
+  };
+  metrics: {
+    total: number;
+    available: number;
+    needsApproval: number;
+    unavailable: number;
+    trialReady: number;
+  };
+  groups: AiToolCatalogGroup[];
+  tools: AiToolCatalogTool[];
+  capabilities: AiToolCatalogCapability[];
+  sources: {
+    definitions: string;
+    availability: string;
+    bindings: string;
+    notice: string;
+  };
+}
+
+export interface AiToolTrialResult {
+  name: string;
+  ok: boolean;
+  result: null | string;
+  error: null | string;
+  durationMs: number;
+  citations: unknown[];
+}
+
 export const aiPlatformApi = {
   getOverview: () => requestClient.get<AiOverview>('/ai/overview'),
+  getToolCatalog: () => requestClient.get<AiToolCatalog>('/ai/tool-catalog'),
+  trialTool: (payload: { args: Record<string, unknown>; name: string }) =>
+    requestClient.post<AiToolTrialResult>('/ai/tool-catalog/trial', payload),
   // 可用工具
   getAgentTools: () => requestClient.get<AiAgentTool[]>('/ai/agent/tools'),
 

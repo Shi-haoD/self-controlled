@@ -64,6 +64,26 @@ const tabs = computed(() =>
   allTabs.filter((tab) => tab.key !== 'web' || isAdmin.value),
 );
 
+type AgentTabGroup = {
+  key: string;
+  label: string;
+  tabs: AgentTab[];
+};
+
+const tabGroups = computed<AgentTabGroup[]>(() => {
+  const available = new Set(tabs.value.map((tab) => tab.key));
+  return (
+    [
+      { key: 'operations', label: '运行与评测', tabs: ['overview', 'runs', 'eval'] },
+      { key: 'capabilities', label: '技能与专家', tabs: ['skills', 'packages', 'experts', 'prompts'] },
+      { key: 'knowledge', label: '知识与产出', tabs: ['knowledge', 'memory', 'artifacts'] },
+      { key: 'collaboration', label: '团队与治理', tabs: ['teams', 'governance', 'web'] },
+    ] as Array<{ key: string; label: string; tabs: AgentTab[] }>
+  )
+    .map((group) => ({ ...group, tabs: group.tabs.filter((key) => available.has(key)) }))
+    .filter((group) => group.tabs.length > 0);
+});
+
 const route = useRoute();
 const router = useRouter();
 
@@ -74,6 +94,14 @@ function tabFromQuery(value: unknown): AgentTab {
 const activeTab = ref<AgentTab>(tabFromQuery(route.query.tab));
 const governanceTab = ref<'approvals' | 'schedules'>('approvals');
 const refreshKey = ref(0);
+
+const activeGroup = computed(
+  () => tabGroups.value.find((group) => group.tabs.includes(activeTab.value)) ?? tabGroups.value[0],
+);
+
+const activeGroupTabs = computed(() =>
+  tabs.value.filter((tab) => activeGroup.value?.tabs.includes(tab.key)),
+);
 
 watch(
   () => route.query.tab,
@@ -93,6 +121,12 @@ function selectTab(key: AgentTab) {
   if (route.query.tab !== key) {
     void router.replace({ path: route.path, query: { ...route.query, tab: key } }).catch(() => {});
   }
+}
+
+function selectGroup(key: string) {
+  const group = tabGroups.value.find((item) => item.key === key);
+  if (!group || group.tabs.includes(activeTab.value)) return;
+  selectTab(group.tabs[0]!);
 }
 
 function selectGovernance(key: 'approvals' | 'schedules') {
@@ -117,20 +151,35 @@ function refreshCurrent() {
         </div>
       </header>
 
-      <nav class="aia-tabs" role="tablist" aria-label="AI 运行中心导航">
-        <button
-          v-for="tab in tabs"
-          :key="tab.key"
-          type="button"
-          role="tab"
-          class="aia-tab"
-          :class="{ 'is-active': activeTab === tab.key }"
-          :aria-selected="activeTab === tab.key ? 'true' : 'false'"
-          @click="selectTab(tab.key)"
-        >
-          {{ tab.label }}
-        </button>
-      </nav>
+      <div class="aia-nav">
+        <div class="aia-group-tabs" role="group" aria-label="AI 运行中心分组">
+          <button
+            v-for="group in tabGroups"
+            :key="group.key"
+            type="button"
+            class="aia-group-tab"
+            :class="{ 'is-active': activeGroup?.key === group.key }"
+            :aria-pressed="activeGroup?.key === group.key ? 'true' : 'false'"
+            @click="selectGroup(group.key)"
+          >
+            {{ group.label }}
+          </button>
+        </div>
+        <nav class="aia-tabs" role="tablist" aria-label="AI 运行中心导航">
+          <button
+            v-for="tab in activeGroupTabs"
+            :key="tab.key"
+            type="button"
+            role="tab"
+            class="aia-tab"
+            :class="{ 'is-active': activeTab === tab.key }"
+            :aria-selected="activeTab === tab.key ? 'true' : 'false'"
+            @click="selectTab(tab.key)"
+          >
+            {{ tab.label }}
+          </button>
+        </nav>
+      </div>
 
       <div class="aia-panel-area">
         <OverviewPanel

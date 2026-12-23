@@ -163,7 +163,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="h-full space-y-3 overflow-y-auto p-3">
+  <div class="space-y-3 p-3">
     <!-- 统计卡片 -->
     <div class="grid grid-cols-4 gap-3">
       <div

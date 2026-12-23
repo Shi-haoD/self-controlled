@@ -6,6 +6,7 @@ import { storeToRefs } from 'pinia';
 import { useAccessStore } from '@vben/stores';
 
 import { useAiAssistantStore } from '#/store';
+import { useRoute, useRouter } from 'vue-router';
 
 import { ElMessage, ElMessageBox } from 'element-plus';
 
@@ -103,6 +104,48 @@ const EXPERT_MISMATCH_NOTE =
 const assistantStore = useAiAssistantStore();
 const { open, pendingExpertRequest } = storeToRefs(assistantStore);
 const { openAssistant } = assistantStore;
+const route = useRoute();
+const router = useRouter();
+const isChatRoute = computed(
+  () => route.path.replace(/\/+$/, '') === '/ai/chat',
+);
+const assistantModalClass = computed(() =>
+  isChatRoute.value
+    ? 'sc-ai-assist-modal sc-ai-assist-modal--page'
+    : 'sc-ai-assist-modal',
+);
+let wasChatRoute = false;
+function syncChatPageBounds() {
+  if (!isChatRoute.value) return;
+  const host = document.getElementById('__vben_main_content');
+  const top = host ? Math.max(0, Math.round(host.getBoundingClientRect().top)) : 88;
+  document.documentElement.style.setProperty('--sc-ai-chat-top', top + 'px');
+}
+function enterFullScreenChat() {
+  void router.push('/ai/chat');
+}
+function leaveFullScreenChat() {
+  void router.push('/ai/agent?tab=overview');
+}
+watch(
+  isChatRoute,
+  (isChat) => {
+    if (isChat) {
+      if (!open.value) openAssistant();
+      syncChatPageBounds();
+    } else {
+      document.documentElement.style.removeProperty('--sc-ai-chat-top');
+      if (wasChatRoute && open.value) open.value = false;
+    }
+    wasChatRoute = isChat;
+  },
+  { immediate: true, flush: 'post' },
+);
+onMounted(() => window.addEventListener('resize', syncChatPageBounds));
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', syncChatPageBounds);
+  document.documentElement.style.removeProperty('--sc-ai-chat-top');
+});
 const sidebarOpen = ref(true);
 const mobileHistoryOpen = ref(false);
 const {
@@ -2925,7 +2968,13 @@ function onDialogOpened() {
 }
 
 onMounted(() => {
-  void loadPromptPreferences();
+  // 直接打开 /ai/chat 时，isChatRoute 的 immediate watcher 会先于这里的 open watcher 注册把 open 置为 true，
+  // 因而不会再触发 open 的加载；这里为整页首屏补上同一套服务端目录与历史加载。
+  if (isChatRoute.value && open.value) {
+    void loadDialogData();
+  } else {
+    void loadPromptPreferences();
+  }
   startOverlayObserver();
   if (mobileQuery) {
     isMobile.value = mobileQuery.matches;
@@ -2972,12 +3021,13 @@ onBeforeUnmount(() => {
     <el-dialog
       v-model="open"
       class="sc-ai-assist-dialog"
-      modal-class="sc-ai-assist-modal"
+      :modal-class="assistantModalClass"
       width="min(920px, calc(100vw - 24px))"
-      draggable
+      :draggable="!isChatRoute"
       append-to-body
+      :show-close="!isChatRoute"
       :close-on-click-modal="false"
-      :close-on-press-escape="!workspaceFileDialogOpen"
+      :close-on-press-escape="!isChatRoute && !workspaceFileDialogOpen"
       @opened="onDialogOpened"
     >
       <template #header>
@@ -2991,6 +3041,24 @@ onBeforeUnmount(() => {
             <i class="sc-ai-head-busy-dot" aria-hidden="true"></i>
             生成中
           </span>
+          <button
+            v-if="!isChatRoute"
+            class="sc-ai-head-action"
+            type="button"
+            title="在整页中继续当前对话"
+            @click="enterFullScreenChat"
+          >
+            全屏对话
+          </button>
+          <button
+            v-else
+            class="sc-ai-head-action"
+            type="button"
+            title="返回 AI 运行中心"
+            @click="leaveFullScreenChat"
+          >
+            返回运行中心
+          </button>
         </div>
       </template>
 
@@ -4493,6 +4561,35 @@ html.dark .sc-ai-assist-popper {
   box-shadow: var(--sc-ai-shadow-dialog);
 }
 
+/* /ai/chat 使用同一个 AiAssistant 实例的整页形态；不复制会话状态。 */
+.sc-ai-assist-modal--page {
+  padding: 0 !important;
+  overflow: hidden !important;
+  background: transparent !important;
+  backdrop-filter: none !important;
+}
+
+.sc-ai-assist-modal--page .el-overlay-dialog {
+  padding: 0 !important;
+  overflow: hidden !important;
+}
+
+.sc-ai-assist-modal--page .el-dialog {
+  position: fixed;
+  top: var(--sc-ai-chat-top, 88px);
+  right: 0;
+  bottom: 0;
+  left: 0;
+  width: 100vw !important;
+  max-width: none !important;
+  height: auto !important;
+  max-height: none !important;
+  margin: 0 !important;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
 .sc-ai-assist-modal .el-dialog__header {
   flex: 0 0 auto;
   padding: 16px 20px 14px;
@@ -4596,6 +4693,40 @@ html.dark .sc-ai-assist-popper {
   background: var(--sc-ai-warning-soft);
   border: 1px solid color-mix(in srgb, var(--sc-ai-warning) 30%, var(--sc-ai-border));
   border-radius: 999px;
+}
+
+.sc-ai-head-action {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 10px;
+  margin-left: 8px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--sc-ai-text-2);
+  white-space: nowrap;
+  cursor: pointer;
+  background: var(--sc-ai-bg);
+  border: 1px solid var(--sc-ai-border-strong);
+  border-radius: 999px;
+}
+
+.sc-ai-head-copy + .sc-ai-head-action {
+  margin-left: auto;
+}
+
+.sc-ai-head-action:hover {
+  color: var(--sc-ai-text);
+  background: var(--sc-ai-soft);
+}
+
+.sc-ai-head-action:focus-visible {
+  outline: 2px solid var(--sc-ai-primary);
+  outline-offset: 2px;
 }
 
 .sc-ai-head-busy-dot {
@@ -7008,6 +7139,8 @@ html.dark .sc-ai-assist-popper {
   width: min(640px, calc(100vw - 32px)) !important;
   max-width: calc(100vw - 32px) !important;
   max-height: min(760px, calc(100vh - 32px));
+  max-height: min(760px, calc(100dvh - 32px));
+  margin: 16px auto !important;
   padding: 0;
   overflow: hidden;
   color: var(--sc-ai-text);
@@ -7490,6 +7623,21 @@ html.dark .sc-ai-assist-popper {
   .sc-ai-head-busy-dot {
     transition: none;
     animation: none;
+  }
+}
+
+/* 窄屏下 FAB 会话和文件选择弹窗都使用整屏，避免从视口外开始或在屏幕中部截断。 */
+@media (max-width: 760px) {
+  .sc-ai-assist-modal:not(.sc-ai-assist-modal--page) .el-dialog,
+  .sc-ai-file-modal .el-dialog {
+    width: 100vw !important;
+    max-width: 100vw !important;
+    height: 100vh;
+    height: 100dvh;
+    max-height: 100dvh;
+    margin: 0 !important;
+    border: 0;
+    border-radius: 0;
   }
 }
 </style>

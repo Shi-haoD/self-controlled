@@ -1,11 +1,25 @@
 <script lang="ts" setup>
 import { computed, onMounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 
 import { message } from 'ant-design-vue';
 
 import { aiApi, type AiAvailableProvider, type AiConfig } from '#/api/ai';
 import { useAvailableModels } from '#/components/model-picker/use-available-models';
+import ProviderManage from '../manage/index.vue';
 import PersonalPromptSettings from './PersonalPromptSettings.vue';
+
+const route = useRoute();
+const router = useRouter();
+const activePane = computed(() => (route.query.tab === 'providers' ? 'providers' : 'general'));
+
+function setPane(pane: 'general' | 'providers') {
+  if (activePane.value === pane) return;
+  const query = { ...route.query };
+  if (pane === 'providers') query.tab = 'providers';
+  else delete query.tab;
+  void router.replace({ path: route.path, query }).catch(() => {});
+}
 
 const loading = ref(false);
 const saving = ref(false);
@@ -188,10 +202,36 @@ onMounted(() => void load());
 </script>
 
 <template>
-  <div
-    v-loading="loading"
-    class="ai-settings-page flex h-full min-w-0 gap-3 overflow-y-auto p-3"
-  >
+  <div class="ai-settings-shell">
+    <div class="ai-settings-nav" role="tablist" aria-label="AI 设置分区">
+      <button
+        type="button"
+        role="tab"
+        class="ai-settings-tab"
+        :class="{ 'is-active': activePane === 'general' }"
+        :aria-selected="activePane === 'general' ? 'true' : 'false'"
+        @click="setPane('general')"
+      >
+        对话参数
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="ai-settings-tab"
+        :class="{ 'is-active': activePane === 'providers' }"
+        :aria-selected="activePane === 'providers' ? 'true' : 'false'"
+        @click="setPane('providers')"
+      >
+        服务商与用量
+      </button>
+      <span class="ai-settings-nav-hint">模型与默认参数只管对话；服务商 Key、启停和用量在第二个分区。</span>
+    </div>
+    <div class="ai-settings-body">
+      <div
+        v-show="activePane === 'general'"
+        v-loading="loading"
+        class="ai-settings-page flex min-w-0 gap-3"
+      >
     <!-- 参数区 -->
     <div
       class="ai-settings-main min-w-0 flex-1 rounded-lg border bg-white p-4 dark:border-gray-700 dark:bg-gray-900"
@@ -365,9 +405,59 @@ onMounted(() => void load());
       </div>
     </div>
   </div>
+  <ProviderManage v-if="activePane === 'providers'" />
+  </div>
+</div>
 </template>
 
 <style scoped>
+.ai-settings-shell {
+  box-sizing: border-box;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 10px;
+  height: calc(100vh - 88px);
+  height: calc(100dvh - 88px);
+  min-width: 0;
+  padding: 12px;
+}
+
+.ai-settings-nav {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.ai-settings-tab {
+  padding: 6px 14px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 999px;
+  color: var(--el-text-color-regular, #606266);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.ai-settings-tab.is-active {
+  border-color: var(--el-color-primary, #409eff);
+  background: var(--el-color-primary-light-9, #ecf5ff);
+  color: var(--el-color-primary, #409eff);
+  font-weight: 600;
+}
+
+.ai-settings-nav-hint {
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
+}
+
+.ai-settings-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 @media (max-width: 900px) {
   .ai-settings-page {
     flex-direction: column;
