@@ -1,7 +1,7 @@
 # Self Controlled：AI 可信使用、运行可视化与系统重构计划（v3）
 
 日期：2026-12-22  
-状态：**已批准执行 v3（2026-12-22）。批次 1 / R1 已完成并上线（提交 `34dde8a`）；R2–R3 已完成并上线（代码提交 `0fce90a`，记录见 §15）；R4 已完成并上线（代码提交 `f7f91f5`，见 §15）；R5 主链路已上线（代码提交 `9a9b3ac`，质量抽样未达 3/3，见 §15）；R6 已完成并上线（代码提交 `6529304`，见 §15）；R7 已完成并上线（代码提交 `2e2d0dd`，见 §15）；R8 离线实验台主链路已上线（代码提交 `4272a49`，见 §15；训练测试链路未完成，R8 不算验收通过）；R9 服务端学习中心与知识源 / RAG 主链路已完成并上线（代码提交 `4182955`，见 §15；边界见该节）；R10 仅完成上游同步审计，未迁移未确认候选（见 `2026-12-22-octop-upstream-sync-audit.md`）；R11 年度计划与项目信息 UI 改造已完成并上线（代码提交 `e43e0fb`，见 §15）。后续 R8 尚缺的 trainer 测试链路、R5 质量复测与 R9 / R11 边界项按 §13 继续推进，每包完成后再记录实测证据。**
+状态：**已批准执行 v3（2026-12-22）。批次 1 / R1 已完成并上线（提交 `34dde8a`）；R2–R3 已完成并上线（代码提交 `0fce90a`，记录见 §15）；R4 已完成并上线（代码提交 `f7f91f5`，见 §15）；R5 主链路已上线（代码提交 `9a9b3ac`），质量复测 3/3 已通过（代码提交 `bca2d3e`，见 §15）；R6 已完成并上线（代码提交 `6529304`，见 §15）；R7 已完成并上线（代码提交 `2e2d0dd`，见 §15）；R8 离线实验台主链路已上线（代码提交 `4272a49`，见 §15；训练测试链路未完成，R8 不算验收通过）；R9 服务端学习中心与知识源 / RAG 主链路已完成并上线（代码提交 `4182955`，见 §15；边界见该节）；R10 仅完成上游同步审计，未迁移未确认候选（见 `2026-12-22-octop-upstream-sync-audit.md`）；R11 年度计划与项目信息 UI 改造已完成并上线（代码提交 `e43e0fb`，见 §15）。后续 R8 尚缺的 trainer 测试链路与 R9 / R11 边界项按 §13 继续推进，每包完成后再记录实测证据。**
 基线：`dc33c26`（上一阶段收尾提交；写本计划前工作区干净）  
 前置计划：`docs/plans/2026-12-18-ai-experts-runtime-remediation-plan.md`
 
@@ -518,7 +518,7 @@ R10 更新的「哪些值得迁」清单我会在第 0 步之后拿给你选，�
 - 线上 UI 验收（管理员，`?_v=ai-r4-skill-bindings` 强刷）：技能页出现「技能包」tab，空态可见；新建对话框依次添加 2 个技能并上移改序（知识库研究 / 经营总览简报），保存为临时包 #2 `pkg_5a3aaaf560e7` v1，表格显示有序成员、合并工具；专家卡显示 `技能 1 · 技能包 0 · 生效 1`；打开统计分析专家抽屉 → 配置技能弹窗实时显示 `生效技能 3 项`、10 个合并工具，选择临时包后保存 v4（修订4），关闭后抽屉显示 `直绑 1 项 · 1 个技能包 · 生效 3 项`，列表也刷新。验收后已通过 API 恢复专家2只直绑技能13（v5），删除临时包（总包数0）。浏览器 console 0 errors / 0 warnings（登录页仅1条 autocomplete DOM verbose）；截图 `.browser-output/page-2026-12-22T17-18-36-124Z.png`（技能包空态）、`page-2026-12-22T17-21-59-223Z.png`（UI 创建包）、`page-2026-12-22T17-24-30-610Z.png`（保存绑定成功）、`page-2026-12-22T17-24-48-477Z.png`（抽屉生效3项）。
 - 边界：技能包不允许嵌套；本包不提供管理员任意编辑专家 instructions；R5–R11 仍未完成，不把本包当作 v3 全量完成。
 
-### 2026-12-23：批次 4 / R5 可信报告工作流 S0–S6 — 主链路上线（代码提交 `9a9b3ac`），质量验收未完全达标
+### 2026-12-23：批次 4 / R5 可信报告工作流 S0–S6 — 主链路上线（代码提交 `9a9b3ac`），质量验收未完全达标（当时中间状态；后续补测已 3/3 通过，见文末 R5 质量门复测）
 
 - 新增持久工作流 `AiReportWorkflow` / `AiReportStage` 与 `backend/app/services/ai_report_workflow.py`：确认预览时建 S0–S6 工作流；S0 冻结数据/区间/提示词哈希，S1 用户确认快照，S2 结构化大纲（失败会自动校验重试≤2），S3 逐节投喂相关数据切片并记录草稿/引用，S4 七项确定性检查（必需章节、空节、占位符、字数、逐节来源、数字可追溯、重复段）+ 模型复核，S5 渲染并校验，S6 归档产物并完成。每阶段保存 attempt、起止时间、耗时、provider/model、输入摘要与引用、完整输出、结构化 outputJson、原始错误、token 用量与真实过程事件；未知用量保留 `{}`，界面显示「未提供」，不写假 0。`ai_ppt_workflow.py` 提供 PPT 复用阶段名/切片常量。
 - 编排复用：`ai_runtime.run_runtime_agent_events` 新增 `existing_run_id`、`defer_finalize`、`timeout_seconds`、`max_model_rounds`、`max_tool_calls`、`step_after_id`、`usage_estimate`。报告/PPT 各阶段复用同一个 AiRun，最终只调用一次 `ai_agent._finalize_run`；报告预算独立为阶段内 6 轮模型 / 16 次工具 / 300 秒、整任务 1200 秒，不再用聊天 4 轮 / 8 次 / 300 秒。工作流 240 秒心跳过期会标 `interrupted` 并可重试；`POST /report/ppt/octop/task/{tid}/retry` 不重放已消费的预览、只从失败阶段续跑。修复重试的两个线上缺陷：同用户已有 running AiRun 时先提交状态会撞唯一索引，现于锁内先检查/恢复 AiRun 再做工作流状态与 attempts 变更；工作流失败后 AiRun=error 时重试先恢复 running 才能通过运行时网关。
@@ -591,3 +591,12 @@ R10 更新的「哪些值得迁」清单我会在第 0 步之后拿给你选，�
 - 项目信息线上验收：1440 加载 51 个项目、39 有在线地址、0 附件、21 缺架构、21 缺备注；点行打开右侧 560px 详情抽屉，所有真实字段与安全外链可读（`noopener noreferrer`）。1024/720 文档 scrollHeight 等于视口 768/900，只 `.pi-list-scroll` 内部滚动；720 最终 drawer x0/y0/720×900，编辑对话框 720×900（最终修复后验证，body 788/788 overflow auto），console 0。`/work/plan` 同三尺寸也只 `.plan-scroll` 内滚，console 0。
 - 测试 / 构建 / 部署：`pytest tests -q -p no:cacheprovider` 最终 **278 passed, 1974 warnings in 255.99s**（含 R11 plan_ai 3 条与 max_tokens 断言）；vue-tsc 既有 122 条基线错误、R11 改动文件 0 条。最终生产前端 771 files / 40,387,729 bytes，entry `index-index-yVOqgEph.js`（sha256 7a941a42…），plan chunk `index-fHeG3-ni.js`（sha256 6c4391e9…），前端归档 sha256 6f5c4c6d…；后端 plan.py 最终 sha256 f4a27da6… 等。备份 `/opt/self-controlled/backups/ai-r11-plan-backend-*`、`ai-r11-plan-max-backend-*`、`frontend-dist-before-ai-r11-*`；manifest 一致、nginx reload、公网 entry/chunk hash 与 docs=200 已核对。
 - 边界：本轮只为 R11 完成年度计划建议（advice）的真实 live confirm/应用/撤销；“AI 生成下一年”与更新（update）差别路径由 API 测试覆盖，未在线上再跑一次真实模型。计划 AI 通过既有 `_upstream_chat` 和 `AiUsage(scene=plan)`，未新增独立 `AiRunEvent` trace；年度计划应用是本轮唯一写 `BizPlan` 的入口。此前遗留的 R8 trainer 全生命周期 / 真实在线推理、R5 质量 3/3 复测，以及 R9 / R11 的已列边界仍未清零；R10 仅审计、未迁任何候选。
+
+### 2026-12-23：R5 质量门复测 3/3 通过（代码提交 `bca2d3e`）
+
+- **补测结论**：此前 0dfabba4399f、1936b9a17ada 两条同数据月报卡在 S4 的 numeric_traceability，不是正文编造数字，而是质量门不认多步算式和同一数字的不同写法。修复后两条任务从失败阶段 S4 重试成功，配合原先成功的 76a3f4b48d11，3 条同数据同模型月报全部完成；S4 quality `passed=true`、review `passed=true`、7 项确定性检查全过（含 numeric_traceability）。
+- **修复**：`backend/app/services/ai_report_workflow.py` 的 numeric_traceability 增加受限的 Decimal 算术核验：`_FORMULA_RE` 提取明确的三项以上等式（+ − × ÷、括号、%、千分位写法），`_eval_arithmetic_formula` 用 `ast.parse` 只遍历允许的数值和四则运算，与 `_rounded_equal` 对齐后记入 derivedNumbers；同值的所有 spelling token（如 27.2% / 27.20%、66.9% / 66.90%）一起计入已追溯，不再因第一个 token 找到就 break 而误伤第二个。百分比正文（如“bug修复 255.0 小时相当于新增需求的 27.2%”“低 1583.0 小时（89.3%）”）允许用已冻结数据中的正数做分母，但句子仍须有可验分子；纯造出的 99.9% 仍被拒；零分母已过滤（live 曾暴露 DivisionByZero 并已修复）。
+- **回归用例**：`backend/tests/test_ai_report_workflow.py` 新增 2 条，覆盖 937.5 + 255.0 + 248.0 = 1440.5、上半年 883.5、下半年 888.5、66.90% / 66.9% 与 27.20% / 27.2% 双写、89.3% / 6.0% / 4.7% / 27.2% 的分母来自冻结数据，并断言错算式 1440.0 与错百分比 27.30% 仍失败。workflow 测试文件 10 passed；全量 pytest **280 passed, 1974 warnings in 262.00s**（此前 278）。
+- **线上证据**：0dfabba4399f retry attempt2 → done，workflow.attempts=2，markdown 7967 字，artifact 20；1936b9a17ada retry attempt4 → done，attempts=4，markdown 7451 字，artifact 21，S4 passed、det passed、review passed，derivedNumbers 20 项；76a3f4b48d11 原样 done（workflow.attempts=1，8407 字，artifact 17）。三条最后一次 S4 都是 passed=true；未重新生成全文，而是从各自保留的 S3 草稿在 S4 重试验收。
+- **部署**：最终 `.sshtmp/backend-ai-r5-quality3.tgz` sha256 `fce15f2144f512a176ca88074314336c5e1ba6baa99d4581f646474989a92f77`，源码 sha256 `eea37fb664f730c8e4f2007270b0fa6e7e3cfcea9482e4824c9edaa8e63eb874`；备份 `/opt/self-controlled/backups/ai-r5-quality3-backend-20261223163711`；sha 校验、py_compile、compose build/up、docs=200 均已确认。补丁只改 2 个文件，无前端改动。
+- **剩余边界**：R5 质量验收门已补齐并达到 3/3；R8 的受控 trainer 全生命周期 / 真实在线推理、R9 / R11 的已列边界与 R10 审计候选仍未清零。
