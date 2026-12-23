@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
@@ -356,6 +357,46 @@ def _number_text(value: Decimal) -> str:
     return format(value.normalize(), "f")
 
 
+_FORMULA_RE = re.compile(r"(?<![\d.])(?:\d[\d,]*(?:\.\d+)?\s*%?\s*[+\-−*/×÷]\s*)+\d[\d,]*(?:\.\d+)?\s*%?\s*[=≈]\s*\d[\d,]*(?:\.\d+)?\s*%?")
+
+
+def _eval_arithmetic_formula(expr: str) -> Optional[Decimal]:
+    """Evaluate only an explicit numeric + - * / formula (no eval)."""
+    src = str(expr or "").translate(str.maketrans({"×": "*", "÷": "/", "−": "-", "－": "-"}))
+    src = re.sub(r"(?<=\d),(?=\d)", "", src)
+    src = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"(\1/100)", src)
+    if not src or not re.fullmatch(r"[\d.+\-*/()\s]+", src):
+        return None
+    try:
+        tree = ast.parse(src, mode="eval").body
+    except SyntaxError:
+        return None
+
+    def walk(node: Any) -> Optional[Decimal]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return Decimal(str(node.value))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            inner = walk(node.operand)
+            return -inner if inner is not None else None
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+            return walk(node.operand)
+        if isinstance(node, ast.BinOp):
+            left, right = walk(node.left), walk(node.right)
+            if left is None or right is None:
+                return None
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div) and right != 0:
+                return left / right
+        return None
+
+    return walk(tree)
+
+
 def compose_report_markdown(outline: Dict[str, Any], drafts: List[Dict[str, Any]]) -> str:
     head = "# " + str(outline.get("title") or "AI 报告").strip()
     chunks = [head]
@@ -449,7 +490,27 @@ def deterministic_checks(
                     pass
             return False
 
+        def _equation_for(value: Decimal, texts: List[str]) -> Optional[str]:
+            for tok in texts:
+                ctx = _contexts(tok)
+                if not ctx:
+                    continue
+                ctx_norm = re.sub(r"(?<=\d),(?=\d)", "", ctx)
+                for mm in _FORMULA_RE.finditer(ctx_norm):
+                    expr = mm.group(0)
+                    left, right = re.split(r"[=≈]", expr, maxsplit=1)
+                    computed = _eval_arithmetic_formula(left)
+                    if computed is not None and _rounded_equal(computed, value):
+                        return expr.strip()
+            return None
+
         for value, texts in unresolved.items():
+            equation = _equation_for(value, texts)
+            if equation:
+                # Credit every spelling of the same numeric value, not only the first.
+                for tok in texts:
+                    derived_trace.setdefault(tok, "算式 " + equation)
+                continue
             for tok in texts:
                 ctx = _contexts(tok)
                 if not ctx:
@@ -458,17 +519,19 @@ def deterministic_checks(
                 ctx_values = {x for x in ctx_values if x is not None and x > 0 and x != value}
                 has_div = any(ch in ctx for ch in ("÷", "/", "／"))
                 has_mul = any(ch in ctx for ch in ("×", "*", "✕"))
-                # Reports may state a percentage in ordinary prose ("占比 28.1%，分母 32 项")
-                # without spelling out a ÷ formula. The sentence still has to name the
-                # ratio concept and concrete operands; an isolated invented percentage
-                # has no other number in its sentence and is still rejected.
-                has_ratio_word = any(word in ctx for word in ("占", "占比", "比例", "比重", "百分比", "百分率", "分母"))
+                # A percentage can be a rounded quotient of an allowed data value.
+                # This accepts "255.0 小时相当于新增需求的 27.2%" and distribution
+                # parentheticals such as "低 1583.0 小时（89.3%）" when the decoded quotient
+                # matches the frozen data. The sentence still needs a concrete numerator;
+                # a bare invented percentage has no candidate and is still rejected.
+                has_ratio_word = any(word in ctx for word in ("占", "占比", "比例", "比重", "百分比", "百分率", "分母", "相当于"))
                 has_times_word = "倍" in ctx
-                allow_ratio_prose = bool(tok.endswith("%") and has_ratio_word)
+                allow_ratio_prose = bool(tok.endswith("%"))
                 found = None
                 best_err: Optional[Decimal] = None
+                denominators = sorted({x for x in (ctx_values | allowed_values) if x > 0}) if tok.endswith("%") else sorted(ctx_values)
                 for a in sorted(ctx_values, reverse=True):
-                    for b in sorted(ctx_values)[:80]:
+                    for b in denominators:
                         candidates = []
                         if has_div or allow_ratio_prose or has_times_word:
                             q = a / b
@@ -489,7 +552,6 @@ def deterministic_checks(
 
                 if found:
                     derived_trace.setdefault(tok, found)
-                    break
 
     number_values = [token for token in nums if token not in derived_trace and _number_value(token) not in allowed_values]
     untraced = sorted(set(number_values), key=lambda x: float(_number_value(x) or 0))

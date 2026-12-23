@@ -134,6 +134,41 @@ def test_numeric_traceability_accepts_natural_language_ratio_with_denominator_an
     assert bad_numeric["passed"] is False and "99.9%" in bad_numeric["detail"]
 
 
+def test_numeric_traceability_accepts_multi_term_equations_and_all_spellings():
+    outline = _sample_outline()
+    policy = rwf.quality_policy("monthly")
+    data = {"text": "总工时1772.0；新增需求937.5；bug修复255.0；新增项目开发248.0；163.5；89.0；172.0；151.0；145.0；163.0；182.0；158.5；158.0；112.0；150.0；128.0", "sources": ["关键指标"]}
+    slices = [data for _ in outline["sections"]]
+    text = (
+        "## 本月概览\n\n"
+        "新增需求、bug修复与新增项目开发合计 1440.5 小时（937.5 + 255.0 + 248.0 = 1440.5）。"
+        "上半年共 883.5 小时（163.5 + 89.0 + 172.0 + 151.0 + 145.0 + 163.0 = 883.5）；"
+        "下半年共 888.5 小时（182.0 + 158.5 + 158.0 + 112.0 + 150.0 + 128.0 = 888.5）。"
+        "新增需求与新增项目开发共 1185.5 小时，占 66.90%（1185.5 ÷ 1772.0 × 100% = 66.90%），也写作 66.9%；"
+        "bug修复 255.0 小时约为新增需求 937.5 的 27.20%（255.0 ÷ 937.5 × 100% = 27.20%），也写作 27.2%。"
+    )
+    drafts = [{"title": s["title"], "text": text, "citations": ["关键指标"]} for s in outline["sections"]]
+    markdown = rwf.compose_report_markdown(outline, drafts)
+    det = rwf.deterministic_checks(outline, drafts, markdown, policy, slices, "按大纲写月报")
+    numeric = next(c for c in det["checks"] if c["key"] == "numeric_traceability")
+    assert numeric["passed"] is True, numeric
+    for token in ("1440.5", "883.5", "888.5", "66.90%", "66.9%", "27.20%", "27.2%"):
+        assert token in det["derivedNumbers"], (token, det["derivedNumbers"])
+    assert "=" in det["derivedNumbers"]["1440.5"]
+
+    wrong_sum = [dict(d, text=d["text"] + " 另称三项合计为 1440.0 小时（937.5 + 255.0 + 248.0 = 1440.0）。") for d in drafts]
+    wrong_md = rwf.compose_report_markdown(outline, wrong_sum)
+    wrong_det = rwf.deterministic_checks(outline, wrong_sum, wrong_md, policy, slices, "按大纲写月报")
+    wrong_numeric = next(c for c in wrong_det["checks"] if c["key"] == "numeric_traceability")
+    assert wrong_numeric["passed"] is False and "1440.0" in wrong_numeric["detail"]
+
+    wrong_ratio = [dict(d, text=d["text"] + " 另称新增需求占比为 27.30%（255.0 ÷ 937.5 × 100% = 27.30%）。") for d in drafts]
+    ratio_md = rwf.compose_report_markdown(outline, wrong_ratio)
+    ratio_det = rwf.deterministic_checks(outline, wrong_ratio, ratio_md, policy, slices, "按大纲写月报")
+    ratio_numeric = next(c for c in ratio_det["checks"] if c["key"] == "numeric_traceability")
+    assert ratio_numeric["passed"] is False and "27.30%" in ratio_numeric["detail"]
+
+
 def test_word_target_is_enforced_as_a_real_interval():
     outline = _sample_outline()
     policy = rwf.quality_policy("monthly")
@@ -149,3 +184,21 @@ def test_word_target_is_enforced_as_a_real_interval():
     det2 = rwf.deterministic_checks(outline, drafts, long_markdown, policy, slices, "按大纲写月报")
     word2 = next(c for c in det2["checks"] if c["key"] == "word_target")
     assert word2["passed"] is False and "超出目标" in word2["detail"]
+
+def test_numeric_traceability_accepts_allowed_denominator_percentages_in_distribution_prose():
+    outline = _sample_outline()
+    policy = rwf.quality_policy("monthly")
+    data = {"text": "总工时1772.0；低1583.0；中106.5；高82.5；新增需求937.5；bug修复255.0；0.0", "sources": ["关键指标"]}
+    slices = [data for _ in outline["sections"]]
+    text = (
+        "## 本月概览\n\n"
+        "紧急度上，低 1583.0 小时（89.3%）、中 106.5 小时（6.0%）、高 82.5 小时（4.7%）；"
+        "bug修复 255.0 小时相当于新增需求的 27.2%。"
+    )
+    drafts = [{"title": s["title"], "text": text, "citations": ["关键指标"]} for s in outline["sections"]]
+    markdown = rwf.compose_report_markdown(outline, drafts)
+    det = rwf.deterministic_checks(outline, drafts, markdown, policy, slices, "按大纲写月报")
+    numeric = next(c for c in det["checks"] if c["key"] == "numeric_traceability")
+    assert numeric["passed"] is True, numeric
+    for token in ("89.3%", "6.0%", "4.7%", "27.2%"):
+        assert token in det["derivedNumbers"]
