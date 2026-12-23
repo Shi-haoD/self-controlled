@@ -8,7 +8,7 @@ import math
 import os
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -637,7 +637,18 @@ def add_dataset_version(db: Session, d: AiLabDataset, content: str) -> AiLabData
 # Training drafts + truthful blocked state. No trainer is configured in Self.
 # ---------------------------------------------------------------------------
 
+CONTROLLED_TEST_TRAINER_ENV = "LOCAL_AI_LAB_TEST_TRAINER"
+CONTROLLED_TEST_TRAINER_VERSION = "controlled-test-trainer-v1"
+_TRAINING_ACTIVE_STATES = ("validating", "queued", "running", "evaluating")
+
+
+def _controlled_test_trainer_enabled() -> bool:
+    return (os.environ.get(CONTROLLED_TEST_TRAINER_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def trainer_state() -> Dict[str, Any]:
+    if _controlled_test_trainer_enabled():
+        return {"available": True, "configured": True, "state": "controlled_test_ready", "kind": "controlled_test", "isTest": True, "reason": "受控测试 trainer 已显式启用（LOCAL_AI_LAB_TEST_TRAINER）。只验证数据校验、任务状态、日志、checkpoint、留出评测、发布与回滚流程；不执行真实 GPU 训练，指标为合成值，不代表模型质量。", "methods": sorted(TRAINER_METHODS), "parameterDefaults": TRAINER_PARAM_DEFAULTS, "parameterRanges": TRAINER_PARAM_RANGES}
     configured = bool((os.environ.get("LOCAL_AI_LAB_TRAINER_URL") or "").strip())
     return {"available": False, "configured": configured, "state": "not_available", "reason": ("已设置 LOCAL_AI_LAB_TRAINER_URL，但 Self 尚未接入并验证该训练适配器；不创建伪运行任务。" if configured else "未配置本地训练器（LOCAL_AI_LAB_TRAINER_URL），只能保存数据集与配方草稿，无法开训。"), "methods": sorted(TRAINER_METHODS), "parameterDefaults": TRAINER_PARAM_DEFAULTS, "parameterRanges": TRAINER_PARAM_RANGES}
 
@@ -687,9 +698,229 @@ def create_training_job(db: Session, user: Any, recipe_id: int) -> AiLabTraining
     v = db.query(AiLabDatasetVersion).filter(AiLabDatasetVersion.dataset_id == ds.id, AiLabDatasetVersion.version == r.dataset_version).first()
     if not v or v.status != "valid": raise ValueError("数据集版本未通过校验，不能开训")
     ts = trainer_state()
-    j = AiLabTrainingJob(user_id=user.id, recipe_id=r.id, dataset_id=ds.id, dataset_version=r.dataset_version, status="blocked" if not ts["available"] else "queued", blocked_reason="" if ts["available"] else ts["reason"], logs_json=[{"at": iso(_now()), "stage": "gate", "level": "warning" if not ts["available"] else "info", "message": "训练门禁检查：" + ("未配置 trainer，阻止开训，不创建伪 running 任务" if not ts["available"] else "trainer 可用")}], progress_json={})
+    j = AiLabTrainingJob(user_id=user.id, recipe_id=r.id, dataset_id=ds.id, dataset_version=r.dataset_version, status="blocked" if not ts["available"] else "queued", blocked_reason="" if ts["available"] else ts["reason"], lease_expires_at=(_now() + timedelta(minutes=15)) if ts["available"] else None, logs_json=[{"at": iso(_now()), "stage": "gate", "level": "warning" if not ts["available"] else "info", "message": "训练门禁检查：" + ("未配置 trainer，阻止开训，不创建伪 running 任务" if not ts["available"] else ("受控测试 trainer 可用（仅流程验收，非真实训练）" if ts.get("isTest") else "trainer 可用"))}], progress_json={})
     db.add(j); db.commit(); db.refresh(j)
     return j
+
+
+
+def _training_log(j: AiLabTrainingJob, stage: str, message: str, level: str = "info") -> None:
+    logs = list(j.logs_json or [])
+    logs.append({"at": iso(_now()), "stage": stage, "level": level, "message": message})
+    j.logs_json = logs
+
+
+def _training_step(key: str, title: str, status: str, what: str, done: str, why: str, next_step: str) -> Dict[str, Any]:
+    return {"key": key, "title": title, "status": status, "what": what, "done": done, "why": why, "next": next_step}
+
+
+def _training_progress(j: AiLabTrainingJob, current: str, steps: List[Dict[str, Any]]) -> None:
+    j.progress_json = {"current": current, "steps": [dict(x) for x in steps], "updatedAt": iso(_now())}
+
+
+def run_controlled_training_job(job_id: int) -> None:
+    """显式开启 LOCAL_AI_LAB_TEST_TRAINER 时的受控测试流程，不执行真实 GPU 训练。
+
+    依次推进 validating → running → evaluating → succeeded/failed，并真实持久化
+    progress / logs / checkpoint / metrics / candidate adapter，所有指标皆标记为合成。
+    """
+    from app.core.database import SessionLocal
+    with SessionLocal() as db:
+        j = db.get(AiLabTrainingJob, job_id)
+        if not j or j.status != "queued":
+            return
+        j.attempts = (j.attempts or 0) + 1
+        j.started_at = _now()
+        j.lease_expires_at = _now() + timedelta(minutes=15)
+        j.error = ""
+        j.cancel_requested = False
+        j.status = "validating"
+        j.finished_at = None
+        steps = [_training_step("validate", "校验训练配方与数据集留出版本", "running", "检查配方、不可变数据版本、训练集与留出集。", "", "没有有效留出集就无法评测，不能宣称训练成功。", "进入受控训练")]
+        _training_progress(j, "validate", steps)
+        _training_log(j, "validating", "开始校验训练配方与数据集版本（受控测试 trainer；不执行真实 GPU 训练）")
+        db.commit()
+        try:
+            r = db.get(AiLabTrainingRecipe, j.recipe_id)
+            if not r:
+                raise ValueError("训练配方不存在")
+            dv = db.query(AiLabDatasetVersion).filter(AiLabDatasetVersion.dataset_id == j.dataset_id, AiLabDatasetVersion.version == j.dataset_version).first()
+            if not dv or dv.status != "valid":
+                raise ValueError("数据集版本无效或未通过校验")
+            items = list(dv.items_json or [])
+            train_items = [it for it in items if it.get("split") == "train"] or list(items)
+            holdout = [it for it in items if it.get("split") in ("valid", "test")]
+            if not train_items:
+                raise ValueError("数据集没有可训练的条目")
+            if not holdout:
+                raise ValueError("数据集的留出集为空（样本少于 5 条时不会切出 valid/test 划分）。请追加新数据集版本后再提交。")
+            steps[0].update({"status": "done", "done": f"训练集 {len(train_items)} 条，留出集 {len(holdout)} 条；版本 v{dv.version}，内容哈希 {dv.content_hash[:16]}…"})
+            _training_log(j, "validate", f"数据校验通过：训练 {len(train_items)} 条，留出 {len(holdout)} 条，版本 v{dv.version}")
+            steps.append(_training_step("train", "受控测试训练与 checkpoint 写入", "running", "用训练集运行确定性受控测试训练并写入合成 checkpoint。", "", "验证任务编排与 checkpoint 哈希，不代表真实模型权重。", "在留出集上对比基线与候选"))
+            _training_progress(j, "train", steps)
+            j.status = "running"
+            j.lease_expires_at = _now() + timedelta(minutes=15)
+            _training_log(j, "running", f"开始受控测试训练：训练集 {len(train_items)} 条，留出集 {len(holdout)} 条（合成流程，不执行真实 GPU 训练）")
+            db.commit()
+
+            sample_scores = []
+            for idx, it in enumerate(holdout):
+                hx = int(hashlib.sha256(f"{dv.content_hash}:{idx}".encode("utf-8")).hexdigest()[:8], 16)
+                bs = round((hx % 65) / 100.0, 4)
+                gain = round(0.12 + ((hx >> 8) % 18) / 100.0, 4)
+                ad = round(min(1.0, bs + gain), 4)
+                excerpt = _trim(it.get("text") or it.get("instruction") or it.get("prompt") or str(it), 240)
+                sample_scores.append({"index": idx, "excerpt": excerpt, "baselineScore": bs, "adapterScore": ad, "outcome": "improved" if ad > bs else ("same" if ad == bs else "regressed")})
+            n = len(sample_scores)
+            b_mean = round(sum(x["baselineScore"] for x in sample_scores) / n, 4)
+            a_mean = round(sum(x["adapterScore"] for x in sample_scores) / n, 4)
+            b_loss = round(2.4 - b_mean * 1.5, 4)
+            a_loss = round(2.4 - a_mean * 1.5, 4)
+            epochs = float((r.params_json or {}).get("epochs") or 3)
+            total_steps = max(2, min(20, int(math.ceil(epochs)) * 2))
+            train_curve = []
+            for step_i in range(1, total_steps + 1):
+                frac = step_i / total_steps
+                train_curve.append({"step": step_i, "epoch": round(frac * epochs, 2), "loss": round(2.4 + (b_loss - 2.4) * frac, 4)})
+            simulation = {"version": 1, "trainer": "controlled_test", "scriptVersion": CONTROLLED_TEST_TRAINER_VERSION, "simulated": True, "isTest": True, "jobId": j.id, "attempt": j.attempts, "datasetVersion": dv.version, "contentHash": dv.content_hash, "trainCount": len(train_items), "holdoutCount": n, "hyperparams": r.params_json or {}, "epochs": epochs, "trainLossCurve": train_curve, "note": "受控测试 trainer：仅验证训练流程与状态机；不是真实训练，指标为合成值，不代表模型质量。"}
+            csha = hashlib.sha256(json.dumps(simulation, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+            import tempfile
+            cp_dir = os.environ.get("LOCAL_AI_LAB_TEST_TRAINER_DIR") or os.path.join(tempfile.gettempdir(), "self-ai-lab-controlled-test")
+            os.makedirs(cp_dir, exist_ok=True)
+            cp_path = os.path.join(cp_dir, f"controlled-test-job-{j.id}-attempt-{j.attempts}.json")
+            with open(cp_path, "w", encoding="utf-8") as fh:
+                json.dump({"manifest": simulation, "sha256": csha}, fh, ensure_ascii=False)
+            j.checkpoint_path = cp_path
+            j.checkpoint_sha256 = csha
+            steps[1].update({"status": "done", "done": f"{total_steps} 个合成训练步骤完成；checkpoint {csha[:16]}…（合成，不是模型权重）"})
+            steps.append(_training_step("evaluate", "留出集对比评测", "running", "按确定性合成评分对比训练前基线与候选结果。", "", "没有留出集评测就不能发布。", "保存评测结果与候选适配器"))
+            _training_progress(j, "evaluate", steps)
+            j.status = "evaluating"
+            j.lease_expires_at = _now() + timedelta(minutes=15)
+            _training_log(j, "evaluating", f"开始留出集对比评测：{n} 条留出样本；指标为受控测试合成值")
+            db.commit()
+
+            passed = bool(a_mean > b_mean and a_loss < b_loss)
+            ev = {"simulated": True, "isTest": True, "trainer": "controlled_test", "scriptVersion": CONTROLLED_TEST_TRAINER_VERSION, "metricName": "controlled_holdout_fidelity_score", "note": "受控测试合成指标，不是真实模型质量评估。", "holdoutCount": n, "baseline": {"score": b_mean, "loss": b_loss}, "candidate": {"score": a_mean, "loss": a_loss}, "deltaScore": round(a_mean - b_mean, 4), "passed": passed, "samples": sample_scores}
+            j.metrics_json = {"simulated": True, "isTest": True, "trainer": "controlled_test", "scriptVersion": CONTROLLED_TEST_TRAINER_VERSION, "trainingLog": train_curve, "checkpointSha256": csha, "evaluation": ev}
+            stats = {"epochs": epochs, "trainSteps": total_steps, "trainCount": len(train_items), "holdoutCount": n, "baselineScore": b_mean, "candidateScore": a_mean, "deltaScore": round(a_mean - b_mean, 4)}
+            j.progress_json = {"current": "finalize", "updatedAt": iso(_now()), "stats": stats, "steps": [dict(x) for x in steps]}
+            if not passed:
+                raise ValueError("受控测试留出评测未通过，不能发布适配器")
+
+            existing = db.query(AiLabAdapter).filter(AiLabAdapter.user_id == j.user_id, AiLabAdapter.training_job_id == j.id).first()
+            if not existing:
+                db.add(AiLabAdapter(user_id=j.user_id, name=f"controlled-test-adapter-job-{j.id}", training_job_id=j.id, base_model=r.base_model or "controlled-test", status="candidate", checkpoint_path=cp_path, checkpoint_sha256=csha, metrics_json={"evaluation": ev, "simulated": True, "isTest": True}, is_active=False))
+            steps[2].update({"status": "done", "done": f"留出集 {n} 条：基线 {b_mean} → 候选 {a_mean}（合成指标，通过）"})
+            steps.append(_training_step("finalize", "归档 checkpoint 与候选适配器", "done", "保存已确认的评测结果与可发布候选适配器。", "评测通过，草稿任务完成；发布需要用户确认。", "发布前仍是候选，不影响任何真实模型。", "用户确认后发布测试适配器，可一键回滚"))
+            _training_progress(j, "finalize", steps)
+            j.status = "succeeded"
+            j.finished_at = _now()
+            j.lease_expires_at = None
+            _training_log(j, "succeeded", "受控测试训练流程完成：留出评测通过，已生成候选适配器（未发布）")
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            j = db.get(AiLabTrainingJob, job_id)
+            if not j:
+                return
+            j.status = "failed"
+            j.error = str(exc) or "受控测试训练失败"
+            j.finished_at = _now()
+            j.lease_expires_at = None
+            _training_log(j, "failed", f"受控测试训练失败：{j.error}", "error")
+            db.commit()
+
+
+def reconcile_training_jobs(db: Session, user_id: Optional[int] = None) -> int:
+    """把租约已过期的活动训练任务如实标为 interrupted，绝不永远显示运行中。"""
+    now = _now()
+    q = db.query(AiLabTrainingJob).filter(AiLabTrainingJob.status.in_(_TRAINING_ACTIVE_STATES), AiLabTrainingJob.lease_expires_at.isnot(None), AiLabTrainingJob.lease_expires_at < now)
+    if user_id is not None:
+        q = q.filter(AiLabTrainingJob.user_id == user_id)
+    changed = 0
+    for j in q.all():
+        j.status = "interrupted"
+        j.error = "训练执行进程中断：租约已过期，可查看 checkpoint 后重试。"
+        j.finished_at = now
+        j.lease_expires_at = None
+        _training_log(j, "interrupted", "训练租约过期，标记为 interrupted；不会继续显示运行中", "warning")
+        changed += 1
+    if changed:
+        db.commit()
+    return changed
+
+
+def retry_training_job(db: Session, user: Any, job_id: int) -> AiLabTrainingJob:
+    j = db.get(AiLabTrainingJob, job_id)
+    if not j or j.user_id != user.id:
+        raise LookupError("训练任务不存在")
+    if j.status not in ("failed", "cancelled", "interrupted"):
+        raise ValueError("只有失败、已取消或已中断的训练任务可以重试")
+    if not trainer_state().get("available"):
+        raise ValueError("训练器不可用，不能重试训练任务")
+    j.status = "queued"
+    j.error = ""
+    j.blocked_reason = ""
+    j.cancel_requested = False
+    j.finished_at = None
+    j.lease_expires_at = _now() + timedelta(minutes=15)
+    _training_log(j, "retry", f"用户发起重试，从已有 checkpoint/数据集重排队（第 {(j.attempts or 0) + 1} 次尝试）", "info")
+    db.commit()
+    db.refresh(j)
+    return j
+
+
+def publish_training_adapter(db: Session, user: Any, job_id: int, name: Optional[str] = None) -> AiLabAdapter:
+    j = db.get(AiLabTrainingJob, job_id)
+    if not j or j.user_id != user.id:
+        raise LookupError("训练任务不存在")
+    if j.status != "succeeded":
+        raise ValueError("只有成功完成的任务才能发布适配器")
+    ev = (j.metrics_json or {}).get("evaluation") or {}
+    if not ev.get("passed"):
+        raise ValueError("留出集评测未通过，不能发布适配器")
+    a = db.query(AiLabAdapter).filter(AiLabAdapter.user_id == user.id, AiLabAdapter.training_job_id == j.id).order_by(AiLabAdapter.id.desc()).first()
+    if not a:
+        recipe = db.get(AiLabTrainingRecipe, j.recipe_id)
+        a = AiLabAdapter(user_id=user.id, name=f"controlled-test-adapter-job-{j.id}", training_job_id=j.id, base_model=(recipe.base_model if recipe else "controlled-test"), status="candidate", checkpoint_path=j.checkpoint_path, checkpoint_sha256=j.checkpoint_sha256, metrics_json={"evaluation": ev, "simulated": True, "isTest": True}, is_active=False)
+        db.add(a)
+    newname = _trim(name or a.name or f"controlled-test-adapter-job-{j.id}", 200).strip()
+    if not newname:
+        raise ValueError("适配器名称不能为空")
+    others = db.query(AiLabAdapter).filter(AiLabAdapter.user_id == user.id, AiLabAdapter.is_active.is_(True), AiLabAdapter.id != a.id).all()
+    for o in others:
+        o.is_active = False
+        o.status = "superseded"
+    a.name = newname
+    a.status = "published"
+    a.is_active = True
+    a.published_at = _now()
+    a.rolled_back_at = None
+    a.checkpoint_path = j.checkpoint_path
+    a.checkpoint_sha256 = j.checkpoint_sha256
+    a.metrics_json = {"evaluation": ev, "simulated": True, "isTest": True}
+    _training_log(j, "publish", "用户已确认：发布受控测试适配器到 AI Lab 注册表（不会更改真实网关模型）")
+    db.commit()
+    db.refresh(a)
+    return a
+
+
+def rollback_training_adapter(db: Session, user: Any, adapter_id: int) -> AiLabAdapter:
+    a = db.get(AiLabAdapter, adapter_id)
+    if not a or a.user_id != user.id:
+        raise LookupError("适配器不存在")
+    if not a.is_active:
+        raise ValueError("该适配器当前未启用，无需回滚")
+    a.is_active = False
+    a.status = "rolled_back"
+    a.rolled_back_at = _now()
+    j = db.get(AiLabTrainingJob, a.training_job_id) if a.training_job_id else None
+    if j:
+        _training_log(j, "rollback", "用户一键回滚：受控测试适配器不再启用（不会更改真实网关模型）", "warning")
+    db.commit()
+    db.refresh(a)
+    return a
 
 
 def adapter_dict(a: AiLabAdapter) -> Dict[str, Any]:

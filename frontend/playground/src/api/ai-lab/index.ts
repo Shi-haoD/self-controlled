@@ -39,6 +39,8 @@ export interface AiLabTrainer {
   methods?: string[];
   parameterDefaults?: Record<string, any>;
   parameterRanges?: Record<string, any>;
+  kind?: string;
+  isTest?: boolean;
 }
 
 export interface AiLabRun {
@@ -163,6 +165,7 @@ export interface AiLabTrainingJob {
   createdAt?: string;
   startedAt?: null | string;
   finishedAt?: null | string;
+  updatedAt?: null | string;
 }
 
 export interface AiLabAdapter {
@@ -269,4 +272,7 @@ export const aiLabApi = {
   createTrainingJob: (recipeId: number) => requestClient.post<AiLabTrainingJob>('/v1/ai-lab/training/recipes/' + recipeId + '/jobs', {}),
   getTrainingJob: (jobId: number) => requestClient.get<AiLabTrainingJob>('/v1/ai-lab/training/jobs/' + jobId),
   cancelTrainingJob: (jobId: number) => requestClient.post<{ cancelled: boolean; job: AiLabTrainingJob }>('/v1/ai-lab/training/jobs/' + jobId + '/cancel', {}),
+  retryTrainingJob: (jobId: number) => requestClient.post<AiLabTrainingJob>('/v1/ai-lab/training/jobs/' + jobId + '/retry', {}),
+  publishTrainingAdapter: (jobId: number, name?: string) => requestClient.post<AiLabAdapter>('/v1/ai-lab/training/jobs/' + jobId + '/publish', name ? { name } : {}),
+  rollbackTrainingAdapter: (adapterId: number) => requestClient.post<AiLabAdapter>('/v1/ai-lab/training/adapters/' + adapterId + '/rollback', {}),
 };

@@ -68,6 +68,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("LOCAL_AI_GATEWAY_URL", raising=False)
     monkeypatch.delenv("LOCAL_AI_EMBED_TOKEN", raising=False)
     monkeypatch.delenv("LOCAL_AI_LAB_TRAINER_URL", raising=False)
+    monkeypatch.delenv("LOCAL_AI_LAB_TEST_TRAINER", raising=False)
+    monkeypatch.setenv("LOCAL_AI_LAB_TEST_TRAINER_DIR", str(tmp_path / "controlled-checkpoints"))
     db_file = (tmp_path / "ai-lab.sqlite3").as_posix()
     engine = create_engine("sqlite:///" + db_file, connect_args={"check_same_thread": False}, future=True)
     Session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
@@ -321,3 +323,86 @@ def test_lab_api_online_run_and_comparison_background_tasks(env, monkeypatch):
     assert gotc["comparison"]["status"] == "completed"
     assert [r["status"] for r in gotc["runs"]] == ["success", "success"]
     assert [round(r["params"]["temperature"], 1) for r in gotc["runs"]] == [0.1, 0.9]
+
+
+def test_lab_controlled_test_trainer_lifecycle_eval_publish_rollback_and_restart(env, monkeypatch, tmp_path):
+    from datetime import timedelta
+    from pathlib import Path
+
+    monkeypatch.setenv(ai_lab.CONTROLLED_TEST_TRAINER_ENV, "1")
+    monkeypatch.setattr("app.core.database.SessionLocal", env.Session)
+    tr = ok(env.client.get("/api/v1/ai-lab/training"))["trainer"]
+    assert tr["available"] is True and tr["isTest"] is True and tr["kind"] == "controlled_test"
+    assert "不执行真实 GPU 训练" in tr["reason"] and "合成值" in tr["reason"]
+
+    content = "\n\n".join(f"受控训练样本 {i}：第 {i} 条可训练文本，唯一数字 {i * i + 11}。" for i in range(6))
+    ds = ok(env.client.post("/api/v1/ai-lab/datasets", json={"name": "受控测试数据集", "format": "txt", "content": content}))
+    did = ds["dataset"]["id"]
+    assert ds["version"]["stats"]["splits"] == {"train": 4, "valid": 1, "test": 1}
+    rec = ok(env.client.post("/api/v1/ai-lab/training/recipes", json={
+        "name": "受控测试 LoRA", "method": "lora", "baseModel": "base-model", "datasetId": did,
+        "params": {"rank": 8, "epochs": 2},
+    }))
+    rid = rec["id"]
+    queued = ok(env.client.post(f"/api/v1/ai-lab/training/recipes/{rid}/jobs"))
+    assert queued["status"] == "queued"
+    jid = queued["id"]
+    job = ok(env.client.get(f"/api/v1/ai-lab/training/jobs/{jid}"))
+    assert job["status"] == "succeeded" and job["attempts"] == 1
+    assert {"validating", "running", "evaluating", "succeeded"} <= {x.get("stage") for x in job["logs"]}
+    assert "受控测试" in " ".join(x.get("message", "") for x in job["logs"])
+    assert job["error"] == "" and job["checkpointSha256"] and len(job["checkpointSha256"]) == 64
+    assert Path(job["checkpointPath"]).exists() and Path(job["checkpointPath"]).parent == tmp_path / "controlled-checkpoints"
+    ev = job["metrics"]["evaluation"]
+    assert job["metrics"]["simulated"] is True and ev["simulated"] is True and ev["passed"] is True
+    assert ev["holdoutCount"] == 2 and len(ev["samples"]) == 2
+    assert ev["candidate"]["score"] > ev["baseline"]["score"]
+    assert any(x["outcome"] == "improved" for x in ev["samples"])
+    steps = job["progress"]["steps"]
+    assert job["progress"]["current"] == "finalize" and len(steps) == 4
+    assert all(x["status"] == "done" and x["what"] and x["done"] and x["why"] and x["next"] for x in steps)
+
+    training = ok(env.client.get("/api/v1/ai-lab/training"))
+    assert len(training["adapters"]) == 1
+    ad = training["adapters"][0]
+    assert ad["status"] == "candidate" and ad["isActive"] is False
+    assert ad["checkpointSha256"] == job["checkpointSha256"]
+    assert ad["metrics"]["evaluation"]["passed"] is True
+
+    pub = ok(env.client.post(f"/api/v1/ai-lab/training/jobs/{jid}/publish", json={"name": "controlled-test-adapter"}))
+    assert pub["name"] == "controlled-test-adapter" and pub["status"] == "published" and pub["isActive"] is True
+    assert pub["id"] == ad["id"]
+    rb = ok(env.client.post(f"/api/v1/ai-lab/training/adapters/{ad['id']}/rollback"))
+    assert rb["status"] == "rolled_back" and rb["isActive"] is False and rb["rolledBackAt"]
+    bad(env.client.post(f"/api/v1/ai-lab/training/adapters/{ad['id']}/rollback"), 4000)
+    # a completed job cannot be queued again; the adapter rollback does not re-run training
+    bad(env.client.post(f"/api/v1/ai-lab/training/jobs/{jid}/retry"), 4000)
+
+    # simulate a crashed/restarted process: an active job whose lease expired is no longer 'running'
+    with env.Session() as db:
+        row = db.get(AiLabTrainingJob, jid)
+        row.status = "running"
+        row.lease_expires_at = ai_lab._now() - timedelta(minutes=1)
+        row.finished_at = None
+        db.commit()
+    after = ok(env.client.get("/api/v1/ai-lab/training"))
+    found = [x for x in after["jobs"] if x["id"] == jid][0]
+    assert found["status"] == "interrupted" and "租约" in found["error"]
+    retried = ok(env.client.post(f"/api/v1/ai-lab/training/jobs/{jid}/retry"))
+    assert retried["id"] == jid
+    again = ok(env.client.get(f"/api/v1/ai-lab/training/jobs/{jid}"))
+    assert again["status"] == "succeeded" and again["attempts"] == 2
+    assert any("重试" in str(x.get("stage")) or "重试" in str(x.get("message")) for x in again["logs"])
+    # a second publish reactivates the existing tested candidate for this job
+    pub2 = ok(env.client.post(f"/api/v1/ai-lab/training/jobs/{jid}/publish", json={}))
+    assert pub2["isActive"] is True and pub2["status"] == "published" and pub2["name"] == "controlled-test-adapter"
+    ok(env.client.post(f"/api/v1/ai-lab/training/adapters/{ad['id']}/rollback"))
+
+    # dataset without a holdout: job fails truthfully instead of claiming a successful evaluation
+    small = ok(env.client.post("/api/v1/ai-lab/datasets", json={"name": "two-items", "format": "txt", "content": "只有一条。\n\n只有两条。"}))
+    r2 = ok(env.client.post("/api/v1/ai-lab/training/recipes", json={"name": "no-holdout", "method": "qlora", "datasetId": small["dataset"]["id"], "params": {"epochs": 1}}))
+    j2 = ok(env.client.post(f"/api/v1/ai-lab/training/recipes/{r2['id']}/jobs"))
+    got2 = ok(env.client.get(f"/api/v1/ai-lab/training/jobs/{j2['id']}"))
+    assert got2["status"] == "failed" and "留出集为空" in got2["error"] and got2["checkpointPath"] == ""
+    assert ok(env.client.get("/api/v1/ai-lab/training"))["trainer"]["isTest"] is True
+    bad(env.client.post(f"/api/v1/ai-lab/training/jobs/{j2['id']}/publish"), 4000)

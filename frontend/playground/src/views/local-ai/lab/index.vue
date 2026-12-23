@@ -5,6 +5,7 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 
 import { aiLabApi } from '#/api/ai-lab';
 import type {
+  AiLabAdapter,
   AiLabComparisonItem,
   AiLabDataset,
   AiLabDatasetDetail,
@@ -76,7 +77,7 @@ const countCards = computed(() => [
   { key: 'datasets', label: '数据集', hint: '带不可变版本', tab: 'datasets' as TabKey },
   { key: 'recipes', label: '训练配方', hint: 'LoRA / QLoRA 草稿', tab: 'training' as TabKey },
   { key: 'trainingJobs', label: '训练任务', hint: '真实门禁检查', tab: 'training' as TabKey },
-  { key: 'adapters', label: '适配器', hint: '需要真实训练器', tab: 'training' as TabKey },
+  { key: 'adapters', label: '适配器', hint: '受控测试候选 / 可回滚', tab: 'training' as TabKey },
 ]);
 
 function errText(e: any, fallback = '操作失败') {
@@ -85,12 +86,12 @@ function errText(e: any, fallback = '操作失败') {
 function pretty(v: any) { try { return JSON.stringify(v ?? null, null, 2); } catch { return String(v); } }
 function shortText(v: any, n = 120) { const s = String(v || ''); return s.length > n ? s.slice(0, n) + '…' : s; }
 const RUN_STATUS: Record<string, string> = { queued: '排队中', running: '运行中', success: '成功', failed: '失败', timed_out: '超时', cancelled: '已取消' };
-const JOB_STATUS: Record<string, string> = { draft: '草稿', blocked: '已阻断（未运行）', queued: '排队中', running: '运行中', evaluating: '评测中', succeeded: '成功', failed: '失败', cancelled: '已取消' };
+const JOB_STATUS: Record<string, string> = { draft: '草稿', blocked: '已阻断（未运行）', validating: '校验中', queued: '排队中', running: '运行中', evaluating: '评测中', succeeded: '成功', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
 function runText(s?: string) { return RUN_STATUS[s || ''] || s || '未知'; }
 function jobText(s?: string) { return JOB_STATUS[s || ''] || s || '未知'; }
 function modeText(s?: string) { return s === 'compare' ? '参数对照' : '单次调试'; }
 function runClass(s?: string) { return s === 'success' ? 'is-ok' : ['failed', 'timed_out'].includes(s || '') ? 'is-bad' : s === 'cancelled' ? 'is-muted' : 'is-warn'; }
-function jobClass(s?: string) { return s === 'succeeded' ? 'is-ok' : ['failed', 'blocked'].includes(s || '') ? 'is-bad' : s === 'cancelled' ? 'is-muted' : 'is-warn'; }
+function jobClass(s?: string) { return s === 'succeeded' ? 'is-ok' : ['failed', 'blocked'].includes(s || '') ? 'is-bad' : s === 'cancelled' || s === 'interrupted' ? 'is-muted' : 'is-warn'; }
 function asTokens(r: AiLabRun) {
   const u = r.usage || {};
   return u.totalTokens ?? u.total_tokens ?? null;
@@ -303,12 +304,56 @@ async function createRecipe() {
 async function submitTraining(r: any) {
   if (!(await confirmed('提交训练配方“' + r.name + '”的门禁检查。无可用训练器时会明确记录 blocked，不会伪造成运行中。继续？', '提交训练'))) return;
   busy.value = 'training-' + r.id;
-  try { const j = await aiLabApi.createTrainingJob(r.id); await refreshTraining(); await refreshOverviewOnly(); ElMessage.success(j.status === 'blocked' ? '训练器不可用：已如实记录 blocked（未运行）' : '训练任务已排队'); }
+  try { const j = await aiLabApi.createTrainingJob(r.id); await refreshTraining(); if (j.status === 'queued') await pollTraining(j.id); await refreshOverviewOnly(); ElMessage.success(j.status === 'blocked' ? '训练器不可用：已如实记录 blocked（未运行）' : '训练任务已排队，状态与评测以服务端记录为准'); }
   catch (e) { ElMessage.error(errText(e, '提交训练失败')); } finally { busy.value = ''; }
 }
 async function cancelTraining(job: AiLabTrainingJob) {
   if (!(await confirmed('取消这个训练任务？', '取消训练任务'))) return;
   try { await aiLabApi.cancelTrainingJob(job.id); await refreshTraining(); ElMessage.success('已记录取消请求'); } catch (e) { ElMessage.error(errText(e, '取消训练失败')); }
+}
+
+async function pollTraining(jobId: number) {
+  for (let i = 0; i < 12; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    try { await refreshTraining(); } catch { return; }
+    const current = training.value?.jobs?.find((x) => x.id === jobId);
+    if (!current || !['validating', 'queued', 'running', 'evaluating'].includes(current.status)) break;
+  }
+  await refreshOverviewOnly();
+}
+
+async function retryTraining(job: AiLabTrainingJob) {
+  if (!(await confirmed('重试这个训练任务？会从已有数据集版本重新执行受控测试流程（再次尝试），不会复用伪成功状态。', '重试训练任务'))) return;
+  busy.value = 'training-retry-' + job.id;
+  try {
+    await aiLabApi.retryTrainingJob(job.id);
+    await refreshTraining();
+    await pollTraining(job.id);
+    await refreshOverviewOnly();
+    ElMessage.success('训练任务已重新排队，以服务端最新状态为准');
+  } catch (e) { ElMessage.error(errText(e, '重试训练失败')); } finally { busy.value = ''; }
+}
+
+async function publishAdapter(job: AiLabTrainingJob) {
+  if (!(await confirmed('将这个通过留出评测的候选发布为受控测试适配器？只会登记到 AI Lab 注册表，不会加载或更改真实网关模型，可一键回滚。', '发布受控测试适配器'))) return;
+  busy.value = 'training-publish-' + job.id;
+  try {
+    const a = await aiLabApi.publishTrainingAdapter(job.id);
+    await refreshTraining();
+    await refreshOverviewOnly();
+    ElMessage.success('已发布受控测试适配器：' + a.name + '（仅 AI Lab 注册表）');
+  } catch (e) { ElMessage.error(errText(e, '发布适配器失败')); } finally { busy.value = ''; }
+}
+
+async function rollbackAdapter(a: AiLabAdapter) {
+  if (!(await confirmed('一键回滚适配器“' + a.name + '”？它会不再启用，并记录 rolledBackAt；不会修改真实网关模型。', '回滚受控测试适配器'))) return;
+  busy.value = 'adapter-rollback-' + a.id;
+  try {
+    await aiLabApi.rollbackTrainingAdapter(a.id);
+    await refreshTraining();
+    await refreshOverviewOnly();
+    ElMessage.success('已回滚发布：适配器不再启用');
+  } catch (e) { ElMessage.error(errText(e, '回滚适配器失败')); } finally { busy.value = ''; }
 }
 
 // ---------------- 运行记录 ----------------
@@ -558,8 +603,9 @@ onMounted(async () => { await loadAll(); });
           <!-- 训练任务 -->
           <section v-if="activeTab === 'training'" class="ailab-view" aria-label="AI Lab 训练任务">
             <div class="ailab-panel">
-              <div class="ailab-panel-head"><div><h2>训练任务（真实门禁）</h2><p>没有真实 trainer 时只能保存配方草稿；提交会明确记录 blocked，不会假装运行中。</p></div><el-button size="small" @click="refreshTraining()">刷新</el-button></div>
+              <div class="ailab-panel-head"><div><h2>训练任务（真实门禁）</h2><p>显式开启受控测试 trainer 时可以演练：数据校验 → 受控训练 → checkpoint → 留出评测 → 发布 / 回滚。它不执行真实 GPU 训练，评测为合成值，不代表模型质量。</p></div><el-button size="small" @click="refreshTraining()">刷新</el-button></div>
               <div class="ailab-error" v-if="!training?.trainer?.available"><strong>训练器不可用</strong><p>{{ training?.trainer?.reason || '未提供原因' }}</p></div>
+              <div class="ailab-warn" v-else-if="training?.trainer?.isTest"><strong>受控测试 trainer 已启用（仅流程验收）</strong><p>{{ training?.trainer?.reason }}</p><p>发布的适配器只登记在 AI Lab 注册表，不加载到模型网关；可一键回滚。</p></div>
               <div class="ailab-two">
                 <div class="ailab-card">
                   <h3>新建 LoRA / QLoRA 配方草稿</h3>
@@ -569,7 +615,7 @@ onMounted(async () => { await loadAll(); });
                   <div class="ailab-field"><span>数据集</span>
                     <el-select v-model="recipeForm.datasetId" placeholder="选择当前账号的数据集" style="width: 100%"><el-option v-for="item in datasets" :key="item.dataset.id" :label="item.dataset.name + ' · v' + item.dataset.latestVersion" :value="item.dataset.id" /></el-select>
                   </div>
-                  <p class="ailab-muted">将使用所选数据集的最新版本：{{ datasetById(recipeForm.datasetId)?.dataset?.latestVersion ?? '未选择' }}。</p>
+                  <p class="ailab-muted">将使用所选数据集的最新版本：{{ datasetById(recipeForm.datasetId)?.dataset?.latestVersion ?? '未选择' }}。没有留出集的数据集会在评测阶段失败并说明原因。</p>
                   <div class="ailab-field"><span>训练参数（JSON；范围由 /training 的 trainer.state 提供）</span><el-input v-model="recipeForm.paramsJson" type="textarea" :rows="8" /></div>
                   <div class="ailab-field"><span>备注（可选）</span><el-input v-model="recipeForm.notes" placeholder="只作为草稿说明，不代表开始训练" /></div>
                   <el-button type="primary" :loading="busy === 'recipe-create'" @click="createRecipe">保存训练配方草稿</el-button>
@@ -591,14 +637,34 @@ onMounted(async () => { await loadAll(); });
                   <div class="ailab-listrow"><strong>#{{ j.id }}</strong><span class="ailab-pill" :class="jobClass(j.status)">{{ jobText(j.status) }}</span><span>配方 #{{ j.recipeId }}</span><span>尝试 {{ j.attempts }} 次</span><span class="ailab-muted">{{ j.createdAt }}</span></div>
                   <p v-if="j.blockedReason" class="ailab-risk">阻断原因：{{ j.blockedReason }}</p>
                   <p v-if="j.error" class="ailab-risk">{{ j.error }}</p>
-                  <details class="ailab-details"><summary>日志 / 指标（真实返回；缺失字段为未提供）</summary><pre>{{ pretty(j.logs) }}</pre><pre>{{ pretty(j.metrics) }}</pre></details>
-                  <el-button v-if="['queued','running'].includes(j.status)" size="small" @click="cancelTraining(j)">取消训练</el-button>
+                  <div v-if="j.progress?.steps?.length" class="ailab-progress">
+                    <div v-for="s in j.progress.steps" :key="s.key" class="ailab-step" :class="{ 'is-done': s.status === 'done' }">
+                      <div><strong>{{ s.status === 'done' ? '✓' : '…' }} {{ s.title }}</strong> <span class="ailab-pill is-muted">{{ s.status }}</span></div>
+                      <p v-if="s.done">{{ s.done }}</p>
+                      <p v-if="s.what" class="ailab-muted">做什么：{{ s.what }}</p>
+                      <p v-if="s.why" class="ailab-muted">为什么：{{ s.why }}</p>
+                      <p v-if="s.next" class="ailab-muted">下一步：{{ s.next }}</p>
+                    </div>
+                  </div>
+                  <div v-if="j.metrics?.evaluation" class="ailab-eval"><strong>留出评测（合成，不代表模型质量）：</strong> {{ j.metrics.evaluation.holdoutCount }} 条 · 基线 {{ j.metrics.evaluation.baseline?.score }} → 候选 {{ j.metrics.evaluation.candidate?.score }} · {{ j.metrics.evaluation.passed ? '通过' : '未通过' }} · {{ j.metrics.evaluation.metricName }}</div>
+                  <p v-if="j.checkpointSha256" class="ailab-muted">checkpoint <code>{{ j.checkpointSha256.slice(0, 16) }}…</code> · {{ j.checkpointPath }}</p>
+                  <details class="ailab-details"><summary>步骤进度 / 合成评测样例 / 日志 / 指标（真实返回；缺失字段为未提供）</summary><pre>{{ pretty(j.progress) }}</pre><pre>{{ pretty(j.metrics) }}</pre><pre>{{ pretty(j.logs) }}</pre></details>
+                  <div class="ailab-actions">
+                    <el-button v-if="['queued','running'].includes(j.status)" size="small" @click="cancelTraining(j)">取消训练</el-button>
+                    <el-button v-if="['failed','cancelled','interrupted'].includes(j.status)" size="small" :loading="busy === 'training-retry-' + j.id" @click="retryTraining(j)">重试</el-button>
+                    <el-button v-if="j.status === 'succeeded'" size="small" type="primary" :loading="busy === 'training-publish-' + j.id" @click="publishAdapter(j)">发布为测试适配器</el-button>
+                  </div>
                 </div>
               </div>
               <div class="ailab-card">
-                <h3>已发布适配器（{{ training?.adapters?.length || 0 }}）</h3>
-                <div v-if="!training?.adapters?.length" class="ailab-empty">没有已发布适配器。当前未接入真实训练器，不提供假发布或假回滚操作。</div>
-                <div v-for="a in training?.adapters || []" :key="a.id" class="ailab-listrow"><strong>{{ a.name }}</strong><span>{{ a.status }}</span><span class="ailab-muted">{{ a.baseModel }}</span></div>
+                <h3>AI Lab 适配器（{{ training?.adapters?.length || 0 }}）</h3>
+                <div v-if="!training?.adapters?.length" class="ailab-empty">还没有适配器。只有通过留出评测并在你确认发布后，才会出现受控测试适配器；不会更改真实网关模型。</div>
+                <div v-for="a in training?.adapters || []" :key="a.id" class="ailab-job">
+                  <div class="ailab-listrow"><strong>{{ a.name }}</strong><span class="ailab-pill" :class="a.isActive ? 'is-ok' : 'is-muted'">{{ a.isActive ? '当前启用' : a.status }}</span><span class="ailab-muted">{{ a.baseModel }}</span><span>任务 #{{ a.trainingJobId || '未提供' }}</span></div>
+                  <p v-if="a.checkpointSha256" class="ailab-muted">checkpoint <code>{{ a.checkpointSha256.slice(0, 16) }}…</code></p>
+                  <p v-if="a.metrics?.evaluation" class="ailab-muted">合成评测：基线 {{ a.metrics.evaluation.baseline?.score }} → 候选 {{ a.metrics.evaluation.candidate?.score }} · {{ a.metrics.evaluation.passed ? '通过' : '未通过' }} · 仅 AI Lab 注册表，未加载到网关</p>
+                  <el-button v-if="a.isActive" size="small" type="danger" plain :loading="busy === 'adapter-rollback-' + a.id" @click="rollbackAdapter(a)">一键回滚</el-button>
+                </div>
               </div>
             </div>
           </section>
@@ -761,6 +827,11 @@ onMounted(async () => { await loadAll(); });
 .ailab-msg strong { font-size: 11px; text-transform: uppercase; }
 .ailab-msg pre { margin: 3px 0 0; }
 .ailab-version, .ailab-recipe, .ailab-job, .ailab-compareset { padding: 7px 0; }
+.ailab-progress { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 8px; }
+.ailab-step { padding: 7px 9px; border-left: 3px solid var(--el-color-warning-light-5); border-radius: 6px; background: var(--el-fill-color-light); }
+.ailab-step.is-done { border-left-color: var(--el-color-success-light-5); }
+.ailab-step p { margin: 3px 0; }
+.ailab-eval { padding: 7px 9px; border: 1px solid var(--el-color-primary-light-7); border-radius: 7px; background: var(--el-color-primary-light-9); font-size: 12px; line-height: 1.6; }
 .ailab-compareset { display: grid; grid-template-columns: 130px minmax(0, 1fr) auto; align-items: start; gap: 6px; }
 .ailab-compareset > .el-input:first-child { width: 130px; }
 .ailab-cmpgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 8px; margin-top: 7px; }

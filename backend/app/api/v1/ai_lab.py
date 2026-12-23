@@ -439,6 +439,7 @@ def training_overview(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_local_ai_admin),
 ):
+    ai_lab.reconcile_training_jobs(db, current_user.id)
     recipes = db.query(AiLabTrainingRecipe).filter(AiLabTrainingRecipe.user_id == current_user.id).order_by(AiLabTrainingRecipe.id.desc()).all()
     jobs = db.query(AiLabTrainingJob).filter(AiLabTrainingJob.user_id == current_user.id).order_by(AiLabTrainingJob.id.desc()).limit(100).all()
     adapters = db.query(AiLabAdapter).filter(AiLabAdapter.user_id == current_user.id).order_by(AiLabAdapter.id.desc()).all()
@@ -462,6 +463,7 @@ def create_recipe(
 @router.post("/training/recipes/{recipe_id}/jobs", summary="提交训练任务（无 trainer 时只记录 blocked）")
 def create_training_job(
     recipe_id: int,
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_local_ai_admin),
 ):
@@ -469,7 +471,9 @@ def create_training_job(
         j = ai_lab.create_training_job(db, current_user, recipe_id)
     except ValueError as exc:
         return _bad(exc)
-    msg = "训练器不可用，任务已记录为 blocked，未伪造成运行中" if j.status == "blocked" else "训练任务已排队"
+    if j.status == "queued" and background_tasks is not None:
+        background_tasks.add_task(ai_lab.run_controlled_training_job, j.id)
+    msg = "训练器不可用，任务已记录为 blocked，未伪造成运行中" if j.status == "blocked" else "训练任务已排队（受控测试 trainer，非真实 GPU 训练）"
     return success_response(ai_lab.job_dict(j), msg)
 
 
@@ -479,6 +483,7 @@ def get_training_job(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_local_ai_admin),
 ):
+    ai_lab.reconcile_training_jobs(db, current_user.id)
     j = _job_owned(db, current_user, job_id)
     if not j:
         return _not_found("训练任务不存在")
@@ -502,3 +507,53 @@ def cancel_training_job(
     db.commit()
     db.refresh(j)
     return success_response({"cancelled": True, "job": ai_lab.job_dict(j)}, "已记录取消请求")
+
+
+@router.post("/training/jobs/{job_id}/retry", summary="重试失败/取消/中断的受控测试训练任务")
+def retry_training_job(
+    job_id: int,
+    background_tasks: BackgroundTasks = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_local_ai_admin),
+):
+    try:
+        j = ai_lab.retry_training_job(db, current_user, job_id)
+    except LookupError as exc:
+        return _not_found(str(exc))
+    except ValueError as exc:
+        return _bad(exc)
+    if background_tasks is not None:
+        background_tasks.add_task(ai_lab.run_controlled_training_job, j.id)
+    return success_response(ai_lab.job_dict(j), "训练任务已重新排队（受控测试 trainer）")
+
+
+@router.post("/training/jobs/{job_id}/publish", summary="用户确认后发布受控测试适配器到 AI Lab 注册表")
+def publish_training_adapter(
+    job_id: int,
+    payload: Optional[Dict[str, Any]] = Body(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_local_ai_admin),
+):
+    try:
+        a = ai_lab.publish_training_adapter(db, current_user, job_id, (payload or {}).get("name"))
+    except LookupError as exc:
+        return _not_found(str(exc))
+    except ValueError as exc:
+        db.rollback()
+        return _bad(exc)
+    return success_response(ai_lab.adapter_dict(a), "已发布受控测试适配器（仅 AI Lab 注册表，不会更改真实模型）")
+
+
+@router.post("/training/adapters/{adapter_id}/rollback", summary="一键回滚已发布的受控测试适配器")
+def rollback_training_adapter(
+    adapter_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_local_ai_admin),
+):
+    try:
+        a = ai_lab.rollback_training_adapter(db, current_user, adapter_id)
+    except LookupError as exc:
+        return _not_found(str(exc))
+    except ValueError as exc:
+        return _bad(exc)
+    return success_response(ai_lab.adapter_dict(a), "已回滚发布：适配器不再启用（未更改真实网关模型）")
