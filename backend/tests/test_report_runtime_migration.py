@@ -30,7 +30,7 @@ from app.api.v1 import ppt as ppt_api
 from app.models.ai import (
     AiApproval, AiApprovalLease, AiArtifact, AiConversation, AiDocumentUsage, AiExpert,
     AiMessage, AiProvider, AiPromptPreview, AiQuestion, AiReportStage, AiReportWorkflow,
-    AiRun, AiRunContext, AiRunLease, AiRunSkillManifest, AiRunStep, AiUsage,
+    AiRun, AiRunContext, AiRunEvent, AiRunLease, AiRunSkillManifest, AiRunStep, AiUsage,
 )
 from app.models.base import Base
 from app.models.biz import BizAiTask, BizPptDoc, BizPptTemplate
@@ -106,6 +106,7 @@ def env(tmp_path, monkeypatch):
             AiDocumentUsage.__table__,
             AiRun.__table__,
             AiRunStep.__table__,
+            AiRunEvent.__table__,
             AiRunLease.__table__,
             AiRunContext.__table__,
             AiRunSkillManifest.__table__,

@@ -20,6 +20,9 @@ import type { OctopPromptPreview, OctopWorkflow } from '#/api/ppt';
 import { reportApi } from '#/api/report';
 import { useAuthStore } from '#/store';
 import ReportWorkflowTimeline from './ReportWorkflowTimeline.vue';
+import RunTrace from '../../ai/agent/RunTrace.vue';
+import { aiPlatformApi } from '#/api/ai/platform';
+import type { AiRunDetail, AiRunTrace } from '#/api/ai/platform';
 
 const apiBase =
   (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
@@ -646,6 +649,9 @@ async function openHistory(it: any) {
   histDetailLoading.value = true;
   histDetail.value = null;
   pptWorkflow.value = null;
+  pptRunTrace.value = null;
+  pptRunDetail.value = null;
+  pptRunTraceError.value = '';
   pptRetrying.value = false;
   // 先收起 octop 面板：否则普通报告的渲染条件（!pptOpen）不满足，预览会空白
   pptOpen.value = false;
@@ -669,6 +675,8 @@ async function openHistory(it: any) {
     try {
       const d: any = await pptApi.octopTask(tid);
       pptWorkflow.value = d?.workflow || null;
+      if (d?.title) pptTitle.value = String(d.title);
+      void loadPptRunTrace();
       pptSteps.value = d?.steps || pptSteps.value;
       if (d?.prompt) pptPrompt.value = String(d.prompt);
       pptRunning.value = String(d?.status || '') === 'running';
@@ -933,6 +941,34 @@ const pptStartAt = ref(0);
 const pptSteps = ref<any[]>([]);
 const pptWorkflow = ref<OctopWorkflow | null>(null);
 const pptRetrying = ref(false);
+const pptRunTrace = ref<AiRunTrace | null>(null);
+const pptRunDetail = ref<AiRunDetail | null>(null);
+const pptRunTraceLoading = ref(false);
+const pptRunTraceError = ref('');
+
+/** 读取同一 run 的持久化逐轮事件；旧的仅步骤记录由 RunTrace 明确标注。 */
+async function loadPptRunTrace() {
+  const rid = Number(pptWorkflow.value?.runId || 0);
+  if (!rid) {
+    pptRunTrace.value = null;
+    pptRunDetail.value = null;
+    pptRunTraceError.value = '';
+    return;
+  }
+  if (pptRunTraceLoading.value) return;
+  pptRunTraceLoading.value = true;
+  pptRunTraceError.value = '';
+  try {
+    const d = await aiPlatformApi.getRun(rid);
+    if (Number(pptWorkflow.value?.runId || 0) !== rid) return;
+    pptRunDetail.value = d;
+    pptRunTrace.value = d.trace || null;
+  } catch (e: any) {
+    pptRunTraceError.value = e?.response?.data?.message || e?.message || '逐轮执行轨迹加载失败';
+  } finally {
+    pptRunTraceLoading.value = false;
+  }
+}
 const pptPrompt = ref('');
 // 两阶段：预览只展示服务端组装的最终内容，确认后才创建/启动任务
 const promptOpen = ref(true);
@@ -1080,6 +1116,7 @@ async function pollPpt() {
   try {
     const d = await pptApi.octopTask(pptTaskId.value);
     pptWorkflow.value = (d as any)?.workflow || null;
+    void loadPptRunTrace();
     if (d?.kind) octopKind.value = String(d.kind) === 'ppt' ? 'ppt' : 'report';
     if (!pptStartAt.value && d?.startedAt) pptStartAt.value = Number(d.startedAt);
     pptSteps.value = d?.steps || [];
@@ -1191,6 +1228,9 @@ async function resetOctopPreviewState(kind: 'ppt' | 'report') {
   pptPrompt.value = '';
   pptSteps.value = [];
   pptWorkflow.value = null;
+  pptRunTrace.value = null;
+  pptRunDetail.value = null;
+  pptRunTraceError.value = '';
   pptRetrying.value = false;
   pptTaskId.value = '';
   pptDocId.value = null;
@@ -1309,6 +1349,9 @@ async function confirmOctopPreview() {
     pptQc.value = [];
     pptSteps.value = [];
     pptWorkflow.value = null;
+    pptRunTrace.value = null;
+    pptRunDetail.value = null;
+    pptRunTraceError.value = '';
     pptRetrying.value = false;
     pptDocId.value = null;
     pptPages.value = [];
@@ -1375,6 +1418,12 @@ onMounted(async () => {
   void loadOctopModels();
   // 首屏就加载可用专家，避免首次打开时显示已下线的旧默认值。
   void loadPptOptions();
+  // 从 AI 运行总览的最近报告直达：按持久化 taskId 重开同一份过程。
+  const linkedTask = Array.isArray(route.query.task) ? route.query.task[0] : route.query.task;
+  if (linkedTask) {
+    await openHistory({ kind: 'octop', octopTaskId: String(linkedTask) });
+    return;
+  }
   const tpl = route.query.pptTemplate;
   if (tpl) {
     void loadPptOptions();
@@ -1392,6 +1441,7 @@ onMounted(async () => {
     }
     if (d0) {
       pptWorkflow.value = d0.workflow || null;
+      void loadPptRunTrace();
       if (d0.kind) octopKind.value = String(d0.kind) === 'ppt' ? 'ppt' : 'report';
       if (d0.prompt) pptPrompt.value = String(d0.prompt);
     }
@@ -1863,6 +1913,13 @@ onMounted(async () => {
             </div>
           </div>
           <ReportWorkflowTimeline v-if="pptWorkflow" :workflow="pptWorkflow" :retrying="pptRetrying" @retry="retryPptWorkflow" />
+
+          <section v-if="pptWorkflow" class="mt-3 border-t border-gray-200 pt-3 dark:border-gray-700">
+            <RunTrace v-if="pptRunTrace" :trace="pptRunTrace" :run="pptRunDetail" />
+            <div v-if="pptRunTraceLoading && !pptRunTrace" class="mt-2 text-[11px] text-gray-400">正在加载逐轮执行轨迹…</div>
+            <div v-else-if="pptRunTraceError" class="mt-2 text-[11px] text-rose-600">逐轮执行轨迹加载失败：{{ pptRunTraceError }}</div>
+            <div v-else-if="!pptRunTrace && !pptRunTraceLoading" class="mt-2 text-[11px] text-gray-400">这条运行未返回逐轮事件记录。</div>
+          </section>
         </div>
 
         <!-- PPT 结果 -->

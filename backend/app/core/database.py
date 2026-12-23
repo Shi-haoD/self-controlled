@@ -49,6 +49,7 @@ from app.models.ai import (
     AiReportWorkflow,
     AiRun,
     AiRunContext,
+    AiRunEvent,
     AiRunLease,
     AiRunSkillManifest,
     AiRunStep,

@@ -26,7 +26,7 @@ from app.core.database import SessionLocal
 from app.models.ai import AiApproval, AiQuestion, AiRun, AiRunContext, AiRunStep
 from app.models.user import User
 from app.api.v1 import ai_tools
-from app.services import ai_agent, ai_documents
+from app.services import ai_agent, ai_documents, ai_run_trace
 
 RUN_TOKEN_TYPE = "ai_runtime"
 RUN_TOKEN_TTL_SECONDS = 600
@@ -611,6 +611,99 @@ async def run_runtime_agent_events(
     seen_questions: Dict[int, str] = {}
     queue: "asyncio.Queue[tuple[str, Any]]" = asyncio.Queue()
 
+    trace_round_started = time.time()
+    trace_round_parts: List[str] = []
+    trace_round_open = False
+    trace_round_no = ai_run_trace.max_round_for_run(SessionLocal, run_id)
+    trace_started_recorded = False
+
+    def trace_append(event_type: str, **kwargs: Any) -> Optional[int]:
+        try:
+            return ai_run_trace.append_event(SessionLocal, run_id, event_type, **kwargs)
+        except Exception:
+            return None
+
+    def trace_start() -> None:
+        nonlocal trace_started_recorded
+        if trace_started_recorded:
+            return
+        trace_started_recorded = True
+        trace_append(
+            "run_started", status="running",
+            detail="%s · %s · %d 个可用工具" % (provider_name or "模型服务商", model, len(allowed_names)),
+            payload={
+                "engine": RUNTIME_ENGINE, "engineVersion": engine_version, "traceId": trace_id,
+                "providerName": provider_name, "model": model,
+                "budgets": {"maxModelRounds": rounds_budget, "maxToolCalls": tools_budget, "timeoutSeconds": timeout_budget},
+                "allowedTools": list(allowed_names),
+                "context": {"expert": expert_meta or None, "skill": skill_meta or None},
+                "reusedRun": reused_run,
+            },
+            dedupe_key="run_started",
+        )
+
+    def trace_begin_round() -> None:
+        nonlocal trace_round_no, trace_round_open, trace_round_started, trace_round_parts
+        if trace_round_open:
+            return
+        trace_round_no += 1
+        trace_round_open = True
+        trace_round_started = time.time()
+        trace_round_parts = []
+        trace_append(
+            "model_round_started", round_no=trace_round_no, attempt=1, status="running",
+            title="模型第 %d 轮" % trace_round_no,
+            detail="%s · %s" % (provider_name or "模型服务商", model),
+            payload={"round": trace_round_no, "providerName": provider_name, "model": model},
+            dedupe_key="model_round_started:%d" % trace_round_no,
+        )
+
+    def trace_step_event(ev: Dict[str, Any]) -> None:
+        t = str(ev.get("type") or "")
+        if t == "tool_start":
+            sid = ev.get("stepId")
+            trace_append(
+                "tool_call", phase="tool", round_no=(trace_round_no or None), attempt=1,
+                step_id=(int(sid) if sid is not None else None), tool_call_id=str(sid) if sid is not None else None,
+                status="running", title=str(ev.get("title") or ev.get("name") or "工具")[:256],
+                detail="调用 %s" % (ev.get("name") or "tool"),
+                payload={"name": ev.get("name"), "title": ev.get("title"), "args": ev.get("args") or {}},
+                dedupe_key="tool_call:%s" % sid,
+            )
+        elif t == "tool_result":
+            sid = ev.get("stepId"); ok = bool(ev.get("ok"))
+            trace_append(
+                "tool_result", phase="tool", round_no=(trace_round_no or None), attempt=1,
+                step_id=(int(sid) if sid is not None else None), tool_call_id=str(sid) if sid is not None else None,
+                status=("ok" if ok else "error"), title="工具返回",
+                detail=("成功" if ok else "失败"),
+                duration_ms=int(ev.get("durationMs") or 0),
+                payload={"ok": ok, "result": ev.get("result") or "", "citations": ev.get("citations") or []},
+                dedupe_key="tool_result:%s" % sid,
+            )
+        elif t in ("approval_required", "approval_resolved"):
+            aid = ev.get("approvalId"); st = str(ev.get("status") or "").strip()
+            payload = {k: v for k, v in ev.items() if k != "type"}
+            trace_append(
+                t, phase="approval", status=(st or ("pending" if t == "approval_required" else None)),
+                step_id=(int(ev.get("stepId")) if ev.get("stepId") is not None else None),
+                title=str(ev.get("title") or "工具审批"),
+                detail=("等待审批：%s" % (ev.get("title") or ev.get("name") or "")) if t == "approval_required" else ("审批状态：%s" % st),
+                payload=payload,
+                dedupe_key="%s:%s:%s" % (t, aid, st or "x"),
+            )
+        elif t in ("question_required", "question_resolved"):
+            qid = ev.get("questionId"); st = str(ev.get("status") or "").strip()
+            payload = {k: v for k, v in ev.items() if k != "type"}
+            trace_append(
+                t, phase="question", status=st or None,
+                step_id=(int(ev.get("stepId")) if ev.get("stepId") is not None else None),
+                title=("向用户提问" if t == "question_required" else "用户已响应"),
+                detail=("等待用户回答" if t == "question_required" else "提问状态：%s" % st),
+                payload=payload,
+                dedupe_key="%s:%s:%s" % (t, qid, st or "x"),
+            )
+
     def make_run_start() -> Dict[str, Any]:
         event: Dict[str, Any] = {
             "type": "run_start",
@@ -718,6 +811,7 @@ async def run_runtime_agent_events(
             kind, data = await queue.get()
             if kind == "step_event":
                 if run_start_emitted:
+                    trace_step_event(data)
                     yield data
                 else:
                     buffered.append(data)
@@ -756,8 +850,10 @@ async def run_runtime_agent_events(
                     engine_version = str(event.get("engineVersion") or engine_version)
                     trace_id = str(event.get("traceId") or trace_id)
                     run_start_emitted = True
+                    trace_start()
                     yield make_run_start()
                     for pending in buffered:
+                        trace_step_event(pending)
                         yield pending
                     buffered = []
                 continue
@@ -768,8 +864,10 @@ async def run_runtime_agent_events(
                 engine_version = str(event.get("engineVersion") or engine_version)
                 trace_id = str(event.get("traceId") or trace_id)
                 run_start_emitted = True
+                trace_start()
                 yield make_run_start()
                 for pending in buffered:
+                    trace_step_event(pending)
                     yield pending
                 buffered = []
             if etype == "delta":
@@ -777,10 +875,27 @@ async def run_runtime_agent_events(
                 if piece is None:
                     piece = event.get("content")
                 if isinstance(piece, str) and piece:
+                    trace_begin_round()
+                    trace_round_parts.append(piece)
                     assistant_parts.append(piece)
                     yield {"type": "delta", "delta": piece}
             elif etype == "usage":
+                trace_begin_round()
                 normalized = _normalize_runtime_usage(event)
+                trace_append(
+                    "model_round_completed", round_no=trace_round_no, attempt=1, status="ok",
+                    title="模型第 %d 轮" % trace_round_no,
+                    detail="输出 %d 字 · 合计 %s token" % (len("".join(trace_round_parts)), normalized.get("total_tokens"),),
+                    duration_ms=int((time.time() - trace_round_started) * 1000),
+                    payload={
+                        "round": trace_round_no, "providerName": provider_name, "model": model,
+                        "output": "".join(trace_round_parts), "outputChars": len("".join(trace_round_parts)),
+                        "usage": normalized, "finishReason": None,
+                    },
+                    dedupe_key="model_round_completed:%d" % trace_round_no,
+                )
+                trace_round_open = False
+                trace_round_parts = []
                 ai_agent._accumulate_usage(usage_total, normalized)
             elif etype == "error":
                 message = str(event.get("message") or event.get("error") or "AI Runtime 执行失败")

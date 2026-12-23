@@ -10,6 +10,7 @@ import EvalPanel from './EvalPanel.vue';
 import ExpertsPanel from './ExpertsPanel.vue';
 import KnowledgePanel from './KnowledgePanel.vue';
 import MemoryPanel from './MemoryPanel.vue';
+import OverviewPanel from './OverviewPanel.vue';
 import PromptPanel from './PromptPanel.vue';
 import RunsPanel from './RunsPanel.vue';
 import SchedulesPanel from './SchedulesPanel.vue';
@@ -29,6 +30,7 @@ type AgentTab =
   | 'governance'
   | 'knowledge'
   | 'memory'
+  | 'overview'
   | 'packages'
   | 'prompts'
   | 'runs'
@@ -43,6 +45,7 @@ const isAdmin = computed(() => {
 });
 
 const allTabs: Array<{ key: AgentTab; label: string }> = [
+  { key: 'overview', label: '总览' },
   { key: 'runs', label: '运行记录' },
   { key: 'memory', label: '记忆' },
   { key: 'eval', label: '评测集' },
@@ -65,7 +68,7 @@ const route = useRoute();
 const router = useRouter();
 
 function tabFromQuery(value: unknown): AgentTab {
-  return tabs.value.some((t) => t.key === value) ? (value as AgentTab) : 'runs';
+  return tabs.value.some((t) => t.key === value) ? (value as AgentTab) : 'overview';
 }
 
 const activeTab = ref<AgentTab>(tabFromQuery(route.query.tab));
@@ -130,8 +133,12 @@ function refreshCurrent() {
       </nav>
 
       <div class="aia-panel-area">
+        <OverviewPanel
+          v-if="activeTab === 'overview'"
+          :key="'overview-' + refreshKey"
+        />
         <RunsPanel
-          v-if="activeTab === 'runs'"
+          v-else-if="activeTab === 'runs'"
           :key="'runs-' + refreshKey"
           @open-eval="selectTab('eval')"
         />

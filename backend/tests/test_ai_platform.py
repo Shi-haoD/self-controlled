@@ -28,7 +28,7 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.models.ai import (
     AiApproval, AiApprovalLease, AiConfig, AiConversation, AiEvalAttempt, AiEvalCase,
-    AiKnowledgeDoc, AiMessage, AiProvider, AiQuestion, AiRun, AiRunLease, AiRunStep, AiSchedule,
+    AiKnowledgeDoc, AiMessage, AiProvider, AiQuestion, AiRun, AiRunEvent, AiRunLease, AiRunStep, AiSchedule,
     AiWebProvider, AiWebSetting,
     AiScheduleRun, AiSkill, AiSkillVersion, AiTeam, AiUsage, AiWriteAction,
     AiPromptPreference, AiPromptPreview, AiPromptRevision,
@@ -48,7 +48,7 @@ from app.services import ai_agent, ai_scheduler, ai_runtime
 ALL_TABLES = [
     User.__table__, Role.__table__, AiConfig.__table__, AiProvider.__table__,
     AiConversation.__table__, AiMessage.__table__, AiUsage.__table__,
-    AiRun.__table__, AiRunStep.__table__, AiApproval.__table__,
+    AiRun.__table__, AiRunStep.__table__, AiRunEvent.__table__, AiApproval.__table__,
     AiApprovalLease.__table__, AiRunLease.__table__, AiWriteAction.__table__, AiEvalAttempt.__table__, AiEvalCase.__table__,
     AiKnowledgeDoc.__table__, AiSchedule.__table__, AiScheduleRun.__table__,
     AiWebSetting.__table__, AiWebProvider.__table__,
@@ -941,6 +941,12 @@ def test_run_filters_detail_redaction_and_scope(env):
         db.commit()
         ids = SimpleNamespace(r1=r1.id, r2=r2.id, r3=r3.id)
 
+    # R6: one idempotent append-only trace row, including a secret that must be redacted by the API.
+    from app.services import ai_run_trace as _trace
+    _trace.append_event(env.Session, ids.r1, "run_started", title="开始", detail="sk-unit-secret-123",
+                        payload={"token": "sk-unit-secret-123"}, dedupe_key="test:start")
+    _trace.append_event(env.Session, ids.r1, "run_started", title="重复", dedupe_key="test:start")
+
     env.use("full")
     listed = ok(env.get("/runs"))
     assert listed["total"] == 2
@@ -974,6 +980,20 @@ def test_run_filters_detail_redaction_and_scope(env):
     detail = ok(env.get("/runs/%d" % ids.r1))
     assert detail["id"] == ids.r1 and detail["stepCount"] == 1
     assert detail["steps"][0]["name"] == "search_knowledge"
+    # R6 trace is on detail and on the dedicated endpoint; legacy step fallback is explicit.
+    assert detail["trace"]["summary"]["hasEvents"] is True
+    assert detail["trace"]["summary"]["legacy"] is False
+    assert len(detail["trace"]["events"]) == 1
+    assert detail["trace"]["events"][0]["type"] == "run_started"
+    assert detail["trace"]["events"][0]["detail"] == "[已隐藏]"
+    assert detail["trace"]["legacySteps"] == []
+    tr = ok(env.get("/runs/%d/trace" % ids.r1))
+    assert tr["runId"] == ids.r1 and tr["trace"]["events"] == detail["trace"]["events"]
+    assert "sk-unit-secret-123" not in json.dumps(tr, ensure_ascii=False)
+    bad(env.get("/runs/%d/trace" % ids.r3), 4004)
+    legacy = ok(env.get("/runs/%d" % ids.r2))
+    assert legacy["trace"]["events"] == [] and legacy["trace"]["summary"]["legacy"] is True
+    assert len(legacy["trace"]["legacySteps"]) == 1
     assert detail["steps"][0]["citations"] == [{"docId": 7, "title": "知识标题", "source": "手册"}]
     assert detail["input"].startswith("分析登录问题") and detail["answer"].startswith("根因是")
     raw = json.dumps(detail, ensure_ascii=False)
@@ -2913,3 +2933,67 @@ def test_r2_prompt_registry_inventory_guard_flags_new_unregistered_prompt_consta
     from app.services import ai_prompt_registry as registry
 
     assert {"guard_agent", "guard_delegation", "guard_task"} <= {spec.key for spec in registry.PROMPT_SPECS}
+
+
+def test_overview_returns_real_admin_state_without_provider_secrets(env):
+    env.use("admin")
+    resp = env.get("/overview")
+    data = ok(resp)
+    assert "sk-unit-secret-123" not in resp.text
+    assert data["viewer"]["isAdmin"] is True
+    assert data["viewer"]["scope"] == "all"
+    assert data["providerSummary"]["availableCount"] == 1
+    assert data["providerSummary"]["defaultProviderName"] == "stub-provider"
+    assert data["providerSummary"]["defaultModel"] == "test-model"
+    assert len(data["providers"]) == 1
+    card = data["providers"][0]
+    assert card["name"] == "stub-provider"
+    assert card["enabled"] is True and card["available"] is True and card["isDefault"] is True
+    assert card["modelCount"] >= 1 and card["referencedBy"]
+    # Connectivity checks are not persisted today; the truth board must say so.
+    assert card["lastCheckedAt"] is None and "未记录" in card["lastCheckedNote"]
+    assert data["runtime"]["engine"] == "legacy"
+    assert data["runtime"]["ready"] is True
+    assert data["registry"]["stateCounts"]["online"] >= 14
+    assert {f["key"] for f in data["registry"]["features"]} >= {
+        "A", "B", "C1", "C2", "C3", "C4", "D1", "D2", "D3", "D4",
+    }
+    assert all(f["commit"] and f["evidenceDate"] for f in data["registry"]["features"])
+    assert data["registry"]["gaps"], "the board must visibly list remaining gaps"
+    assert {n["key"] for n in data["architecture"]["chain"]} >= {"browser", "facade", "prompt", "runtime", "mcp", "provider"}
+    assert {n["key"] for n in data["architecture"]["tools"]} >= {"workspace", "sandbox", "web", "c4"}
+    assert all(isinstance(n["enabled"], bool) for n in data["architecture"]["chain"] + data["architecture"]["tools"] + data["architecture"]["side"])
+    assert data["prompts"]["total"] >= 11
+    assert [layer["layer"] for layer in data["prompts"]["layers"]] == ["L0", "L1", "L2"]
+
+
+def test_overview_scopes_usage_and_disabled_provider_to_regular_user(env):
+    with env.Session() as db:
+        db.add(AiUsage(user_id=env.ids.viewer, provider_name="stub-provider", model="test-model",
+                       prompt_tokens=10, completion_tokens=7, total_tokens=17, scene="chat", status="success"))
+        db.add(AiUsage(user_id=env.ids.admin, provider_name="stub-provider", model="test-model",
+                       prompt_tokens=100, completion_tokens=50, total_tokens=150, scene="chat", status="success"))
+        provider = db.get(AiProvider, env.ids.provider)
+        provider.enabled = 0
+        db.commit()
+
+    env.use("viewer")
+    mine = ok(env.get("/overview"))
+    assert mine["viewer"]["isAdmin"] is False and mine["viewer"]["scope"] == "self"
+    assert mine["usage"]["totalTokens"] == 17 and mine["usage"]["calls"] == 1
+    assert mine["providers"] == []
+    assert mine["providerSummary"]["availableCount"] == 0
+    # Same feature truth board for regular users; only the admin configuration
+    # surface is hidden.
+    assert mine["registry"]["stateCounts"]["online"] >= 14
+    assert mine["prompts"]["total"] >= 11
+
+    env.use("admin")
+    adm = ok(env.get("/overview"))
+    assert adm["usage"]["totalTokens"] == 150
+    assert len(adm["providers"]) == 1
+    card = adm["providers"][0]
+    assert card["enabled"] is False and card["available"] is False
+    assert card["availabilityReason"] and card["referencedBy"] == []
+    assert adm["providerSummary"]["availableCount"] == 0
+    assert adm["providerSummary"]["enabledCount"] == 0

@@ -26,7 +26,7 @@ def _compile_jsonb_for_sqlite(element, compiler, **kw):
 from app.api.v1 import ai_tools, ai_web
 from app.core.database import get_db
 from app.core.deps import get_current_user
-from app.models.ai import AiRun, AiRunStep, AiWebProvider, AiWebSetting
+from app.models.ai import AiRun, AiRunEvent, AiRunStep, AiWebProvider, AiWebSetting
 from app.models.base import Base
 from app.models.user import Role, User
 from app.services import ai_agent, ai_runtime, ai_web_research
@@ -39,7 +39,7 @@ WEB = ai_agent.WEB_TOOL_NAMES
 def _tables():
     return [
         User.__table__, Role.__table__, AiWebSetting.__table__, AiWebProvider.__table__,
-        AiRun.__table__, AiRunStep.__table__,
+        AiRun.__table__, AiRunEvent.__table__, AiRunStep.__table__,
     ]
 
 

@@ -25,11 +25,21 @@ from app.models.ai import (
 from app.models.user import User
 from app.services import ai_agent, ai_octop_catalog, ai_provider_catalog
 from app.services import ai_skill_bindings
+from app.services import ai_overview
 from app.services import ai_scheduler
 from app.services import ai_runtime
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
+
+
+@router.get("/overview", summary="AI 运行总览（真实状态、迁移进度与能力边界）")
+def get_ai_overview(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    """管理员看全局状态与全部服务商；其他账号看自己的用量、权限与相同边界。"""
+    return success_response(data=ai_overview.build_overview(db, current_user))
 
 def _value_error_guard(fn):
     """把校验用的 ValueError 转成统一 fail_response，而不是 HTTP 500。"""
@@ -926,7 +936,35 @@ def get_run_detail(
             "assistantMessageId": run.assistant_message_id,
             "messagesHash": request_snapshot.get("messagesHash"),
         }
+    # R6: one append-only trace shared by the runs UI, the same-detail API and raw debugging.
+    from app.services import ai_run_trace as _run_trace
+    trace_events = _redact_value(_run_trace.events_for_run(db, run.id), secrets)
+    base["trace"] = {
+        "events": trace_events,
+        "summary": _run_trace.trace_summary(trace_events, run),
+        "legacySteps": _run_trace.legacy_step_events_from_steps(db, run.id) if not trace_events else [],
+    }
     return success_response(data=base)
+
+
+@router.get("/runs/{run_id}/trace")
+def get_run_trace(
+    run_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    """Read only the persisted event trace for one run (same owner gate as run detail)."""
+    full = get_run_detail(run_id=run_id, db=db, current_user=current_user)
+    if not full.get("data"):
+        return full
+    data = full["data"]
+    return success_response(data={
+        "runId": data.get("id"),
+        "trace": data.get("trace") or {"events": [], "summary": {}, "legacySteps": []},
+        "workflowStages": data.get("workflowStages") or [],
+        "requestSnapshot": data.get("requestSnapshot"),
+        "requestSnapshotCheck": data.get("requestSnapshotCheck"),
+    })
 
 
 # ---------------------------------------------------------------------------

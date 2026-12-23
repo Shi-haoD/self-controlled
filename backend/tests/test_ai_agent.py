@@ -32,6 +32,7 @@ from app.models.ai import (
     AiProvider,
     AiQuestion,
     AiRun,
+    AiRunEvent,
     AiRunLease,
     AiRunStep,
     AiSchedule,
@@ -119,6 +120,7 @@ def env(tmp_path, monkeypatch):
             AiUsage.__table__,
             AiRun.__table__,
             AiRunStep.__table__,
+            AiRunEvent.__table__,
             AiPromptPreference.__table__,
             AiApproval.__table__,
             AiApprovalLease.__table__,
@@ -518,6 +520,32 @@ def test_agent_success_stream_contract_context_and_persistence(env, monkeypatch)
         assert usage_row.completion_tokens == 12
         assert usage_row.total_tokens == 42
         assert usage_row.provider_name == "Unit Provider"
+
+        # R6: legacy loop emits the same trace vocabulary, one completed round per model call.
+        from app.services import ai_run_trace as _trace
+        trace_events = _trace.events_for_run(db, run.id)
+        assert [e["seq"] for e in trace_events] == list(range(1, len(trace_events) + 1))
+        assert [e["type"] for e in trace_events] == [
+            "run_started", "model_round_started", "model_round_completed",
+            "tool_call", "tool_result", "model_round_started", "model_round_completed",
+            "run_finished",
+        ], [e["type"] for e in trace_events]
+        rounds = [e for e in trace_events if e["type"] == "model_round_completed"]
+        assert [e["round"] for e in rounds] == [1, 2]
+        assert rounds[0]["payload"]["output"] == "我先查一下。"
+        assert rounds[0]["payload"]["usage"]["total_tokens"] == 15
+        assert rounds[0]["payload"]["toolCalls"][0]["name"] == "describe_table"
+        assert rounds[1]["payload"]["output"] == "最终结论：表可用。"
+        assert rounds[1]["payload"]["usage"]["total_tokens"] == 27
+        tc = next(e for e in trace_events if e["type"] == "tool_call")
+        tr = next(e for e in trace_events if e["type"] == "tool_result")
+        assert tc["payload"]["name"] == "describe_table" and tc["toolCallId"]
+        assert tr["status"] == "ok" and tr["round"] == 1
+        assert tr["detail"] == tool_result["result"][:300] or bool(tr["detail"])
+        summary = _trace.trace_summary(trace_events, run)
+        assert summary["modelRoundCount"] == 2 and summary["toolCallCount"] == 1
+        assert summary["finished"] is True and summary["legacy"] is False
+        assert summary["usage"]["total_tokens"] == 42
     assert len(env.audit_calls) == 1
 
 

@@ -237,6 +237,39 @@ class AiRunStep(Base):
     create_time = Column(DateTime, default=datetime.now)
 
 
+class AiRunEvent(Base):
+    """运行级 append-only 事件流（R6）。
+
+    seq 在同一 run 内严格递增；模型轮次、工具调用、审批/提问与终态都写这里。
+    ``AiRunStep`` 只保留为兼容旧接口的投影，不再作为新运行的唯一过程来源。
+    """
+
+    __tablename__ = "ai_run_event"
+    __table_args__ = (
+        UniqueConstraint("run_id", "seq", name="uq_ai_run_event_run_seq"),
+        UniqueConstraint("run_id", "dedupe_key", name="uq_ai_run_event_run_dedupe"),
+        Index("ix_ai_run_event_run_time", "run_id", "event_time"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    run_id = Column(Integer, ForeignKey("ai_run.id"), nullable=False, index=True)
+    seq = Column(Integer, nullable=False, comment="同一 run 内递增序号")
+    event_type = Column(String(64), nullable=False, index=True)
+    phase = Column(String(32), nullable=True)
+    round_no = Column(Integer, nullable=True, comment="模型轮次（1-based）")
+    attempt = Column(Integer, nullable=True)
+    tool_call_id = Column(String(80), nullable=True)
+    step_id = Column(Integer, nullable=True)
+    status = Column(String(32), nullable=True)
+    title = Column(String(256), nullable=True)
+    detail = Column(Text, nullable=True)
+    duration_ms = Column(Integer, nullable=True)
+    payload = Column(JSON().with_variant(JSONB, "postgresql"), nullable=True)
+    dedupe_key = Column(String(120), nullable=True)
+    event_time = Column(DateTime, default=datetime.now, nullable=False)
+    create_time = Column(DateTime, default=datetime.now, nullable=False)
+
+
 # ---------------------------------------------------------------------------
 # P1 / P2：技能、知识库、评测、审批与写入回滚、团队、定时任务
 # ---------------------------------------------------------------------------

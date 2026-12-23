@@ -48,7 +48,7 @@ from app.models.ai import (
     AiWriteAction,
 )
 from app.models.user import User
-from app.services import ai_documents, ai_sandbox, ai_web_research, ai_workspace_files
+from app.services import ai_documents, ai_run_trace, ai_sandbox, ai_web_research, ai_workspace_files
 
 
 # 硬限额（需求 P0）
@@ -1500,6 +1500,17 @@ def _finalize_run(
         if trace_id is not None:
             run.trace_id = trace_id
         db.commit()
+        try:
+            ai_run_trace.append_event(
+                SessionLocal, run_id, "run_finished", status=status,
+                title=("运行完成" if status == "success" else ("运行已取消" if status == "cancelled" else "运行失败")),
+                detail=(error_msg or ""), duration_ms=int(latency_ms or 0),
+                payload={"status": status, "usage": (usage or None), "latencyMs": int(latency_ms or 0),
+                         "error": (error_msg or None), "outputChars": len(assistant_content or "")},
+                dedupe_key="run_finished",
+            )
+        except Exception:
+            pass
     except Exception as exc:
         try:
             db.rollback()
@@ -1675,6 +1686,23 @@ async def run_agent_events(
         schemas = build_tool_schemas(allowed_names)
         tool_choice = "auto" if schemas else None
 
+        def trace_ev(event_type: str, **kwargs: Any) -> Optional[int]:
+            try:
+                return ai_run_trace.append_event(SessionLocal, run_id, event_type, **kwargs)
+            except Exception:
+                return None
+
+        def trace_tool_result(step_id: int, ok: bool, result_text: str, duration_ms: int,
+                              citations: Optional[list] = None, round_no: int = 1) -> None:
+            trace_ev(
+                "tool_result", phase="tool", round_no=round_no, attempt=1, step_id=step_id,
+                tool_call_id=str(step_id), status=("ok" if ok else "error"),
+                title="工具返回", detail=("成功" if ok else "失败"),
+                duration_ms=int(duration_ms or 0),
+                payload={"ok": bool(ok), "result": result_text or "", "citations": citations or []},
+                dedupe_key="tool_result:%s" % step_id,
+            )
+
         run_event: Dict[str, Any] = {"type": "run_start", "runId": run_id, "mode": "agent", "conversationId": conversation_id}
         run_event["engine"] = "legacy"
         run_event["engineVersion"] = None
@@ -1689,11 +1717,31 @@ async def run_agent_events(
                 "code": expert_meta.get("code"),
                 "version": expert_meta.get("version"),
             }
+        trace_ev(
+            "run_started", status="running",
+            detail="legacy · %s · %s · %d 个可用工具" % (provider_name or "模型服务商", model, len(allowed_names)),
+            payload={
+                "engine": "legacy", "engineVersion": None, "traceId": None,
+                "providerName": provider_name, "model": model,
+                "budgets": {"maxModelRounds": MAX_MODEL_ROUNDS, "maxToolCalls": MAX_CALLS_PER_RUN, "timeoutSeconds": MODEL_TIMEOUT_SECONDS},
+                "allowedTools": list(allowed_names),
+                "context": {"expert": expert_meta or None, "skill": skill_meta or None},
+            },
+            dedupe_key="run_started",
+        )
         yield run_event
 
         for round_no in range(1, MAX_MODEL_ROUNDS + 1):
             round_parts: List[str] = []
             finish_event: Optional[Dict[str, Any]] = None
+            trace_round_start = time.time()
+            trace_ev(
+                "model_round_started", round_no=round_no, attempt=1, status="running",
+                title="模型第 %d 轮" % round_no,
+                detail="%s · %s" % (provider_name or "模型服务商", model),
+                payload={"round": round_no, "providerName": provider_name, "model": model},
+                dedupe_key="model_round_started:%d" % round_no,
+            )
             try:
                 async with asyncio.timeout(MODEL_TIMEOUT_SECONDS):
                     async with aclosing(
@@ -1743,6 +1791,21 @@ async def run_agent_events(
                     assistant_parts.append(round_text)
                     yield {"type": "delta", "delta": round_text}
             calls = _normalize_tool_calls(finish_event.get("tool_calls") or [], run_id, round_no, used_call_ids)
+
+            trace_ev(
+                "model_round_completed", round_no=round_no, attempt=1, status="ok",
+                title="模型第 %d 轮" % round_no,
+                detail="输出 %d 字 · %s" % (len(round_text), "请求工具" if calls else "最终回答"),
+                duration_ms=int((time.time() - trace_round_start) * 1000),
+                payload={
+                    "round": round_no, "providerName": provider_name, "model": model,
+                    "output": round_text, "outputChars": len(round_text),
+                    "usage": (finish_event.get("usage") if isinstance(finish_event.get("usage"), dict) else None),
+                    "finishReason": (finish_event.get("finish_reason") or finish_event.get("finishReason") or None),
+                    "toolCalls": [{"id": c.get("id"), "name": c.get("name")} for c in calls],
+                },
+                dedupe_key="model_round_completed:%d" % round_no,
+            )
 
             if not calls:
                 if "".join(assistant_parts).strip():
@@ -1803,6 +1866,14 @@ async def run_agent_events(
                 calls_executed += 1
                 seq += 1
                 step_id = _create_step(run_id, seq, display_name, title, step_args)
+                trace_ev(
+                    "tool_call", phase="tool", round_no=round_no, attempt=1,
+                    step_id=step_id, tool_call_id=str(step_id), status="running",
+                    title=title, detail="调用 %s" % display_name,
+                    payload={"name": display_name, "title": title, "args": step_args,
+                             "needsApproval": (name in ai_tools.WRITE_TOOL_NAMES)},
+                    dedupe_key="tool_call:%s" % step_id,
+                )
                 yield {"type": "tool_start", "stepId": step_id, "name": display_name, "title": title, "args": step_args}
                 approval_id: Optional[int] = None
                 if name in ai_tools.WRITE_TOOL_NAMES and name in allowed_names:
@@ -1810,6 +1881,15 @@ async def run_agent_events(
                     if arg_check_error is None and normalized_args is not None:
                         created = _create_approval(run_id, step_id, user_id, conversation_id, name, normalized_args)
                         approval_id = int(created["id"])
+                        trace_ev(
+                            "approval_required", phase="approval", round_no=round_no,
+                            step_id=step_id, tool_call_id=str(step_id), status="pending",
+                            title=title, detail="等待审批：%s" % title,
+                            payload={"approvalId": approval_id, "name": display_name, "title": title,
+                                     "args": normalized_args, "summary": created["summary"],
+                                     "riskLevel": created["riskLevel"], "expiresAt": created["expiresAt"]},
+                            dedupe_key="approval_required:%s" % approval_id,
+                        )
                         yield {
                             "type": "approval_required",
                             "approvalId": approval_id,
@@ -1822,6 +1902,13 @@ async def run_agent_events(
                             "expiresAt": created["expiresAt"],
                         }
                         decision = await _wait_approval(approval_id)
+                        trace_ev(
+                            "approval_resolved", phase="approval", round_no=round_no,
+                            step_id=step_id, tool_call_id=str(step_id), status=decision,
+                            title="工具审批", detail="审批状态：%s" % decision,
+                            payload={"approvalId": approval_id, "status": decision},
+                            dedupe_key="approval_resolved:%s:%s" % (approval_id, decision),
+                        )
                         yield {"type": "approval_resolved", "approvalId": approval_id, "status": decision}
                         if decision != "approved":
                             if decision == "rejected":
@@ -1833,6 +1920,7 @@ async def run_agent_events(
                             denied_result = "工具调用失败：" + denied_text
                             denied_ms = elapsed_ms()
                             _finish_step(step_id, ok=False, result=denied_result, error=denied_text, duration_ms=denied_ms)
+                            trace_tool_result(step_id, False, denied_result, denied_ms, round_no=round_no)
                             yield {"type": "tool_result", "stepId": step_id, "ok": False, "result": denied_result, "durationMs": denied_ms}
                             messages.append(
                                 {
@@ -1848,6 +1936,14 @@ async def run_agent_events(
                     if q_arg_error is None and q_args is not None:
                         created_q = _create_question(run_id, step_id, user_id, conversation_id, q_args["questions"])
                         qid = int(created_q["id"])
+                        trace_ev(
+                            "question_required", phase="question", round_no=round_no,
+                            step_id=step_id, tool_call_id=str(step_id), status="pending",
+                            title=title, detail="等待用户回答",
+                            payload={"questionId": qid, "questions": q_args["questions"],
+                                     "expiresAt": created_q["expiresAt"], "title": title},
+                            dedupe_key="question_required:%s" % qid,
+                        )
                         yield {
                             "type": "question_required",
                             "questionId": qid, "runId": run_id, "stepId": step_id,
@@ -1856,11 +1952,19 @@ async def run_agent_events(
                             "expiresAt": created_q["expiresAt"], "status": "pending",
                         }
                         q_status, q_answer = await _wait_question(qid)
+                        trace_ev(
+                            "question_resolved", phase="question", round_no=round_no,
+                            step_id=step_id, tool_call_id=str(step_id), status=q_status,
+                            title="用户已响应", detail="提问状态：%s" % q_status,
+                            payload={"questionId": qid, "status": q_status, "answer": q_answer},
+                            dedupe_key="question_resolved:%s:%s" % (qid, q_status),
+                        )
                         yield {"type": "question_resolved", "questionId": qid, "status": q_status, "answer": q_answer}
                         ok, result_text, err_text = _question_answer_result(qid, q_status, q_answer)
                         duration_ms = elapsed_ms()
                         _finish_step(step_id, ok=ok, result=result_text,
                                      error=(str(err_text) if err_text else None), duration_ms=duration_ms)
+                        trace_tool_result(step_id, ok, result_text, duration_ms, round_no=round_no)
                         yield {"type": "tool_result", "stepId": step_id, "ok": ok,
                                "result": result_text, "durationMs": duration_ms}
                         messages.append({"role": "tool", "tool_call_id": call["id"],
@@ -1878,9 +1982,17 @@ async def run_agent_events(
                 citations_out = outcome.get("citations") or []
                 if citations_out:
                     tool_result_event["citations"] = citations_out
+                trace_tool_result(step_id, ok, result_text, duration_ms, citations_out, round_no=round_no)
                 yield tool_result_event
                 if approval_id is not None:
                     final_approval_status = str(outcome.get("approvalStatus") or ("executed" if ok else "failed"))
+                    trace_ev(
+                        "approval_resolved", phase="approval", round_no=round_no,
+                        step_id=step_id, tool_call_id=str(step_id), status=final_approval_status,
+                        title="工具审批", detail="审批状态：%s" % final_approval_status,
+                        payload={"approvalId": approval_id, "status": final_approval_status},
+                        dedupe_key="approval_resolved:%s:%s" % (approval_id, final_approval_status),
+                    )
                     yield {"type": "approval_resolved", "approvalId": approval_id, "status": final_approval_status}
                 messages.append(
                     {

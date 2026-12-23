@@ -252,11 +252,57 @@ export interface AiRunStep {
   approvalId?: null | number;
 }
 
+export interface AiRunTraceEvent {
+  id?: number;
+  seq?: number;
+  type: string;
+  label?: string;
+  phase?: string;
+  time?: string;
+  durationMs?: number | null;
+  round?: number | null;
+  attempt?: number | null;
+  toolCallId?: null | string;
+  stepId?: null | number;
+  status?: null | string;
+  title?: string;
+  detail?: string;
+  payload?: Record<string, any> | null;
+}
+
+export interface AiRunTraceSummary {
+  hasEvents?: boolean;
+  eventCount?: number;
+  modelRoundCount?: number;
+  toolCallCount?: number;
+  toolResultCount?: number;
+  approvalCount?: number;
+  questionCount?: number;
+  usage?: Record<string, any> | null;
+  budgets?: {
+    maxModelRounds?: number;
+    maxToolCalls?: number;
+    timeoutSeconds?: number;
+  } | null;
+  finished?: boolean;
+  finishedAt?: null | string;
+  finishedStatus?: null | string;
+  legacy?: boolean;
+}
+
+export interface AiRunTrace {
+  events?: AiRunTraceEvent[];
+  summary?: AiRunTraceSummary;
+  legacySteps?: AiRunStep[];
+}
+
 export interface AiRunDetail extends AiRun {
   steps?: AiRunStep[];
   input?: string;
   answer?: string;
   context?: AiRuntimeContext | null;
+  /** R6 append-only per-run execution trace. Older runs expose legacySteps instead. */
+  trace?: AiRunTrace | null;
 }
 
 export interface AiRunQuery {
@@ -519,7 +565,171 @@ export interface AiWebTestResult {
   message?: string;
 }
 
+// ---- R6：AI 运行总览（真实状态 / 迁移证据 / 能力边界） ----
+export interface AiOverviewNode {
+  key: string;
+  title: string;
+  enabled: boolean;
+  state: string;
+  detail: string;
+}
+
+export interface AiOverviewProviderCard {
+  id: number;
+  name: string;
+  protocol: string;
+  enabled: boolean;
+  available: boolean;
+  availabilityReason: string;
+  isDefault: boolean;
+  model: string;
+  modelCount: number;
+  modelsPreview: string[];
+  models: string[];
+  lastCheckedAt: null | string;
+  lastCheckedNote: string;
+  referencedBy: string[];
+  remark?: string;
+}
+
+export interface AiOverviewFeature {
+  key: string;
+  title: string;
+  state: string;
+  stateLabel: string;
+  commit: string;
+  docsCommit?: string;
+  evidenceDate: string;
+  summary: string;
+  evidence: string;
+  limits?: string[];
+}
+
+export interface AiOverviewGap {
+  key: string;
+  title: string;
+  state: string;
+  detail: string;
+}
+
+export interface AiOverviewPromptLayer {
+  layer: string;
+  label: string;
+  editable: boolean;
+  count: number;
+  customCount: number;
+  inUseCount: number;
+  totalChars: number;
+}
+
+export interface AiOverviewPromptItem {
+  key: string;
+  title: string;
+  layer: string;
+  layerLabel: string;
+  editable: boolean;
+  custom: boolean;
+  version: number;
+  chars: number;
+  inUse: boolean;
+}
+
+export interface AiOverviewRecentReport {
+  taskId: string;
+  title: string;
+  status: string;
+  retryable: boolean;
+  reportKind?: string;
+  format?: string;
+  stageKey?: string;
+  stageTitle?: string;
+  runId?: null | number;
+  conversationId?: null | number;
+  error?: string;
+  attempts?: number;
+  startedAt?: null | string;
+  finishedAt?: null | string;
+  createdAt?: null | string;
+  updatedAt?: null | string;
+  heartbeatAt?: null | string;
+}
+
+export interface AiOverview {
+  generatedAt: string;
+  viewer: {
+    id: number;
+    username: string;
+    isAdmin: boolean;
+    scope: string;
+    permissionCount: number;
+    permissions: string[];
+  };
+  runtime: {
+    engine: string;
+    version: string;
+    ready: boolean;
+    enabled: boolean;
+    configured: boolean;
+    engineSetting: string;
+    label: string;
+    message: string;
+    repairHint: string;
+  };
+  providerSummary: {
+    availableCount: number;
+    totalCount: null | number;
+    enabledCount: number;
+    defaultProviderId: null | number;
+    defaultProviderName: string;
+    defaultModel: string;
+    catalogVersion?: string;
+  };
+  providers: AiOverviewProviderCard[];
+  stats: {
+    enabledExperts: number;
+    modifiedPromptCount: number;
+    totalPromptCount: number;
+    pendingApprovals: null | number;
+    artifactCount: null | number;
+    reportRunning: number;
+    reportFailed: number;
+    reportDone: number;
+  };
+  reports: {
+    running: number;
+    failed: number;
+    done: number;
+    total: number;
+    recent: AiOverviewRecentReport[];
+  };
+  prompts: {
+    total: number;
+    modifiedCount: number;
+    layers: AiOverviewPromptLayer[];
+    items: AiOverviewPromptItem[];
+  };
+  usage: {
+    days: number;
+    calls: number;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    since?: string;
+  };
+  architecture: {
+    chain: AiOverviewNode[];
+    tools: AiOverviewNode[];
+    side: AiOverviewNode[];
+  };
+  registry: {
+    features: AiOverviewFeature[];
+    gaps: AiOverviewGap[];
+    stateCounts: Record<string, number>;
+  };
+}
+
 export const aiPlatformApi = {
+  getOverview: () => requestClient.get<AiOverview>('/ai/overview'),
   // 可用工具
   getAgentTools: () => requestClient.get<AiAgentTool[]>('/ai/agent/tools'),
 
@@ -561,6 +771,8 @@ export const aiPlatformApi = {
   listRuns: (params: AiRunQuery = {}) =>
     requestClient.get<AiListResult<AiRun>>('/ai/runs', { params }),
   getRun: (id: number) => requestClient.get<AiRunDetail>(`/ai/runs/${id}`),
+  getRunTrace: (id: number) =>
+    requestClient.get<{ runId: number; trace: AiRunTrace }>(`/ai/runs/${id}/trace`),
 
   // 评测
   listEvalCases: (params: { scope?: string } = {}) =>

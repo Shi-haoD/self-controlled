@@ -1,6 +1,8 @@
 <script lang="ts" setup>
 import { computed, onMounted, reactive, ref } from 'vue';
 
+import RunTrace from './RunTrace.vue';
+
 import { ElMessage } from 'element-plus';
 
 import {
@@ -13,13 +15,11 @@ import {
 import {
   asItems,
   asTotal,
-  citationsOfStep,
   errText,
   fmtDuration,
   fmtTime,
   fmtTimeShort,
   parseToolList,
-  prettyValue,
   runStatusMeta,
   summarizeContext,
 } from './utils';
@@ -142,18 +142,6 @@ function openDetail(row: AiRun) {
   void fetchDetail();
 }
 
-function stepStatusText(step: { ok?: boolean; error?: string }): string {
-  if (step.ok === true) return '成功';
-  if (step.ok === false || step.error) return '失败';
-  return '已返回';
-}
-
-function stepStatusType(step: { ok?: boolean; error?: string }): 'danger' | 'info' | 'success' {
-  if (step.ok === true) return 'success';
-  if (step.ok === false || step.error) return 'danger';
-  return 'info';
-}
-
 // ---- 用运行建评测 ----
 const fromRunOpen = ref(false);
 const fromRunSaving = ref(false);
@@ -210,7 +198,7 @@ onMounted(() => {
       <div>
         <h2 class="aia-panel-title">运行记录</h2>
         <p class="aia-panel-sub">
-          查看 Agent 运行的状态、步骤、引用与输入输出。点击行查看详情。
+          查看运行状态、逐轮真实执行轨迹、工具/审批和输入输出。点击行查看详情。
         </p>
       </div>
       <div class="aia-panel-actions">
@@ -468,62 +456,7 @@ onMounted(() => {
             <pre class="aia-pre is-plain">{{ detail.input || '（无输入）' }}</pre>
           </section>
 
-          <section>
-            <div class="aia-section-title">
-              工具步骤（{{ detail.steps?.length || 0 }}）
-            </div>
-            <div v-if="detail.steps?.length" class="aia-inline-list">
-              <div
-                v-for="(step, index) in detail.steps"
-                :key="String(step.id) + '-' + index"
-                class="aia-step-card"
-              >
-                <div class="aia-step-head">
-                  <span class="aia-muted aia-small">#{{ index + 1 }}</span>
-                  <span class="aia-step-name">{{ step.title || step.name }}</span>
-                  <el-tag
-                    size="small"
-                    :type="stepStatusType(step)"
-                    effect="plain"
-                  >
-                    {{ stepStatusText(step) }}
-                  </el-tag>
-                  <span class="aia-step-meta">
-                    <span class="aia-mono">{{ step.name }}</span>
-                    · {{ fmtDuration(step.durationMs) }}
-                  </span>
-                </div>
-                <div class="aia-step-body">
-                  <div v-if="step.error" class="aia-error" role="alert">
-                    {{ step.error }}
-                  </div>
-                  <details v-if="step.args !== undefined && step.args !== null">
-                    <summary>参数</summary>
-                    <pre class="aia-pre">{{ prettyValue(step.args, 8000) }}</pre>
-                  </details>
-                  <details v-if="step.result !== undefined && step.result !== null">
-                    <summary>结果</summary>
-                    <pre class="aia-pre">{{ prettyValue(step.result, 12000) }}</pre>
-                  </details>
-                  <div v-if="citationsOfStep(step).length" class="aia-citations">
-                    <div class="aia-citations-title">引用来源</div>
-                    <div class="aia-citation-list">
-                      <span
-                        v-for="(c, ci) in citationsOfStep(step)"
-                        :key="ci"
-                        class="aia-citation"
-                        :title="c.source || ''"
-                      >
-                        {{ c.title || c.source || ('知识 #' + c.docId) }}
-                        <span v-if="c.docId" class="aia-muted"> · #{{ c.docId }}</span>
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div v-else class="aia-muted aia-small">本次运行没有调用工具。</div>
-          </section>
+          <RunTrace :trace="detail.trace" :run="detail" />
 
           <section>
             <div class="aia-section-title">最终回答</div>
