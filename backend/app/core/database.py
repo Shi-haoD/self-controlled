@@ -65,6 +65,17 @@ from app.models.ai import (
     AiWebSetting,
     AiWriteAction,
 )
+from app.models.ai_lab import (
+    AiLabAdapter,
+    AiLabComparison,
+    AiLabDataset,
+    AiLabDatasetVersion,
+    AiLabGatewaySnapshot,
+    AiLabPreset,
+    AiLabRun,
+    AiLabTrainingJob,
+    AiLabTrainingRecipe,
+)
 from app.models.biz import (
     BizDaily,
     BizIssue,
