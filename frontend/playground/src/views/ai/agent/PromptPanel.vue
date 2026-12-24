@@ -744,20 +744,14 @@ onMounted(() => {
   display: grid;
   grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);
   gap: 12px;
-  height: clamp(460px, 68vh, 820px);
-  min-height: 0;
   min-width: 0;
 }
 
 .prompt-list,
 .prompt-detail {
   min-width: 0;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
   border: 1px solid var(--el-border-color-lighter, #ebeef5);
   border-radius: 10px;
-  scrollbar-width: thin;
 }
 
 .prompt-list {
@@ -1042,11 +1036,8 @@ onMounted(() => {
 }
 
 .prompt-diff {
-  max-height: 320px;
   margin: 0;
   padding: 8px 0;
-  overflow: auto;
-  overscroll-behavior: contain;
   border: 1px solid var(--el-border-color-lighter, #ebeef5);
   border-radius: 8px;
   background: var(--el-fill-color-lighter, #fafafa);
@@ -1172,11 +1163,8 @@ onMounted(() => {
 }
 
 .prompt-rev-details pre {
-  max-height: 240px;
   margin: 6px 0 0;
   padding: 8px 10px;
-  overflow: auto;
-  overscroll-behavior: contain;
   border-radius: 6px;
   background: var(--el-fill-color-light, #f5f7fa);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -1189,8 +1177,6 @@ onMounted(() => {
 @media (max-width: 860px) {
   .prompt-workspace {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(160px, 34%) minmax(0, 1fr);
-    height: clamp(480px, 72vh, 820px);
   }
 }
 </style>

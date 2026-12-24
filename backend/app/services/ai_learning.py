@@ -7,11 +7,13 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from app.models.ai_learning import AiLearningProgress, AiLearningQuizAttempt
+from app.services.ai_learning_beginner import BEGINNER_COURSE
 
-COURSE_VERSION = "2026-12-23.1"
-COURSE_UPDATED_AT = "2026-12-23"
+COURSE_VERSION = "2026-12-24.1"
+COURSE_UPDATED_AT = "2026-12-24"
 
 COURSES: List[Dict[str, Any]] = [
+    BEGINNER_COURSE,
     {
         "id": "local-ai-foundations",
         "title": "把本地 AI 用明白：从提示词到评测",

@@ -79,10 +79,18 @@ def env(tmp_path):
 def test_course_catalog_prerequisites_personal_notes_quiz_and_isolation(env):
     env.use("alice")
     cat = ok(env.client.get("/api/v1/ai-learning/courses"))
-    assert cat["version"] and len(cat["courses"]) == 1
-    course = cat["courses"][0]
+    assert cat["version"] == "2026-12-24.1" and len(cat["courses"]) == 2
+    by_id = {c["id"]: c for c in cat["courses"]}
+    beginner = by_id["ai-zero-foundations"]
+    assert beginner["lessonCount"] == 10 and beginner["lessons"][0]["id"] == "ai-landscape"
+    course = by_id["local-ai-foundations"]
     assert course["lessonCount"] == 6 and [x["id"] for x in course["lessons"]][0] == "prompt-roles"
+    assert all("content" not in x for x in cat["courses"][0]["lessons"])
     assert all("content" not in x for x in course["lessons"])
+    intro = ok(env.client.get("/api/v1/ai-learning/courses/ai-landscape?includeAnswers=true"))
+    assert intro["course"]["id"] == "ai-zero-foundations" and len(intro["quiz"]) == 2
+    assert "content" in intro["lesson"] and intro["quiz"][0]["answer"] == 0 and intro["quiz"][1]["answer"] == 1
+    assert all("（" in x for x in [intro["lesson"]["content"]])
     detail = ok(env.client.get("/api/v1/ai-learning/courses/prompt-roles"))
     assert detail["lesson"]["content"] and "quiz" in detail and "answer" not in detail["quiz"][0]
     with_answers = ok(env.client.get("/api/v1/ai-learning/courses/prompt-roles?includeAnswers=true"))

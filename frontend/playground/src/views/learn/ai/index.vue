@@ -20,6 +20,7 @@ const router = useRouter();
 const loading = ref(false);
 const error = ref('');
 const courses = ref<AiLearningCourse[]>([]);
+const courseId = ref('');
 const state = ref<AiLearningState | null>(null);
 const lessonId = ref('');
 const detail = ref<AiLearningLessonDetail | null>(null);
@@ -33,15 +34,16 @@ const quizAnswers = ref<Array<number | null>>([]);
 const quizResult = ref<AiLearningQuizResult | null>(null);
 const quizSubmitting = ref(false);
 
-const course = computed(() => courses.value[0] || null);
+const course = computed(() => courses.value.find((c) => c.id === courseId.value) || courses.value[0] || null);
 const lessons = computed(() => course.value?.lessons || []);
+const allLessons = computed(() => courses.value.flatMap((c) => c.lessons || []));
 const completed = computed(() => new Set(state.value?.completedLessonIds || []));
 const progress = computed<AiLearningProgress | undefined>(() => state.value?.progress?.[lessonId.value]);
 const completedCount = computed(() => state.value?.completedCount || 0);
 const totalLessons = computed(() => state.value?.totalLessons || lessons.value.length);
 const percent = computed(() => totalLessons.value ? Math.round((completedCount.value * 100) / totalLessons.value) : 0);
 const lessonLocked = computed(() => !!detail.value && detail.value.lesson.prerequisites.some((p) => !completed.value.has(p)));
-const prereqTitles = computed(() => (detail.value?.lesson.prerequisites || []).map((id) => lessons.value.find((l) => l.id === id)?.title || id));
+const prereqTitles = computed(() => (detail.value?.lesson.prerequisites || []).map((id) => allLessons.value.find((l) => l.id === id)?.title || id));
 const paragraphs = computed(() => (detail.value?.lesson.content || '').split(/\n\s*\n/).map((x) => x.trim()).filter(Boolean));
 
 function err(e: unknown, fallback: string) {
@@ -51,10 +53,27 @@ function err(e: unknown, fallback: string) {
 
 function pickInitialLesson(): string {
   const q = route.query.lesson;
-  if (typeof q === 'string' && lessons.value.some((l) => l.id === q)) return q;
+  if (typeof q === 'string') {
+    const found = allLessons.value.find((l) => l.id === q);
+    if (found) { courseId.value = found.courseId; return found.id; }
+  }
+  const cq = route.query.course;
+  if (typeof cq === 'string') {
+    const selected = courses.value.find((c) => c.id === cq);
+    if (selected) { courseId.value = selected.id; return selected.lessons[0]?.id || ''; }
+  }
   const last = state.value?.lastViewedLessonId;
-  if (last && lessons.value.some((l) => l.id === last)) return last;
+  const lastFound = last ? allLessons.value.find((l) => l.id === last) : undefined;
+  if (lastFound) { courseId.value = lastFound.courseId; return lastFound.id; }
+  courseId.value = course.value?.id || '';
   return lessons.value[0]?.id || '';
+}
+
+function switchCourse(id: string) {
+  const next = courses.value.find((c) => c.id === id);
+  if (!next) return;
+  courseId.value = next.id;
+  void openLesson(next.lessons[0]?.id || '');
 }
 
 async function refreshState() {
@@ -68,10 +87,11 @@ async function openLesson(id: string) {
   detailLoading.value = true;
   try {
     detail.value = await aiLearningApi.getLesson(id);
+    if (detail.value.lesson.courseId) courseId.value = detail.value.lesson.courseId;
     quizAnswers.value = detail.value.quiz.map(() => null);
     quizResult.value = null;
     note.value = state.value?.progress?.[id]?.note || '';
-    void router.replace({ path: route.path, query: { lesson: id } });
+    void router.replace({ path: route.path, query: { course: courseId.value, lesson: id } });
     await aiLearningApi.updateProgress(id, { viewed: true });
     await refreshState();
   } catch (e: unknown) {
@@ -172,7 +192,7 @@ function lessonStateLabel(id: string) {
 }
 
 function lessonLockedById(id: string) {
-  const lesson = lessons.value.find((l) => l.id === id);
+  const lesson = allLessons.value.find((l) => l.id === id);
   return !!lesson && lesson.prerequisites.some((p) => !completed.value.has(p));
 }
 
@@ -200,6 +220,12 @@ onMounted(() => { void loadAll(); });
 
       <div v-else class="lc-layout">
         <aside class="lc-sidebar" aria-label="课程目录">
+          <div class="lc-course-switch">
+            <label for="lc-course-select">选择课程</label>
+            <select id="lc-course-select" :value="courseId" @change="switchCourse(($event.target as HTMLSelectElement).value)">
+              <option v-for="c in courses" :key="c.id" :value="c.id">{{ c.title }}（{{ c.lessonCount }} 节 · {{ c.durationMinutes }} 分钟）</option>
+            </select>
+          </div>
           <div class="lc-side-title">{{ course?.title || '课程目录' }}</div>
           <div class="lc-side-desc">{{ course?.description }}</div>
           <div class="lc-side-meta">{{ course?.lessonCount || 0 }} 节 · 共 {{ course?.durationMinutes || 0 }} 分钟</div>
@@ -220,6 +246,7 @@ onMounted(() => { void loadAll(); });
             </button>
           </div>
           <div class="lc-side-note">笔记、进度、收藏和小测结果仅当前账号可见并保存在 Self 服务端。</div>
+          <div class="lc-side-note"><a href="#/learn/docs?category=AI">打开学习资料 · AI 零基础长文与术语表 →</a></div>
         </aside>
 
         <main class="lc-main">
@@ -314,6 +341,9 @@ onMounted(() => { void loadAll(); });
 .lc-layout { display: flex; gap: 14px; flex: 1 1 auto; min-height: 0; }
 .lc-sidebar { flex: 0 0 300px; min-height: 0; overflow-y: auto; padding: 16px; border: 1px solid var(--border, #e3e8f0); border-radius: 12px; background: var(--card, #fff); }
 .lc-side-title { font-size: 16px; font-weight: 650; }
+.lc-course-switch { margin-bottom: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--border, #e3e8f0); }
+.lc-course-switch label { display: block; margin-bottom: 5px; font-size: 11px; font-weight: 600; color: var(--muted-foreground, #68778f); }
+.lc-course-switch select { box-sizing: border-box; width: 100%; padding: 7px 8px; border: 1px solid var(--border, #d7deea); border-radius: 7px; background: var(--background, #fff); color: inherit; font-size: 12px; }
 .lc-side-desc { margin-top: 6px; font-size: 12px; line-height: 1.65; color: var(--muted-foreground, #68778f); }
 .lc-side-meta { margin-top: 8px; font-size: 12px; color: var(--muted-foreground, #68778f); }
 .lc-lesson-list { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }

@@ -16,7 +16,7 @@ const routes: RouteRecordRaw[] = [
         name: 'LocalAiLab',
         path: '/local-ai/lab',
         component: () => import('#/views/local-ai/lab/index.vue'),
-        meta: { icon: 'lucide:flask-conical', title: 'AI Lab 实验台' },
+        meta: { fullPathKey: false, icon: 'lucide:flask-conical', title: 'AI Lab 实验台' },
       },
       {
         name: 'LocalAiOverview',
