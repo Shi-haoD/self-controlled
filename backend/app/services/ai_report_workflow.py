@@ -482,7 +482,7 @@ def deterministic_checks(
             return "\n".join(x for x in _segments if token in x)
 
         def _rounded_equal(candidate: Decimal, value: Decimal) -> bool:
-            for quantum in (Decimal("1"), Decimal("0.1"), Decimal("0.01")):
+            for quantum in (Decimal("1"), Decimal("0.1"), Decimal("0.01"), Decimal("0.001"), Decimal("0.0001")):
                 try:
                     if candidate.quantize(quantum, rounding=ROUND_HALF_UP) == value:
                         return True

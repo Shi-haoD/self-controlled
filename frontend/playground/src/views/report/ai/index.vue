@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { useAccessStore } from '@vben/stores';
 import { useRoute } from 'vue-router';
@@ -90,6 +90,11 @@ const pptOut = ref<any>(null);
 
 function onRightTab(key: string) {
   rightTab.value = key as any;
+  if (key === 'steps' && (pptRunning.value || stepsRunning.value)) {
+    autoFollow.value = true;
+    hasNewSteps.value = false;
+    scrollStepsToBottom(false);
+  }
   // 点「报告预览」时，如果已有 docId 但还没预览图，自动补拉
   if (key === 'result' && pptOpen.value && pptDocId.value && !pptPages.value.length) {
     void loadDocSlides(pptDocId.value);
@@ -553,6 +558,46 @@ function md2html(md: string) {
 }
 
 const html = computed(() => md2html(result.value?.markdown || ''));
+/* ---------------- 报告阅读预览 ---------------- */
+const reportArticleRef = ref<HTMLElement | null>(null);
+const activeHeading = ref(0);
+const reportRawMd = computed(() => String(result.value?.markdown || '').replace(/\r\n/g, '\n'));
+const reportBodyMd = computed(() => reportRawMd.value.replace(/^\s*#\s+[^\n]+\n+/, ''));
+const reportDocTitle = computed(() => {
+  const first = reportRawMd.value.match(/^\s*#\s+([^\n]+)/)?.[1]?.trim();
+  return String(result.value?.title || first || '未命名报告');
+});
+const reportHeadings = computed(() => {
+  const out: Array<{ level: 2 | 3; text: string }> = [];
+  let fence = false;
+  for (const line of reportBodyMd.value.split('\n')) {
+    if (/^\s*\`\`\`/.test(line)) { fence = !fence; continue; }
+    if (fence) continue;
+    const m = line.match(/^(#{2,3})\s+(.+?)\s*#*\s*$/);
+    if (m) out.push({ level: m[1]!.length as 2 | 3, text: m[2]!.replace(/\*\*/g, '').replace(/\`/g, '').trim() });
+  }
+  return out;
+});
+const reportWordCount = computed(() => reportRawMd.value.replace(/\s+/g, '').length);
+const reportReadMinutes = computed(() => Math.max(1, Math.ceil(reportWordCount.value / 420)));
+function scrollToHeading(index: number) {
+  const root = reportArticleRef.value;
+  if (!root) return;
+  const node = root.querySelectorAll('h2, h3')[index] as HTMLElement | undefined;
+  if (!node) return;
+  activeHeading.value = index;
+  node.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function updateReportActiveHeading() {
+  const el = rightBodyRef.value;
+  const root = reportArticleRef.value;
+  if (!el || !root || rightTab.value !== 'result' || editMode.value) return;
+  const nodes = root.querySelectorAll('h2, h3');
+  let active = 0;
+  nodes.forEach((n, i) => { if (n.getBoundingClientRect().top <= el.getBoundingClientRect().top + 96) active = i; });
+  activeHeading.value = active;
+}
+
 const rightTab = ref<'result' | 'steps' | 'history'>('steps');
 /** 右栏当前展示的是「报告」还是「企微周报」 */
 const activeMode = ref<'report' | 'wecom'>('report');
@@ -656,6 +701,7 @@ async function openHistory(it: any) {
   // 先收起 octop 面板：否则普通报告的渲染条件（!pptOpen）不满足，预览会空白
   pptOpen.value = false;
   // 打开历史记录时丢弃尚未确认的提示词预览，避免旧预览盖住历史过程
+  resetFollow(false);
   pptPreview.value = null;
   pptPreparing.value = false;
   pptConfirming.value = false;
@@ -1297,6 +1343,7 @@ async function preparePptPreview() {
     templateId: pptTemplateId.value || undefined,
     title: typeLabel.value + ' ' + end.value,
     year: Number((end.value || '').slice(0, 4)) || new Date().getFullYear(),
+    period: start.value + ' ~ ' + end.value,
     datasets: dsSel.value?.length ? dsSel.value : pptDatasets.value,
     expertId: pptExpert.value || undefined,
     model: octopModel.value || undefined,
@@ -1360,6 +1407,7 @@ async function confirmOctopPreview() {
     rightTab.value = 'steps';
     promptOpen.value = true;
     pptTickCount = 0;
+    resetFollow(true);
     if (kind === 'ppt') {
       localStorage.setItem('sc_ppt_task', String(tid));
       localStorage.setItem('sc_ppt_task_at', String(Date.now()));
@@ -1402,6 +1450,66 @@ function downloadPpt() {
   void pptApi.docDownload(pptDocId.value, `${pptTitle.value || 'ppt'}.pptx`);
 }
 
+
+/* ---------------- 执行过程的自动跟随 ---------------- */
+const rightBodyRef = ref<HTMLElement | null>(null);
+const autoFollow = ref(true);
+const hasNewSteps = ref(false);
+const followSignature = computed(() => {
+  const wf: any = pptWorkflow.value;
+  return [
+    wf?.stageKey || '',
+    wf?.status || '',
+    wf?.updatedAt || '',
+    (wf?.stages || []).map((s: any) => `${s.key}:${s.status}:${(s.events || []).length}:${(s.outputText || '').length}`).join(','),
+    pptRunTrace.value?.events?.length || 0,
+    pptSteps.value.length,
+  ].join('|');
+});
+function scrollStepsToBottom(smooth = false) {
+  void nextTick(() => {
+    const el = rightBodyRef.value;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+  });
+}
+function resetFollow(follow = true) {
+  autoFollow.value = follow;
+  hasNewSteps.value = false;
+  if (follow) scrollStepsToBottom(false);
+}
+function onRightBodyScroll() {
+  const el = rightBodyRef.value;
+  if (!el) return;
+  if (rightTab.value === 'result') updateReportActiveHeading();
+  if (rightTab.value !== 'steps') return;
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 56;
+  if (atBottom) {
+    autoFollow.value = true;
+    hasNewSteps.value = false;
+  } else if (pptRunning.value || stepsRunning.value) {
+    autoFollow.value = false;
+    hasNewSteps.value = true;
+  }
+}
+function resumeFollow() {
+  autoFollow.value = true;
+  hasNewSteps.value = false;
+  scrollStepsToBottom(true);
+}
+function toggleFollow() {
+  if (autoFollow.value) {
+    autoFollow.value = false;
+    if (pptRunning.value || stepsRunning.value) hasNewSteps.value = true;
+  } else {
+    resumeFollow();
+  }
+}
+watch(followSignature, () => {
+  if (rightTab.value !== 'steps' || !(pptRunning.value || stepsRunning.value)) return;
+  if (autoFollow.value) scrollStepsToBottom(false);
+  else hasNewSteps.value = true;
+});
 
 onBeforeUnmount(() => {
   if (pptTimer) clearInterval(pptTimer);
@@ -1471,9 +1579,9 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div ref="rootRef" class="flex gap-4 p-4" :style="{ height: rootH ? rootH + 'px' : 'calc(100vh - 96px)' }">
+  <div ref="rootRef" class="report-layout flex gap-4 p-4" :style="{ height: rootH ? rootH + 'px' : 'calc(100vh - 96px)' }">
     <!-- 左侧配置 -->
-    <div class="flex h-full w-[380px] shrink-0 flex-col gap-4">
+    <div class="report-settings-col flex h-full w-[380px] shrink-0 flex-col gap-4">
       <div class="min-h-0 flex-1 overflow-y-auto pr-1">
       <div class="rounded-2xl bg-white p-5 shadow-sm ring-1 ring-gray-200/60 dark:bg-gray-900 dark:ring-gray-700/60">
         <div class="mb-4 flex items-center gap-2">
@@ -1789,7 +1897,7 @@ onMounted(async () => {
 
 
     <!-- 右侧预览 -->
-    <div class="flex h-full min-w-0 flex-1 flex-col overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-gray-200/60 dark:bg-gray-900 dark:ring-gray-700/60">
+    <div class="report-main-col relative flex h-full min-w-0 flex-1 flex-col overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-gray-200/60 dark:bg-gray-900 dark:ring-gray-700/60">
       <div class="flex flex-wrap items-center gap-2 border-b border-gray-100 px-4 py-3 dark:border-gray-700">
         <div class="flex items-center gap-1 rounded-xl bg-gray-100/80 p-1 text-xs dark:bg-gray-800">
           <button
@@ -1811,6 +1919,16 @@ onMounted(async () => {
         <span v-if="rightTab === 'result' && activeMode === 'report' && result" class="text-xs text-gray-400">{{ result.period }}</span>
         <span v-if="rightTab === 'result' && activeMode === 'wecom' && wecomText" class="text-xs text-gray-400">{{ weeklyPeriod }}</span>
         <div class="ml-auto flex flex-wrap gap-2">
+          <button
+            v-if="rightTab === 'steps' && (pptRunning || stepsRunning || pptWorkflow || pptTaskId)"
+            type="button"
+            class="rounded-full border px-2.5 py-1 text-[11px] transition"
+            :class="autoFollow ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-gray-200 text-gray-500 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-300'"
+            :title="autoFollow ? '点击暂停自动跟随' : '回到执行过程最新位置并继续跟随'"
+            @click="toggleFollow"
+          >
+            {{ autoFollow ? '● 自动跟随' : '跟随最新 ↓' }}
+          </button>
           <template v-if="rightTab === 'result' && activeMode === 'wecom' && !pptOpen">
             <button class="rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50 disabled:opacity-40 dark:border-gray-600 dark:text-gray-300" :disabled="!wecomText" @click="copyWeekly">
               复制
@@ -1846,7 +1964,7 @@ onMounted(async () => {
         </div>
       </div>
 
-      <div class="min-h-0 flex-1 overflow-auto p-5">
+      <div ref="rightBodyRef" class="min-h-0 flex-1 overflow-auto p-5" @scroll.passive="onRightBodyScroll">
         <!-- 执行过程 -->
         <!-- PPT 执行过程 -->
         <div
@@ -2054,49 +2172,99 @@ onMounted(async () => {
           </template>
         </div>
         <template v-else-if="rightTab === 'result' && result && !pptOpen">
-          <!-- 格式切换 + 编辑/预览 -->
-          <div class="mb-3 flex flex-wrap items-center gap-2">
-            <div class="flex overflow-hidden rounded border text-xs dark:border-gray-600">
+          <!-- 阅读工具栏：格式切换、编辑入口与稿件信息 -->
+          <div class="report-toolbar">
+            <div class="report-format-group" role="group" aria-label="预览格式">
               <button
                 v-for="f in FORMATS"
                 :key="f.value"
-                class="px-2 py-1"
-                :class="previewFmt === f.value ? 'bg-primary text-white' : 'text-gray-500'"
+                type="button"
+                class="report-format-btn"
+                :class="{ 'is-active': previewFmt === f.value }"
                 @click="switchFmt(f.value)"
               >
                 {{ f.label }}
               </button>
             </div>
-            <button
-              class="rounded border px-2 py-1 text-xs dark:border-gray-600"
-              @click="editMode = !editMode"
-            >
+            <button type="button" class="report-edit-btn" @click="editMode = !editMode">
               {{ editMode ? '完成编辑' : '编辑内容' }}
             </button>
-            <span v-if="!editMode" class="text-[11px] text-gray-400">点「编辑内容」可直接改，改完自动生效</span>
-            <span v-else class="text-[11px] text-amber-600">编辑中：Markdown 语法，标题用 ##</span>
+            <span v-if="!editMode" class="report-toolbar-hint">可直接编辑 Markdown，改完自动生效</span>
+            <span v-else class="report-toolbar-hint is-editing">编辑中 · 标题用 ##，改完点「完成编辑」回到排版预览</span>
+            <span v-if="!editMode" class="report-toolbar-count">{{ reportWordCount }} 字<span v-if="reportHeadings.length"> · {{ reportHeadings.length }} 个章节</span></span>
           </div>
 
           <!-- Word / PPT / PDF：浏览器无法内嵌，给下载 + 大纲 -->
-          <div v-if="previewFmt !== 'md'" class="mb-3 rounded bg-blue-50 px-3 py-2 text-xs text-blue-700 dark:bg-blue-900/20">
-            已按 {{ previewFmt.toUpperCase() }} 生成，点右侧「打印 / 导出 PDF」或下方按钮下载；下方是它的内容大纲（可编辑）。
-            <button class="ml-2 underline" @click="downloadCurrent()">
+          <div v-if="previewFmt !== 'md'" class="report-format-note">
+            已按 {{ previewFmt.toUpperCase() }} 生成，点右上角「打印 / 导出 PDF」或下方按钮下载；下方是它的内容大纲（可编辑）。
+            <button type="button" class="report-inline-link" @click="downloadCurrent()">
               下载 {{ previewFmt.toUpperCase() }}
             </button>
           </div>
 
-          <textarea
-            v-if="editMode"
-            v-model="editMd"
-            class="h-[60vh] w-full resize-y rounded border p-3 font-mono text-[13px] leading-6 dark:border-gray-600 dark:bg-gray-800"
-            @input="applyEdit"
-          ></textarea>
-          <MdPreview
-            v-else
-            :model-value="result?.markdown || ''"
-            preview-theme="github"
-            class="report-body prose-doc"
-          />
+          <!-- Markdown 编辑：整块编辑区，避免窄行高度频繁跳动 -->
+          <div v-if="editMode" class="report-edit-box">
+            <div class="report-edit-boxhead">
+              <span>Markdown 源稿</span>
+              <span>支持标题、列表、表格、引用；保存后自动重新渲染</span>
+            </div>
+            <textarea
+              v-model="editMd"
+              class="report-edit-textarea"
+              spellcheck="false"
+              @input="applyEdit"
+            ></textarea>
+          </div>
+
+          <!-- 阅读预览：纸张排版 + 章节目录 + 元信息 -->
+          <div v-else class="report-reader">
+            <aside v-if="reportHeadings.length" class="report-toc" aria-label="报告目录">
+              <div class="report-toc-label">目录</div>
+              <nav class="report-toc-list">
+                <button
+                  v-for="(h, i) in reportHeadings"
+                  :key="i"
+                  type="button"
+                  class="report-toc-item"
+                  :class="['report-toc-level-' + h.level, { 'is-active': activeHeading === i }]"
+                  :title="h.text"
+                  @click="scrollToHeading(i)"
+                >
+                  {{ h.text }}
+                </button>
+              </nav>
+              <div class="report-toc-foot">{{ reportWordCount }} 字<br />约 {{ reportReadMinutes }} 分钟读完</div>
+            </aside>
+
+            <article class="report-paper">
+              <header class="report-paper-head">
+                <div class="report-paper-kicker">
+                  <span>AI 辅助生成报告</span>
+                  <span v-if="result.fromHistory" class="report-paper-chip">历史记录</span>
+                  <span v-else class="report-paper-chip is-fresh">新生成</span>
+                </div>
+                <h1 class="report-paper-title">{{ reportDocTitle }}</h1>
+                <div class="report-paper-meta">
+                  <span v-if="result.period">{{ result.period }}</span>
+                  <span>{{ reportWordCount }} 字</span>
+                  <span>约 {{ reportReadMinutes }} 分钟</span>
+                  <span>{{ previewFmt === 'md' ? 'Markdown 排版' : previewFmt.toUpperCase() + ' 稿件' }}</span>
+                  <span>{{ result.aiUsed ? 'AI 撰写' : '数据模板' }}</span>
+                </div>
+              </header>
+              <div ref="reportArticleRef" class="report-paper-body">
+                <MdPreview
+                  :model-value="reportBodyMd"
+                  preview-theme="github"
+                  class="report-body prose-doc"
+                />
+              </div>
+              <footer class="report-paper-foot">
+                <span>本报告由 AI 辅助生成，数字与结论请以原始记录为准。</span>
+                <span v-if="result.taskId">任务 {{ String(result.taskId).slice(0, 12) }}</span>
+              </footer>
+            </article>
+          </div>
         </template>
 
         <!-- 历史记录 -->
@@ -2192,6 +2360,14 @@ onMounted(async () => {
             </button>
           </div>
         </div>
+        <button
+          v-if="rightTab === 'steps' && !autoFollow && hasNewSteps"
+          type="button"
+          class="absolute bottom-4 left-1/2 z-10 -translate-x-1/2 rounded-full bg-primary px-4 py-2 text-xs font-medium text-white shadow-lg"
+          @click="resumeFollow"
+        >
+          有新进展 · 回到最新 ↓
+        </button>
       </div>
     </div>
 
@@ -2318,5 +2494,347 @@ onMounted(async () => {
   border-radius: 4px;
   background: var(--el-fill-color, #f2f3f5);
   font-size: 12px;
+}
+
+/* ---------- 报告阅读预览（纸张排版 + 章节目录） ---------- */
+.report-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.report-format-group {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--el-fill-color-light, #f3f4f6);
+}
+.report-format-btn {
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--el-text-color-secondary, #6b7280);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.report-format-btn.is-active {
+  background: var(--el-bg-color, #fff);
+  color: var(--el-color-primary, #409eff);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgb(16 24 40 / 8%);
+}
+.report-edit-btn {
+  padding: 5px 10px;
+  border: 1px solid var(--el-border-color, #e5e7eb);
+  border-radius: 8px;
+  background: var(--el-bg-color, #fff);
+  color: var(--el-text-color-regular, #374151);
+  font-size: 12px;
+  cursor: pointer;
+}
+.report-edit-btn:hover {
+  border-color: var(--el-color-primary-light-5, #a0cfff);
+  color: var(--el-color-primary, #409eff);
+}
+.report-toolbar-hint {
+  font-size: 11px;
+  color: var(--el-text-color-secondary, #9ca3af);
+}
+.report-toolbar-hint.is-editing {
+  color: #b45309;
+}
+.report-toolbar-count {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--el-text-color-secondary, #9ca3af);
+  white-space: nowrap;
+}
+.report-format-note {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--el-color-primary-light-9, #eff6ff);
+  color: var(--el-color-primary, #1d4ed8);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.report-inline-link {
+  margin-left: 6px;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.report-edit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--el-border-color-lighter, #e5e7eb);
+  border-radius: 14px;
+  background: var(--el-bg-color, #fff);
+}
+.report-edit-boxhead {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  color: var(--el-text-color-secondary, #6b7280);
+  font-size: 11px;
+}
+.report-edit-boxhead span:first-child {
+  color: var(--el-text-color-regular, #374151);
+  font-weight: 600;
+}
+.report-edit-textarea {
+  width: 100%;
+  height: 60vh;
+  min-height: 320px;
+  padding: 12px;
+  resize: vertical;
+  border: 1px solid var(--el-border-color-lighter, #e5e7eb);
+  border-radius: 10px;
+  background: var(--el-fill-color-blank, #fbfcfe);
+  color: var(--el-text-color-regular, #1f2937);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.75;
+}
+.report-reader {
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+.report-toc {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  padding: 2px 0 8px;
+}
+.report-toc-label {
+  margin-bottom: 8px;
+  color: var(--el-text-color-secondary, #9ca3af);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+}
+.report-toc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-left: 2px solid var(--el-border-color-lighter, #eef0f4);
+}
+.report-toc-item {
+  display: block;
+  width: 100%;
+  margin-left: -2px;
+  padding: 6px 8px 6px 10px;
+  overflow: hidden;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: 0 6px 6px 0;
+  background: transparent;
+  color: var(--el-text-color-secondary, #6b7280);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.report-toc-item:hover {
+  background: var(--el-color-primary-light-9, #f5f7ff);
+  color: var(--el-color-primary, #409eff);
+}
+.report-toc-item.is-active {
+  border-left-color: var(--el-color-primary, #409eff);
+  background: var(--el-color-primary-light-9, #f5f7ff);
+  color: var(--el-color-primary, #409eff);
+  font-weight: 600;
+}
+.report-toc-level-3 {
+  padding-left: 22px;
+  font-size: 11.5px;
+}
+.report-toc-foot {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--el-border-color-lighter, #eef0f4);
+  color: var(--el-text-color-secondary, #9ca3af);
+  font-size: 11px;
+  line-height: 1.7;
+}
+.report-paper {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--el-border-color-lighter, #e8ebf1);
+  border-radius: 16px;
+  background: var(--el-bg-color, #fff);
+  box-shadow: 0 1px 2px rgb(16 24 40 / 4%), 0 16px 36px -28px rgb(16 24 40 / 35%);
+}
+.report-paper-head {
+  padding: 24px 30px 18px;
+  border-bottom: 1px solid var(--el-border-color-lighter, #eef0f4);
+  background: linear-gradient(135deg, var(--el-color-primary-light-9, #f8faff) 0%, var(--el-bg-color, #fff) 62%);
+}
+.report-paper-kicker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--el-text-color-secondary, #6b7280);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+.report-paper-chip {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--el-fill-color-light, #f3f4f6);
+  color: var(--el-text-color-secondary, #6b7280);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.report-paper-chip.is-fresh {
+  background: #ecfdf5;
+  color: #047857;
+}
+.report-paper-title {
+  margin: 8px 0 10px;
+  color: var(--el-text-color-primary, #111827);
+  font-size: 24px;
+  font-weight: 650;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+.report-paper-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  color: var(--el-text-color-secondary, #6b7280);
+  font-size: 11.5px;
+}
+.report-paper-meta span {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.report-paper-meta span + span::before {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--el-border-color, #d1d5db);
+  content: '';
+}
+.report-paper-body {
+  padding: 8px 30px 22px;
+}
+.report-paper-body .prose-doc {
+  max-width: none;
+  font-size: 14px;
+}
+.report-paper-body .prose-doc :deep(h2) {
+  margin: 28px 0 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--el-border-color-lighter, #eef0f4);
+  color: var(--el-text-color-primary, #111827);
+  font-size: 17px;
+  font-weight: 650;
+  scroll-margin-top: 20px;
+}
+.report-paper-body .prose-doc :deep(h3) {
+  margin: 18px 0 6px;
+  color: var(--el-text-color-primary, #1f2937);
+  font-size: 14.5px;
+  font-weight: 600;
+  scroll-margin-top: 20px;
+}
+.report-paper-body .prose-doc :deep(p) {
+  margin: 10px 0;
+  color: var(--el-text-color-regular, #374151);
+  line-height: 1.95;
+}
+.report-paper-body .prose-doc :deep(li) {
+  margin: 5px 0;
+  color: var(--el-text-color-regular, #374151);
+  line-height: 1.85;
+}
+.report-paper-body .prose-doc :deep(table) {
+  font-size: 12.5px;
+}
+.report-paper-body .prose-doc :deep(th) {
+  background: var(--el-fill-color-light, #f7f8fa);
+}
+.report-paper-body .prose-doc :deep(blockquote) {
+  border-radius: 0 8px 8px 0;
+}
+.report-paper-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 16px;
+  padding: 12px 30px;
+  border-top: 1px solid var(--el-border-color-lighter, #eef0f4);
+  background: var(--el-fill-color-lighter, #fafbfc);
+  color: var(--el-text-color-secondary, #9ca3af);
+  font-size: 11px;
+}
+@media (max-width: 1250px) {
+  .report-reader {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .report-toc {
+    display: none;
+  }
+}
+@media (max-width: 900px) {
+  .report-layout {
+    flex-direction: column;
+    gap: 0.75rem;
+    overflow: hidden;
+    padding: 0.75rem;
+  }
+  .report-settings-col {
+    width: 100%;
+    height: auto;
+    max-height: 36%;
+    min-height: 0;
+    flex: 0 1 auto;
+  }
+  .report-main-col {
+    width: 100%;
+    height: auto;
+    min-height: 0;
+    flex: 1 1 0%;
+  }
+}
+@media (max-width: 760px) {
+  .report-paper-head {
+    padding: 18px 16px 14px;
+  }
+  .report-paper-title {
+    font-size: 20px;
+  }
+  .report-paper-body {
+    padding: 6px 16px 18px;
+  }
+  .report-paper-foot {
+    padding: 10px 16px;
+  }
+  .report-toolbar-count {
+    margin-left: 0;
+  }
+  .report-edit-textarea {
+    height: 50vh;
+  }
 }
 </style>

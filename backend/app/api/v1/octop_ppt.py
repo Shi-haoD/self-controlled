@@ -315,8 +315,31 @@ def _start_ticker(tid: str) -> None:
 
     threading.Thread(target=_loop, daemon=True).start()
 
-def _build_digest(db, user, codes: List[str], year: int) -> str:
-    """按数据集把真实数据摘成 markdown，喂给 octop 专家"""
+def _digest_range(year: int, period: str = ""):
+    """按用户确认的区间取数；区间缺失或非法时才回退整年。"""
+    from datetime import date as _date
+
+    matched = re.fullmatch(
+        r"\s*(\d{4}-\d{2}-\d{2})\s*(?:~|～|至|—|–)\s*(\d{4}-\d{2}-\d{2})\s*",
+        str(period or ""),
+    )
+    if matched:
+        try:
+            d0 = _date.fromisoformat(matched.group(1))
+            d1 = _date.fromisoformat(matched.group(2))
+            if d0 <= d1:
+                return d0, d1
+        except ValueError:
+            pass
+    return _date(year, 1, 1), _date(year, 12, 31)
+
+
+def _build_digest(db, user, codes: List[str], year: int, period: str = "") -> str:
+    """按数据集把真实数据摘成 markdown，喂给 octop 专家。
+
+    period 是用户预览确认的日期范围，数据集和关键指标必须使用同一范围，
+    不能拿整年数据写周报/月报。传入真实用户以复用各数据集的权限范围。
+    """
     from app.api.v1.dataset import DATASETS
 
     if not codes:
@@ -328,22 +351,21 @@ def _build_digest(db, user, codes: List[str], year: int) -> str:
             "plan",
             "study",
         ]
-    start, end = f"{year}-01-01", f"{year}-12-31"
+    d0, d1 = _digest_range(year, period)
+    start, end = d0.isoformat(), d1.isoformat()
     out: List[str] = [f"# 工作数据（{start} ~ {end}）", ""]
 
     # ---- 先算几组结论型指标，专家直接可用，不用自己二次汇总 ----
     try:
         from app.models.biz import BizDaily
 
-        from datetime import date as _date
+        from app.utils.record_scope import is_work_record
 
-        d0, d1 = _date(year, 1, 1), _date(year, 12, 31)
-        rows_all = (
-            db.query(BizDaily)
-            .filter(BizDaily.work_date >= d0, BizDaily.work_date <= d1)
-            .all()
-        )
-        work = [r for r in rows_all if not r.rest_hours]
+        daily_q = db.query(BizDaily).filter(BizDaily.work_date >= d0, BizDaily.work_date <= d1)
+        if user is not None and not is_superuser(user, db):
+            daily_q = daily_q.filter(BizDaily.user_id == user.id)
+        rows_all = daily_q.all()
+        work = [r for r in rows_all if is_work_record(r)]
         total_h = sum(float(r.actual_hours or 0) for r in work)
         pj: dict[str, float] = {}
         ty: dict[str, float] = {}
@@ -355,12 +377,13 @@ def _build_digest(db, user, codes: List[str], year: int) -> str:
             if r.work_date:
                 mo[r.work_date.strftime("%Y-%m")] = mo.get(r.work_date.strftime("%Y-%m"), 0.0) + h
         top = sorted(pj.items(), key=lambda x: -x[1])[:10]
+        workdays = sorted({r.work_date for r in work if r.work_date})
         out += [
             "## 关键指标（已算好，直接用）",
             f"- 记录条数：{len(rows_all)}（其中工作记录 {len(work)}）",
             f"- 累计工时：{total_h:.1f} 小时",
             f"- 覆盖项目数：{len(pj)}",
-            f"- 月均工时：{total_h / 12:.1f} 小时",
+            f"- 有工时的工作日：{len(workdays)} 天",
             f"- 最高月：{max(mo.items(), key=lambda x: x[1])[0]}（{max(mo.values()):.1f} 小时）" if mo else "",
             f"- Top3 占比：{(sum(v for _, v in top[:3]) / total_h * 100 if total_h else 0):.0f}%",
             "",
@@ -434,18 +457,22 @@ def _build_digest(db, user, codes: List[str], year: int) -> str:
                 ],
                 "",
             ]
-            pl = db.query(BizPlan).filter(BizPlan.year == year).all() if hasattr(BizPlan, "year") else []
+            pl = db.query(BizPlan).filter(BizPlan.year == year).all()
             if pl:
                 out += [
                     "## 年度计划",
-                    f"- 共 {len(pl)} 项，完成 {len([x for x in pl if (x.plan_result or '') == '完成'])} 项",
+                    f"- 共 {len(pl)} 项，完成 {len([x for x in pl if (x.result or '') in ('完成', '已完成')])} 项",
                     "",
                 ]
-            is_ = db.query(BizIssue).all()
+            is_ = (
+                db.query(BizIssue)
+                .filter(BizIssue.found_date >= d0, BizIssue.found_date <= d1)
+                .all()
+            )
             if is_:
                 out += [
                     "## 问题记录",
-                    f"- 共 {len(is_)} 条；未解决 {len([x for x in is_ if (x.issue_status or '') not in done_set])} 条",
+                    f"- 共 {len(is_)} 条；未解决 {len([x for x in is_ if (x.status or '') not in done_set])} 条",
                     "",
                 ]
         except Exception:  # noqa: BLE001
@@ -457,7 +484,7 @@ def _build_digest(db, user, codes: List[str], year: int) -> str:
         if not cfg:
             continue
         try:
-            data = cfg["fn"](db, user, {"start": start, "end": end})
+            data = cfg["fn"](db, user, {"start": start, "end": end, "year": year})
         except Exception:  # noqa: BLE001
             continue
         rows = data.get("rows") or []
@@ -752,7 +779,7 @@ def _report_runtime_artifact_from_payload(payload: Dict[str, Any]) -> Dict[str, 
     codes = _norm_codes(payload.get("datasets"), _PPT_DEFAULT_DATASETS)
     db = SessionLocal()
     try:
-        data_md = _build_digest(db, None, codes, year)
+        data_md = _build_digest(db, None, codes, year, period=period)
     finally:
         db.close()
     prompt = _compose_report_prompt(
@@ -2148,6 +2175,7 @@ def _build_octop_preview(body: Dict[str, Any], user: Any) -> Dict[str, Any]:
             raise ValueError("所选模板不存在或文件缺失，请重新选择模板")
     template_file = str((tpl or {}).get("fileName") or "")
     codes = _norm_codes(body.get("datasets"), _PPT_DEFAULT_DATASETS)
+    period = str(body.get("period") or "").strip()
     ttl = _preview_ttl_seconds()
 
     if kind == "report":
@@ -2155,11 +2183,10 @@ def _build_octop_preview(body: Dict[str, Any], user: Any) -> Dict[str, Any]:
         if fmt not in ("md", "docx", "pdf"):
             raise ValueError("文字报告仅支持 md / docx / pdf")
         pkind = str(body.get("reportKind") or "monthly").strip() or "monthly"
-        period = str(body.get("period") or "").strip()
         title = str(body.get("title") or "octop 生成报告")
         db = SessionLocal()
         try:
-            data_md = _build_digest(db, None, codes, year)
+            data_md = _build_digest(db, user, codes, year, period=period)
         finally:
             db.close()
         prompt = _compose_report_prompt(
@@ -2211,7 +2238,7 @@ def _build_octop_preview(body: Dict[str, Any], user: Any) -> Dict[str, Any]:
             db = SessionLocal()
             try:
                 owner_row = db.query(User).filter(User.id == uid).first() if uid else None
-                data_md = _build_digest(db, owner_row, codes, year)
+                data_md = _build_digest(db, owner_row, codes, year, period=period)
             finally:
                 db.close()
         payload = {
@@ -2221,6 +2248,7 @@ def _build_octop_preview(body: Dict[str, Any], user: Any) -> Dict[str, Any]:
             "templateId": int(tpl["id"]) if tpl else None,
             "datasets": codes,
             "year": year,
+            "period": period,
             "extra": extra,
             "author": author,
             "pages": pages,
@@ -2233,6 +2261,7 @@ def _build_octop_preview(body: Dict[str, Any], user: Any) -> Dict[str, Any]:
             "title": title,
             "format": "pptx",
             "year": year,
+            "period": period,
             "datasets": codes,
             "extra": extra,
             "pages": pages,

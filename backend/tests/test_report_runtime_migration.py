@@ -176,7 +176,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("OCTOP_PREVIEW_MAX", raising=False)
     monkeypatch.delenv("OCTOP_ROUNDS", raising=False)
 
-    monkeypatch.setattr(octop, "_build_digest", lambda db, user, codes, year: DATA_MD)
+    monkeypatch.setattr(octop, "_build_digest", lambda db, user, codes, year, period="": DATA_MD)
     monkeypatch.setattr(
         octop,
         "_prompt_lib",

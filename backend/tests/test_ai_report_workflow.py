@@ -169,6 +169,26 @@ def test_numeric_traceability_accepts_multi_term_equations_and_all_spellings():
     assert ratio_numeric["passed"] is False and "27.30%" in ratio_numeric["detail"]
 
 
+def test_numeric_traceability_accepts_three_decimal_rounded_ratio():
+    outline = _sample_outline()
+    policy = rwf.quality_policy("monthly")
+    data = {"text": "总工时 28.0；发展知识中心 17.0；项目数 7。", "sources": ["关键指标"]}
+    slices = [data for _ in outline["sections"]]
+    text = "## 本月概览\n\n发展知识中心占工时比例的算式为 17.0 ÷ 28.0 ≈ 0.607，四舍五入到一位小数为 60.7%。"
+    drafts = [{"title": s["title"], "text": text, "citations": ["关键指标"]} for s in outline["sections"]]
+    markdown = rwf.compose_report_markdown(outline, drafts)
+    det = rwf.deterministic_checks(outline, drafts, markdown, policy, slices, "按大纲写月报")
+    numeric = next(c for c in det["checks"] if c["key"] == "numeric_traceability")
+    assert numeric["passed"] is True, numeric
+    assert "0.607" in det["derivedNumbers"] and "60.7%" in det["derivedNumbers"]
+
+    wrong = [dict(d, text=d["text"] + " 另写 17.0 ÷ 28.0 ≈ 0.608。") for d in drafts]
+    wrong_md = rwf.compose_report_markdown(outline, wrong)
+    wrong_det = rwf.deterministic_checks(outline, wrong, wrong_md, policy, slices, "按大纲写月报")
+    wrong_numeric = next(c for c in wrong_det["checks"] if c["key"] == "numeric_traceability")
+    assert wrong_numeric["passed"] is False and "0.608" in wrong_numeric["detail"]
+
+
 def test_word_target_is_enforced_as_a_real_interval():
     outline = _sample_outline()
     policy = rwf.quality_policy("monthly")

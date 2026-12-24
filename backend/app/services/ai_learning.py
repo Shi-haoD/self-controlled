@@ -8,8 +8,9 @@ from sqlalchemy.orm import Session
 
 from app.models.ai_learning import AiLearningProgress, AiLearningQuizAttempt
 from app.services.ai_learning_beginner import BEGINNER_COURSE
+from app.services.ai_learning_practice import PRACTICE_COURSE
 
-COURSE_VERSION = "2026-12-24.1"
+COURSE_VERSION = "2026-12-24.2"
 COURSE_UPDATED_AT = "2026-12-24"
 
 COURSES: List[Dict[str, Any]] = [
@@ -113,6 +114,7 @@ COURSES: List[Dict[str, Any]] = [
             },
         ],
     },
+    PRACTICE_COURSE,
 ]
 
 

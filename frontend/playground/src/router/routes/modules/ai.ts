@@ -32,9 +32,10 @@ const routes: RouteRecordRaw[] = [
       {
         name: 'AiMyKey',
         path: '/ai/mykey',
-        component: () => import('#/views/ai/mykey/index.vue'),
+        // 旧 API Key 归档页退出导航：运行时服务商 Key 统一在 AI 设置 → 服务商与用量维护。
+        redirect: { path: '/ai/settings', query: { tab: 'providers' } },
         meta: {
-          icon: 'lucide:key',
+          hideInMenu: true,
           title: '我的 Key',
         },
       },
@@ -50,8 +51,9 @@ const routes: RouteRecordRaw[] = [
       {
         name: 'AiManage',
         path: '/ai/manage',
-        redirect: '/ai/settings?tab=providers',
+        redirect: { path: '/ai/settings', query: { tab: 'providers' } },
         meta: {
+          hideInMenu: true,
           icon: 'lucide:key-round',
           title: '服务商与用量',
         },
@@ -77,8 +79,10 @@ const routes: RouteRecordRaw[] = [
       {
         name: 'AiSkillDocs',
         path: '/ai/skill',
-        redirect: '/ai/agent?tab=packages',
+        // 技能包已并入「技能」页（同一页面内按顺序展示单技能与技能包）。
+        redirect: { path: '/ai/agent', query: { tab: 'skills', view: 'packages' } },
         meta: {
+          hideInMenu: true,
           icon: 'lucide:book-open',
           title: '技能包',
         },

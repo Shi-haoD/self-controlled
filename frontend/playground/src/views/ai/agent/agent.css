@@ -113,6 +113,23 @@ html.dark .aia-page {
   align-items: center;
 }
 
+.aia-quick {
+  padding: 5px 11px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 999px;
+  background: var(--el-bg-color, #fff);
+  color: var(--el-text-color-regular, #606266);
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+.aia-quick:hover {
+  border-color: var(--el-color-primary-light-5, #a0cfff);
+  background: var(--el-color-primary-light-9, #ecf5ff);
+  color: var(--el-color-primary, #409eff);
+}
+
 .aia-nav {
   display: flex;
   flex: 0 0 auto;
@@ -222,6 +239,18 @@ html.dark .aia-page {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.aia-skill-view {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.aia-skill-hint {
+  align-self: center;
+  margin-left: 4px;
+  color: var(--el-text-color-secondary, #909399);
+  font-size: 12px;
 }
 
 .aia-subtabs {

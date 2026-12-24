@@ -33,7 +33,6 @@ type AgentTab =
   | 'knowledge-sources'
   | 'memory'
   | 'overview'
-  | 'packages'
   | 'prompts'
   | 'runs'
   | 'skills'
@@ -52,7 +51,6 @@ const allTabs: Array<{ key: AgentTab; label: string }> = [
   { key: 'memory', label: '记忆' },
   { key: 'eval', label: '评测集' },
   { key: 'skills', label: '技能' },
-  { key: 'packages', label: '技能包' },
   { key: 'experts', label: '专家' },
   { key: 'prompts', label: '提示词' },
   { key: 'knowledge', label: '知识库' },
@@ -78,7 +76,7 @@ const tabGroups = computed<AgentTabGroup[]>(() => {
   return (
     [
       { key: 'operations', label: '运行与评测', tabs: ['overview', 'runs', 'eval'] },
-      { key: 'capabilities', label: '技能与专家', tabs: ['skills', 'packages', 'experts', 'prompts'] },
+      { key: 'capabilities', label: '技能与专家', tabs: ['skills', 'experts', 'prompts'] },
       { key: 'knowledge', label: '知识与产出', tabs: ['knowledge', 'knowledge-sources', 'memory', 'artifacts'] },
       { key: 'collaboration', label: '团队与治理', tabs: ['teams', 'governance', 'web'] },
     ] as Array<{ key: string; label: string; tabs: AgentTab[] }>
@@ -91,10 +89,15 @@ const route = useRoute();
 const router = useRouter();
 
 function tabFromQuery(value: unknown): AgentTab {
+  // 旧书签 ?tab=packages 统一落到「技能」页的「技能包」子视图。
+  if (value === 'packages') return 'skills';
   return tabs.value.some((t) => t.key === value) ? (value as AgentTab) : 'overview';
 }
 
 const activeTab = ref<AgentTab>(tabFromQuery(route.query.tab));
+const skillView = ref<'skills' | 'packages'>(
+  route.query.tab === 'packages' || route.query.view === 'packages' ? 'packages' : 'skills',
+);
 const governanceTab = ref<'approvals' | 'schedules'>('approvals');
 const refreshKey = ref(0);
 
@@ -109,7 +112,22 @@ const activeGroupTabs = computed(() =>
 watch(
   () => route.query.tab,
   (value) => {
-    if (value !== undefined) activeTab.value = tabFromQuery(value);
+    if (value !== undefined) {
+      activeTab.value = tabFromQuery(value);
+      if (value === 'packages' || value === 'skills') {
+        skillView.value = value === 'packages' || route.query.view === 'packages' ? 'packages' : 'skills';
+      }
+    }
+  },
+);
+
+watch(
+  () => route.query.view,
+  (value) => {
+    // 旧地址 ?tab=packages 没有 view 参数，初始进入时不能被当成「切回单技能」。
+    if (activeTab.value === 'skills' && route.query.tab !== 'packages') {
+      skillView.value = value === 'packages' ? 'packages' : 'skills';
+    }
   },
 );
 
@@ -121,9 +139,24 @@ watch(isAdmin, (admin) => {
 
 function selectTab(key: AgentTab) {
   activeTab.value = key;
-  if (route.query.tab !== key) {
-    void router.replace({ path: route.path, query: { ...route.query, tab: key } }).catch(() => {});
+  const query: Record<string, any> = { ...route.query, tab: key };
+  if (key === 'skills') {
+    skillView.value = 'skills';
+    delete query.view;
+  } else {
+    delete query.view;
   }
+  if (route.query.tab !== key || route.query.view) {
+    void router.replace({ path: route.path, query }).catch(() => {});
+  }
+}
+
+function selectSkillView(view: 'skills' | 'packages') {
+  skillView.value = view;
+  const query: Record<string, any> = { ...route.query, tab: 'skills' };
+  if (view === 'packages') query.view = 'packages';
+  else delete query.view;
+  void router.replace({ path: route.path, query }).catch(() => {});
 }
 
 function selectGroup(key: string) {
@@ -147,9 +180,13 @@ function refreshCurrent() {
       <header class="aia-hero">
         <div>
           <h1>AI 运行中心</h1>
-          <p>查看运行与评测、提示词，管理专家、技能、知识库及自动化任务。</p>
+          <p>从一个地方看清运行状态，管理专家与技能、知识库、提示词和治理任务。</p>
         </div>
         <div class="aia-hero-actions">
+          <button type="button" class="aia-quick" @click="router.push('/ai/chat')">开始对话</button>
+          <button type="button" class="aia-quick" @click="router.push('/report/ai')">生成报告</button>
+          <button type="button" class="aia-quick" @click="router.push('/ai/mcp')">工具目录</button>
+          <button type="button" class="aia-quick" @click="router.push({ path: '/ai/settings', query: { tab: 'providers' } })">模型与服务商</button>
           <el-button size="small" @click="refreshCurrent">刷新当前页</el-button>
         </div>
       </header>
@@ -199,11 +236,15 @@ function refreshCurrent() {
           :key="'memory-' + refreshKey"
         />
         <EvalPanel v-else-if="activeTab === 'eval'" :key="'eval-' + refreshKey" />
-        <SkillsPanel v-else-if="activeTab === 'skills'" :key="'skills-' + refreshKey" />
-        <SkillPackagesPanel
-          v-else-if="activeTab === 'packages'"
-          :key="'packages-' + refreshKey"
-        />
+        <div v-else-if="activeTab === 'skills'" class="aia-skill-view">
+          <div class="aia-subtabs" role="tablist" aria-label="技能与技能包">
+            <button type="button" role="tab" class="aia-subtab" :class="{ 'is-active': skillView === 'skills' }" :aria-selected="skillView === 'skills' ? 'true' : 'false'" @click="selectSkillView('skills')">技能</button>
+            <button type="button" role="tab" class="aia-subtab" :class="{ 'is-active': skillView === 'packages' }" :aria-selected="skillView === 'packages' ? 'true' : 'false'" @click="selectSkillView('packages')">技能包</button>
+            <span class="aia-skill-hint">{{ skillView === 'packages' ? '把多个技能按顺序组合成一个能力包，再绑定给专家。' : '单个可启用的技能；技能包用于把多个技能组合给专家。' }}</span>
+          </div>
+          <SkillsPanel v-if="skillView === 'skills'" :key="'skills-' + refreshKey" />
+          <SkillPackagesPanel v-else :key="'packages-' + refreshKey" />
+        </div>
         <ExpertsPanel v-else-if="activeTab === 'experts'" :key="'experts-' + refreshKey" />
         <PromptPanel v-else-if="activeTab === 'prompts'" :key="'prompts-' + refreshKey" />
         <KnowledgePanel

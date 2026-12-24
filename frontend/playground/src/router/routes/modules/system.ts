@@ -40,8 +40,9 @@ const routes: RouteRecordRaw[] = [
       {
         path: '/system/apikey',
         name: 'SystemApiKey',
-        meta: { icon: 'lucide:key-round', title: 'API Key 管理' },
-        component: () => import('#/views/system/apikey/index.vue'),
+        // 旧 AiApiKey 归档页不参与 AI 路由；统一回到真实服务商与用量管理。
+        redirect: { path: '/ai/settings', query: { tab: 'providers' } },
+        meta: { hideInMenu: true, icon: 'lucide:key-round', title: 'API Key 管理' },
       },
       {
         path: '/system/dept',

@@ -79,12 +79,15 @@ def env(tmp_path):
 def test_course_catalog_prerequisites_personal_notes_quiz_and_isolation(env):
     env.use("alice")
     cat = ok(env.client.get("/api/v1/ai-learning/courses"))
-    assert cat["version"] == "2026-12-24.1" and len(cat["courses"]) == 2
+    assert cat["version"] == "2026-12-24.2" and len(cat["courses"]) == 3
     by_id = {c["id"]: c for c in cat["courses"]}
     beginner = by_id["ai-zero-foundations"]
     assert beginner["lessonCount"] == 10 and beginner["lessons"][0]["id"] == "ai-landscape"
     course = by_id["local-ai-foundations"]
     assert course["lessonCount"] == 6 and [x["id"] for x in course["lessons"]][0] == "prompt-roles"
+    practice = by_id["ai-workflow-practice"]
+    assert practice["lessonCount"] == 6 and practice["lessons"][0]["id"] == "workflow-report-brief"
+    assert practice["lessons"][-1]["id"] == "workflow-reusable"
     assert all("content" not in x for x in cat["courses"][0]["lessons"])
     assert all("content" not in x for x in course["lessons"])
     intro = ok(env.client.get("/api/v1/ai-learning/courses/ai-landscape?includeAnswers=true"))

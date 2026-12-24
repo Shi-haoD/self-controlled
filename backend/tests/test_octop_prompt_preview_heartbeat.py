@@ -152,7 +152,7 @@ def _patch_sources(monkeypatch, tmp_path):
         "close": {"records": 12, "hours": 123.4, "projects": 2},
     }
 
-    def fake_digest(db, user, codes, year):
+    def fake_digest(db, user, codes, year, period=""):
         assert codes and year
         return DATA_MD
 
@@ -347,6 +347,24 @@ def test_prepare_report_preview_is_local_and_contains_full_prompt(monkeypatch, t
         assert entry["payload"]["format"] == "docx"
         assert entry["artifact"]["prompt"] == p["prompt"]
         assert entry["artifact"]["dataMd"] == p["dataDigest"]
+
+
+def test_report_preview_passes_authenticated_user_and_exact_period_to_digest(monkeypatch, tmp_path):
+    _patch_sources(monkeypatch, tmp_path)
+    seen = []
+
+    def probe(db, user, codes, year, period=""):
+        seen.append((user, year, period, list(codes)))
+        return DATA_MD
+
+    monkeypatch.setattr(octop, "_build_digest", probe)
+    body = _report_body()
+    body.update({"reportKind": "weekly", "period": "2026-12-21 ~ 2026-12-27"})
+    res = asyncio.run(octop.octop_prepare(body, USER))
+    assert res["code"] == 0
+    assert seen == [(USER, 2026, "2026-12-21 ~ 2026-12-27", ["daily_by_project", "ledger"])]
+    assert res["data"]["dataDigest"] == DATA_MD
+    assert res["code"] == 0 and octop.TASKS == {}
 
 
 def test_prepare_ppt_preview_builds_runtime_outline_prompt_without_running(monkeypatch, tmp_path):

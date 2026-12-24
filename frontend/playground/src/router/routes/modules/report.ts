@@ -55,7 +55,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: '/report/prompt',
         name: 'ReportPrompt',
-        meta: { icon: 'lucide:braces', title: '提示词管理' },
+        meta: { hideInMenu: true, icon: 'lucide:braces', title: '提示词管理' },
         // 旧链接兼容：提示词管理已迁移到 AI 运行中心 → 提示词。
         redirect: (to) => ({
           path: '/ai/agent',

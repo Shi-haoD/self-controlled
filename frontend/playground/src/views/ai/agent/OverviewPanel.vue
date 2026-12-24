@@ -82,6 +82,19 @@ function goSettings() {
   void router.push('/ai/settings');
 }
 
+function goChat() {
+  void router.push('/ai/chat');
+}
+function goReport() {
+  void router.push('/report/ai');
+}
+function goTools() {
+  void router.push('/ai/mcp');
+}
+function goProviders() {
+  void router.push({ path: '/ai/settings', query: { tab: 'providers' } });
+}
+
 onMounted(() => {
   void load();
 });
@@ -92,7 +105,7 @@ onMounted(() => {
     <header class="aiov-head">
       <div>
         <h2>AI 运行总览</h2>
-        <p>真实运行状态、能力边界与迁移证据。所有数字来自当前服务端配置与数据库，不手写“已完成”。</p>
+        <p>先看有哪些事可做，再看真实运行状态；所有数字来自当前服务端配置与数据库。</p>
       </div>
       <el-button size="small" :loading="loading" @click="load">刷新总览</el-button>
     </header>
@@ -109,6 +122,29 @@ onMounted(() => {
         生成于 {{ data.generatedAt }} · {{ data.viewer.isAdmin ? '管理员视图：全局状态与服务商配置' : '普通用户视图：仅显示你的用量与权限' }}
         <template v-if="!data.viewer.isAdmin"> · 服务商配置卡仅管理员可见</template>
       </p>
+
+      <section class="aiov-actions" aria-label="常用操作">
+        <button type="button" class="aiov-action is-primary" @click="goChat">
+          <strong>开始 AI 对话</strong>
+          <span>向专家提问，查看实时过程并确认审批</span>
+        </button>
+        <button type="button" class="aiov-action" @click="goReport">
+          <strong>生成工作周报 / 月报</strong>
+          <span>先核对提示词，再按 S0–S6 查看真实过程</span>
+        </button>
+        <button type="button" class="aiov-action" @click="goPrompts">
+          <strong>管理提示词</strong>
+          <span>调整业务模板与平台约定，保留版本记录</span>
+        </button>
+        <button type="button" class="aiov-action" @click="goTools">
+          <strong>工具与 MCP 目录</strong>
+          <span>查看工具权限、审批要求并试运行只读工具</span>
+        </button>
+        <button type="button" class="aiov-action" @click="goProviders">
+          <strong>模型与服务商</strong>
+          <span>维护 Key、默认模型与用量</span>
+        </button>
+      </section>
 
       <section class="aiov-status-grid" aria-label="顶部状态">
         <article class="aiov-status" :class="data.runtime.ready ? 'is-ok' : 'is-off'">
@@ -155,15 +191,15 @@ onMounted(() => {
         </article>
       </section>
 
-      <section class="aiov-card">
-        <header class="aiov-card-head">
+      <details class="aiov-card aiov-fold">
+        <summary class="aiov-fold-summary">
           <div>
-            <h3>调用链路</h3>
-            <p>点任一节点查看真实启用状态。主链路与内部工具、旁路分开显示，颜色不是唯一状态标记。</p>
+            <strong>调用链路与当前状态</strong>
+            <small>点任一节点查看真实启用状态。主链路、内部工具出口、审批与交付旁路分开显示。</small>
           </div>
-          <el-button size="small" @click="openTab('runs')">运行记录 →</el-button>
-        </header>
-
+          <span class="aiov-fold-hint">展开诊断 →</span>
+        </summary>
+        <div class="aiov-fold-body">
         <div class="aiov-flow" aria-label="主调用链路">
           <template v-for="(node, idx) in data.architecture.chain" :key="node.key">
             <button
@@ -230,7 +266,8 @@ onMounted(() => {
           <p class="aiov-muted">状态字段：enabled={{ activeNode.enabled }} · state={{ activeNode.state }}</p>
         </div>
         <p v-if="data.runtime.ready" class="aiov-muted">运行内核健康；真实轮次与工具/审批事件可在运行记录的“逐轮真实执行轨迹”或报告 S0–S6 中查看。</p>
-      </section>
+        </div>
+      </details>
 
       <section v-if="data.viewer.isAdmin" class="aiov-card">
         <header class="aiov-card-head">
@@ -263,15 +300,15 @@ onMounted(() => {
         </div>
       </section>
 
-      <section class="aiov-card">
-        <header class="aiov-card-head">
+      <details class="aiov-card aiov-fold">
+        <summary class="aiov-fold-summary">
           <div>
-            <h3>迁移进度看板 · 机器可读 evidence</h3>
-            <p>真实提交号与验收日期；已上线不等于没有边界，下面的“仍未支持 / 仍存在”必须一起读。</p>
+            <strong>实现与验收证据（开发者）</strong>
+            <small>已上线 {{ data.registry.features.length }} 项，仍有 {{ data.registry.gaps.length }} 项边界未闭合；查看提交号、验收日期与限制。</small>
           </div>
-          <el-button size="small" @click="openTab('prompts')">提示词层 →</el-button>
-        </header>
-
+          <span class="aiov-fold-hint">展开证据 →</span>
+        </summary>
+        <div class="aiov-fold-body">
         <div class="aiov-gap-box">
           <h4>仍未支持 / 仍存在（{{ data.registry.gaps.length }}）</h4>
           <ul>
@@ -302,7 +339,8 @@ onMounted(() => {
             </ul>
           </article>
         </div>
-      </section>
+        </div>
+      </details>
 
       <section class="aiov-card">
         <header class="aiov-card-head">
@@ -373,7 +411,21 @@ onMounted(() => {
 .aiov-generated { color:#64748b; font-size:12px; }
 .aiov-loading, .aiov-empty { padding:24px; text-align:center; color:#64748b; }
 .aiov-error { border:1px solid #fca5a5; background:#fef2f2; border-radius:10px; padding:14px; color:#991b1b; }
-.aiov-status-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:10px; }
+.aiov-actions { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:10px; }
+.aiov-action { display:flex; flex-direction:column; gap:3px; align-items:flex-start; text-align:left; border:1px solid #dbe3ee; border-radius:12px; padding:11px 13px; background:#fff; cursor:pointer; color:#0f172a; transition:border-color .15s, box-shadow .15s, transform .15s; }
+.aiov-action:hover { border-color:#60a5fa; box-shadow:0 4px 14px -8px rgba(37,99,235,.45); transform:translateY(-1px); }
+.aiov-action.is-primary { background:linear-gradient(135deg,#2563eb,#4f7cf7); border-color:#2563eb; color:#fff; }
+.aiov-action strong { font-size:13px; }
+.aiov-action span { font-size:11.5px; line-height:1.55; color:#64748b; }
+.aiov-action.is-primary span { color:#dbeafe; }
+.aiov-fold { padding:0; }
+.aiov-fold-summary { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 16px; cursor:pointer; list-style:none; }
+.aiov-fold-summary::-webkit-details-marker { display:none; }
+.aiov-fold-summary strong { font-size:15px; }
+.aiov-fold-summary small { display:block; margin-top:3px; color:#64748b; font-size:12px; font-weight:400; }
+.aiov-fold-hint { flex:0 0 auto; color:#2563eb; font-size:12px; }
+.aiov-fold-body { padding:0 16px 16px; }
+.aiov-status-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:10px; }
 .aiov-status { min-width:0; border:1px solid #e2e8f0; border-left:4px solid #64748b; border-radius:10px; padding:12px 14px; background:#fff; }
 .aiov-status.is-ok { border-left-color:#16a34a; }
 .aiov-status.is-off { border-left-color:#dc2626; }
@@ -443,7 +495,8 @@ onMounted(() => {
 @media (max-width: 900px) {
   .aiov-branches { grid-template-columns:1fr; }
   .aiov-arrow { display:none; }
-  .aiov-status-grid { grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); }
+  .aiov-status-grid { grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); }
+  .aiov-actions { grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); }
   .aiov-feature-grid, .aiov-provider-grid { grid-template-columns:1fr; }
 }
 @media (max-width: 640px) {

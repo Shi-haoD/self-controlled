@@ -146,7 +146,16 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', syncChatPageBounds);
   document.documentElement.style.removeProperty('--sc-ai-chat-top');
 });
-const sidebarOpen = ref(true);
+// 整页保留常驻会话侧栏；悬浮弹窗更紧凑，默认先让出对话宽度，点「历史」再展开。
+const pageSidebarOpen = ref(true);
+const dialogSidebarOpen = ref(false);
+const sidebarOpen = computed({
+  get: () => (isChatRoute.value ? pageSidebarOpen.value : dialogSidebarOpen.value),
+  set: (value: boolean) => {
+    if (isChatRoute.value) pageSidebarOpen.value = value;
+    else dialogSidebarOpen.value = value;
+  },
+});
 const mobileHistoryOpen = ref(false);
 const {
   catalog: modelCatalog,
@@ -3052,7 +3061,7 @@ onBeforeUnmount(() => {
       v-model="open"
       class="sc-ai-assist-dialog"
       :modal-class="assistantModalClass"
-      width="min(920px, calc(100vw - 24px))"
+      width="min(720px, calc(100vw - 32px))"
       :draggable="!isChatRoute"
       append-to-body
       :show-close="!isChatRoute"
@@ -4586,12 +4595,12 @@ html.dark .sc-ai-assist-popper {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  width: min(920px, calc(100vw - 24px)) !important;
-  max-width: calc(100vw - 24px) !important;
-  height: min(760px, 90vh);
-  max-height: 90vh;
+  width: min(720px, calc(100vw - 32px)) !important;
+  max-width: calc(100vw - 32px) !important;
+  height: min(620px, calc(100dvh - 72px));
+  max-height: calc(100dvh - 40px);
   padding: 0;
-  margin: 5vh auto !important;
+  margin: clamp(16px, 7vh, 64px) auto !important;
   overflow: hidden;
   color: var(--sc-ai-text);
   background: var(--sc-ai-bg);
