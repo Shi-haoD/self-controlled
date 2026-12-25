@@ -25,6 +25,10 @@ export interface CalDay {
     workType?: string;
   }>;
   events: CalEvent[];
+  /** 当天的完整台账列表与状态统计。 */
+  ledgers?: CalLedger[];
+  ledgerCount?: number;
+  ledgerOpen?: number;
 }
 
 export interface CalEvent {
@@ -39,6 +43,22 @@ export interface CalEvent {
   remindDone?: boolean;
 }
 
+export interface CalLedger {
+  id: number;
+  title: string;
+  project?: string | null;
+  category?: string | null;
+  priority?: string | null;
+  status?: string | null;
+  source?: string | null;
+  detail?: string | null;
+  ownerNames?: string | null;
+  createdBy?: number | null;
+  canEdit?: boolean;
+  /** 服务端按 已解决 / 已完成 / 关闭 / 已关闭 计算，避免前端各写一套口径。 */
+  done: boolean;
+}
+
 export interface CalMonth {
   year: number;
   month: number;
@@ -51,6 +71,8 @@ export interface CalMonth {
     hours: number;
     restHours: number;
     eventCount: number;
+    ledgerCount?: number;
+    ledgerOpen?: number;
   };
 }
 

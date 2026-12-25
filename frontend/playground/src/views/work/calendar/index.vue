@@ -106,6 +106,11 @@ const ledgerForm = reactive<any>({
   detail: '',
 });
 
+// 台账状态筛选：只影响日历格子里的台账标记，不隐藏工时、日程等其他信息。
+const ledgerFocus = ref<'all' | 'open' | 'done'>('all');
+// 当天台账抽屉里，已解决默认折叠；如果当天没有未解决台账则直接展开。
+const ledgerShowDone = ref(false);
+
 const selected = ref<CalDay | null>(null);
 const drawerVisible = ref(false);
 const dialogVisible = ref(false);
@@ -222,6 +227,7 @@ function goToday() {
 
 function openDay(d: CalDay) {
   selected.value = d;
+  ledgerShowDone.value = !(d.ledgers || []).some((it) => !it.done);
   drawerVisible.value = true;
 }
 
@@ -506,6 +512,7 @@ async function saveLedger() {
     return ElMessage.warning('请填写「缺失功能 / 待办事项」');
   if (!ledgerForm.record_date) return ElMessage.warning('请选择日期');
   ledgerSaving.value = true;
+  const openBefore = selectedOpenLedgers.value.length;
   const body = {
     record_date: ledgerForm.record_date,
     project: ledgerForm.project || null,
@@ -524,6 +531,9 @@ async function saveLedger() {
     ledgerDialog.value = false;
     await load();
     refreshSelected();
+    if (openBefore > 0 && selectedOpenLedgers.value.length === 0 && selectedDoneLedgers.value.length > 0) {
+      ledgerShowDone.value = true;
+    }
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.message || '保存失败');
   } finally {
@@ -538,24 +548,55 @@ async function removeLedger(it: any) {
     return;
   }
   try {
+    const openBefore = selectedOpenLedgers.value.length;
     await bizApi.remove('biz', 'ledgers', it.id);
     ElMessage.success('已删除');
     await load();
     refreshSelected();
+    if (openBefore > 0 && selectedOpenLedgers.value.length === 0 && selectedDoneLedgers.value.length > 0) {
+      ledgerShowDone.value = true;
+    }
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.message || '删除失败');
   }
 }
 
-const ledgerStatusTone: Record<string, string> = {
-  待处理: 'bg-rose-50 text-rose-600',
-  处理中: 'bg-amber-50 text-amber-700',
-  已解决: 'bg-emerald-50 text-emerald-600',
-  已关闭: 'bg-gray-100 text-gray-500',
-};
+const ledgerSummary = computed(() => {
+  const total = Math.max(0, Number(summary.value?.ledgerCount ?? 0));
+  const open = Math.min(total, Math.max(0, Number(summary.value?.ledgerOpen ?? 0)));
+  return {
+    total,
+    open,
+    done: Math.max(0, total - open),
+    donePct: total ? Math.round(((total - open) / total) * 100) : 0,
+  };
+});
 
-function ledgerTone(st?: string) {
-  return ledgerStatusTone[st || ''] || 'bg-gray-100 text-gray-500';
+function ledgerOpenOf(d: CalDay) {
+  return Math.max(0, Number(d.ledgerOpen ?? 0));
+}
+
+function ledgerDoneOf(d: CalDay) {
+  return Math.max(0, Number(d.ledgerCount ?? 0) - ledgerOpenOf(d));
+}
+
+function ledgerOpenItems(d: CalDay) {
+  return (d.ledgers || []).filter((it) => !it.done);
+}
+
+function ledgerOpenTitle(d: CalDay) {
+  return ledgerOpenItems(d)[0]?.title || '';
+}
+
+const selectedOpenLedgers = computed(() => (selected.value?.ledgers || []).filter((it) => !it.done));
+const selectedDoneLedgers = computed(() => (selected.value?.ledgers || []).filter((it) => it.done));
+const ledgerGroups = computed(() => [
+  { key: 'open', done: false, label: '未解决', items: selectedOpenLedgers.value },
+  { key: 'done', done: true, label: '已解决', items: selectedDoneLedgers.value },
+].filter((group) => group.items.length > 0));
+
+function toggleResolvedLedgers() {
+  ledgerShowDone.value = !ledgerShowDone.value;
 }
 
 onMounted(async () => {
@@ -569,7 +610,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="flex h-full w-full min-w-0 flex-col gap-2 p-2">
+  <div class="calendar-page flex h-full w-full min-w-0 flex-col gap-2 p-2">
     <!-- 顶栏 -->
     <div
       class="flex flex-wrap items-center gap-2 rounded-lg border bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900"
@@ -603,6 +644,53 @@ onMounted(async () => {
         <el-button size="small" @click="openLeave()">假期设置</el-button>
         <el-button size="small" type="primary" @click="openCreate(null)">+ 新建日程</el-button>
       </div>
+    </div>
+
+    <!-- 本月工作台账概览：状态一眼可见，并可只筛选日历格子里的台账标记 -->
+    <div
+      v-if="ledgerSummary.total > 0"
+      class="ledger-board flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-gray-200 bg-white px-3 py-2 dark:border-gray-700 dark:bg-gray-900"
+      aria-label="本月工作台账概览"
+    >
+      <div class="flex items-center gap-1.5 text-sm font-semibold">
+        <span aria-hidden="true">📋</span>
+        <span>本月台账</span>
+        <span class="font-normal text-gray-400">{{ ledgerSummary.total }} 条</span>
+      </div>
+      <div
+        class="inline-flex items-center gap-0.5 rounded-lg bg-gray-100 p-0.5 dark:bg-gray-800"
+        role="group"
+        aria-label="按台账状态筛选日历标记"
+      >
+        <button
+          type="button"
+          class="ledger-filter"
+          :class="ledgerFocus === 'all' ? 'is-active is-neutral' : ''"
+          :aria-pressed="ledgerFocus === 'all'"
+          @click="ledgerFocus = 'all'"
+        >全部 {{ ledgerSummary.total }}</button>
+        <button
+          type="button"
+          class="ledger-filter"
+          :class="ledgerFocus === 'open' ? 'is-active is-open' : 'is-open-idle'"
+          :aria-pressed="ledgerFocus === 'open'"
+          @click="ledgerFocus = 'open'"
+        ><span class="ledger-dot" aria-hidden="true">●</span>未解决 {{ ledgerSummary.open }}</button>
+        <button
+          type="button"
+          class="ledger-filter"
+          :class="ledgerFocus === 'done' ? 'is-active is-done' : 'is-done-idle'"
+          :aria-pressed="ledgerFocus === 'done'"
+          @click="ledgerFocus = 'done'"
+        ><span class="ledger-dot" aria-hidden="true">✓</span>已解决 {{ ledgerSummary.done }}</button>
+      </div>
+      <div class="flex items-center gap-2" title="已解决占比">
+        <span class="ledger-progress" aria-hidden="true"><i :style="{ width: ledgerSummary.donePct + '%' }"></i></span>
+        <span class="text-[11px] text-gray-500">已解决 {{ ledgerSummary.donePct }}%</span>
+      </div>
+      <span class="ledger-board-hint text-[11px] text-gray-400">
+        {{ ledgerFocus === 'open' ? '只显示未解决的台账标记' : ledgerFocus === 'done' ? '只显示已解决的台账标记' : '红色为未解决 · 绿色为已解决 · 点击日期看明细' }}
+      </span>
     </div>
 
     <!-- 12 月：年假/福利假将于 1 月 1 日清零的提醒 -->
@@ -647,7 +735,7 @@ onMounted(async () => {
       </div>
     </div>
     <!-- 月网格（滚轮翻月，带 0.7s 缓冲） -->
-    <div v-loading="loading" class="min-h-0 w-full flex-1" @wheel.prevent="onWheelMonth">
+    <div v-loading="loading" class="calendar-grid-wrap min-h-0 w-full flex-1" @wheel.prevent="onWheelMonth">
       <div class="hidden h-full grid-cols-7 grid-rows-6 gap-1 sm:grid">
         <div v-for="i in leading" :key="'l' + i"></div>
 
@@ -680,14 +768,6 @@ onMounted(async () => {
               >
                 📎{{ attachCountOf(d) }}
               </span>
-              <span
-                v-if="(d as any).ledgerCount"
-                class="rounded bg-violet-100 px-1 text-[10px] text-violet-600"
-                :title="`${(d as any).ledgerCount} 条台账（未解决 ${(d as any).ledgerOpen || 0}）`"
-                @click.stop="openDay(d)"
-              >
-                📋{{ (d as any).ledgerCount }}
-              </span>
               <span v-if="d.record.hours > 0" class="text-[10px] font-medium text-blue-600">
                 {{ d.record.hours }}h
               </span>
@@ -707,6 +787,32 @@ onMounted(async () => {
             >
               休{{ d.record.restHours }}h
             </span>
+          </div>
+
+          <!-- 台账状态：红色「未解决」优先显示并可预览第一条待办；绿色「已解决」与它明确分开 -->
+          <div
+            v-if="d.ledgerCount && ((ledgerFocus !== 'done' && ledgerOpenOf(d) > 0) || (ledgerFocus !== 'open' && ledgerDoneOf(d) > 0))"
+            class="ledger-cell-status flex flex-wrap items-center gap-1"
+          >
+            <span
+              v-if="ledgerFocus !== 'done' && ledgerOpenOf(d) > 0"
+              class="ledger-cell-pill is-open"
+              :title="'未解决 ' + ledgerOpenOf(d) + ' 条，点击查看当天台账'"
+            ><span aria-hidden="true">●</span> 未解决 {{ ledgerOpenOf(d) }}</span>
+            <span
+              v-if="ledgerFocus !== 'open' && ledgerDoneOf(d) > 0"
+              class="ledger-cell-pill is-done"
+              :title="'已解决 ' + ledgerDoneOf(d) + ' 条，点击查看当天台账'"
+            ><span aria-hidden="true">✓</span> 已解决 {{ ledgerDoneOf(d) }}</span>
+          </div>
+          <div
+            v-if="ledgerFocus !== 'done' && ledgerOpenOf(d) > 0 && ledgerOpenTitle(d)"
+            class="ledger-open-preview"
+            :title="ledgerOpenTitle(d)"
+          >
+            <span class="ledger-open-mark" aria-hidden="true">●</span>
+            <span class="min-w-0 flex-1 truncate">{{ ledgerOpenTitle(d) }}</span>
+            <span v-if="ledgerOpenOf(d) > 1" class="shrink-0 font-semibold">+{{ ledgerOpenOf(d) - 1 }}</span>
           </div>
 
           <div v-if="d.record.restTypes?.length" class="flex flex-wrap items-center gap-0.5">
@@ -828,40 +934,61 @@ onMounted(async () => {
         </div>
 
         <div class="mb-4">
-          <div class="mb-1 flex items-center text-xs font-medium text-gray-500">
-            工作台账
-            <span v-if="(selected as any).ledgerOpen" class="ml-1 text-[11px] text-rose-500">
-              未解决 {{ (selected as any).ledgerOpen }}
-            </span>
+          <div class="ledger-drawer-head mb-2 flex flex-wrap items-center gap-1.5">
+            <span class="text-sm font-semibold text-gray-800 dark:text-gray-100">工作台账</span>
+            <span class="ledger-drawer-count is-open"><span aria-hidden="true">●</span> 未解决 {{ selectedOpenLedgers.length }}</span>
+            <span class="ledger-drawer-count is-done"><span aria-hidden="true">✓</span> 已解决 {{ selectedDoneLedgers.length }}</span>
             <el-button class="ml-auto" size="small" link type="primary" @click="openLedger(selected.date)">
               + 添加台账
             </el-button>
           </div>
-          <div
-            v-for="it in ((selected as any).ledgers || [])"
-            :key="it.id"
-            class="mb-1 rounded border px-2 py-1.5 text-xs dark:border-gray-700"
-            :class="it.done ? 'bg-emerald-50/60 dark:bg-emerald-900/10' : ''"
-          >
-            <div class="flex flex-wrap items-center gap-1.5">
-              <span class="font-medium">{{ it.title }}</span>
-              <span
-                v-if="it.status"
-                class="rounded px-1 text-[10px]"
-                :class="ledgerTone(it.status)"
-              >{{ it.status }}</span>
-              <span v-if="it.category" class="rounded bg-violet-50 px-1 text-[10px] text-violet-600">
-                {{ it.category }}
-              </span>
-              <span v-if="it.priority" class="text-[10px] text-gray-400">紧 {{ it.priority }}</span>
-              <template v-if="canEditLedger(it)">
-                <el-button class="ml-auto" link size="small" @click="openLedger(selected.date, it)">改</el-button>
-                <el-button link size="small" type="danger" @click="removeLedger(it)">删</el-button>
-              </template>
-              <span v-else class="ml-auto text-[10px] text-gray-400" title="只有创建人或管理员可以修改这条台账">只读</span>
+          <div v-for="g in ledgerGroups" :key="g.key" class="ledger-group mb-2">
+            <button
+              v-if="g.done"
+              type="button"
+              class="ledger-group-head is-done w-full"
+              :aria-expanded="ledgerShowDone"
+              :title="ledgerShowDone ? '点击收起已解决台账' : '点击展开已解决台账'"
+              @click="toggleResolvedLedgers"
+            >
+              <span aria-hidden="true">✓</span>
+              <span>已解决</span>
+              <span class="font-normal opacity-75">{{ g.items.length }} 条</span>
+              <span class="ml-auto text-[11px] font-semibold">{{ ledgerShowDone ? '收起 ▲' : '展开查看 ▼' }}</span>
+            </button>
+            <div v-else class="ledger-group-head is-open">
+              <span aria-hidden="true">●</span>
+              <span>未解决</span>
+              <span class="font-normal opacity-75">{{ g.items.length }} 条</span>
+              <span class="ml-auto text-[11px] font-normal opacity-80">优先处理</span>
             </div>
-            <div v-if="it.project" class="mt-0.5 text-gray-500">{{ it.project }}</div>
-            <div v-if="it.detail" class="mt-0.5 text-gray-400">{{ it.detail }}</div>
+            <template v-if="!g.done || ledgerShowDone">
+              <div
+                v-for="it in g.items"
+                :key="it.id"
+                class="ledger-item mb-1.5 rounded-r-md border border-l-4 px-2 py-1.5 text-xs dark:border-gray-700"
+                :class="it.done ? 'ledger-item--done border-l-emerald-500 bg-emerald-50/60 dark:bg-emerald-900/10' : 'ledger-item--open border-l-rose-500 bg-rose-50/55 dark:bg-rose-900/10'"
+              >
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="ledger-item-status rounded px-1 text-[10px] font-semibold" :class="it.done ? 'is-done' : 'is-open'">
+                    <span aria-hidden="true">{{ it.done ? '✓' : '●' }}</span>
+                    {{ it.status || (it.done ? '已解决' : '未解决') }}
+                  </span>
+                  <span class="font-medium">{{ it.title }}</span>
+                  <span v-if="it.category" class="rounded bg-violet-50 px-1 text-[10px] text-violet-600">
+                    {{ it.category }}
+                  </span>
+                  <span v-if="it.priority" class="text-[10px] text-gray-400">紧 {{ it.priority }}</span>
+                  <template v-if="canEditLedger(it)">
+                    <el-button class="ml-auto" link size="small" @click="openLedger(selected.date, it)">改</el-button>
+                    <el-button link size="small" type="danger" @click="removeLedger(it)">删</el-button>
+                  </template>
+                  <span v-else class="ml-auto text-[10px] text-gray-400" title="只有创建人或管理员可以修改这条台账">只读</span>
+                </div>
+                <div v-if="it.project" class="mt-0.5 text-gray-500">{{ it.project }}</div>
+                <div v-if="it.detail" class="mt-0.5 text-gray-400">{{ it.detail }}</div>
+              </div>
+            </template>
           </div>
           <div v-if="!((selected as any).ledgers || []).length" class="py-2 text-center text-xs text-gray-400">
             这天没有台账事项
@@ -1141,3 +1268,165 @@ onMounted(async () => {
     </el-dialog>
   </div>
 </template>
+
+<style scoped>
+/* 台账状态用红色=未解决、绿色=已解决，和日历中的蓝/紫/橙工时与休息标签区分开来。 */
+.ledger-board {
+  padding: 5px 10px !important;
+  gap: 4px 10px !important;
+  border-color: var(--el-border-color-lighter);
+}
+.ledger-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  border-radius: 7px;
+  padding: 3px 9px;
+  color: var(--el-text-color-regular);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color .15s ease, color .15s ease, box-shadow .15s ease;
+}
+.ledger-filter:hover { background: rgba(100, 116, 139, .1); }
+.ledger-filter:focus-visible { outline: 2px solid #fb7185; outline-offset: 1px; }
+.ledger-filter.is-active.is-neutral {
+  background: var(--el-bg-color);
+  color: var(--el-text-color-primary);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, .14);
+}
+.ledger-filter.is-active.is-open { background: #e11d48; color: #fff; }
+.ledger-filter.is-open-idle { color: #be123c; }
+.ledger-filter.is-open-idle:hover { background: #ffe4e6; }
+.ledger-filter.is-active.is-done { background: #059669; color: #fff; }
+.ledger-filter.is-done-idle { color: #047857; }
+.ledger-filter.is-done-idle:hover { background: #d1fae5; }
+.ledger-dot { font-size: 8px; line-height: 1; }
+.ledger-progress {
+  display: inline-block;
+  width: 88px;
+  height: 6px;
+  border-radius: 999px;
+  background: #d1fae5;
+  overflow: hidden;
+}
+.ledger-progress i { display: block; height: 100%; border-radius: 999px; background: #10b981; transition: width .2s ease; }
+.ledger-board-hint { margin-left: auto; white-space: nowrap; }
+
+.ledger-cell-status { line-height: 1; }
+.ledger-cell-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 14px;
+  white-space: nowrap;
+}
+.ledger-cell-pill.is-open { background: #fff1f2; border-color: #fecdd3; color: #be123c; }
+.ledger-cell-pill.is-done { background: #ecfdf5; border-color: #a7f3d0; color: #047857; }
+.ledger-open-preview {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: #fff1f2;
+  color: #be123c;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+}
+.ledger-open-preview:hover { background: #ffe4e6; }
+.ledger-open-mark { flex-shrink: 0; font-size: 7px; }
+
+.ledger-drawer-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.ledger-drawer-count.is-open { background: #fff1f2; border-color: #fecdd3; color: #be123c; }
+.ledger-drawer-count.is-done { background: #ecfdf5; border-color: #a7f3d0; color: #047857; }
+.ledger-group { margin-bottom: 10px; }
+.ledger-group-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 6px;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 17px;
+  text-align: left;
+}
+.ledger-group-head.is-open { background: #fff1f2; border-color: #fecdd3; color: #be123c; }
+.ledger-group-head.is-done { background: #ecfdf5; border-color: #a7f3d0; color: #047857; cursor: pointer; }
+.ledger-group-head.is-done:hover { filter: brightness(.98); }
+.ledger-group-head.is-done:focus-visible { outline: 2px solid #34d399; outline-offset: 1px; }
+.ledger-item--open { box-shadow: 0 1px 2px rgba(225, 29, 72, .06); }
+.ledger-item--done { opacity: .92; }
+.ledger-item-status.is-open { background: #ffe4e6; color: #be123c; }
+.ledger-item-status.is-done { background: #d1fae5; color: #047857; }
+
+:global(html.dark) .ledger-filter.is-active.is-open { background: #be123c; color: #fff; }
+:global(html.dark) .ledger-filter.is-active.is-done { background: #047857; color: #fff; }
+:global(html.dark) .ledger-filter.is-open-idle { color: #fda4af; }
+:global(html.dark) .ledger-filter.is-done-idle { color: #6ee7b7; }
+:global(html.dark) .ledger-filter.is-open-idle:hover { background: rgba(190, 18, 60, .25); }
+:global(html.dark) .ledger-filter.is-done-idle:hover { background: rgba(5, 150, 105, .25); }
+:global(html.dark) .ledger-progress { background: rgba(16, 185, 129, .24); }
+:global(html.dark) .ledger-cell-pill.is-open,
+:global(html.dark) .ledger-open-preview,
+:global(html.dark) .ledger-drawer-count.is-open,
+:global(html.dark) .ledger-group-head.is-open { background: rgba(190, 18, 60, .24); border-color: rgba(251, 113, 133, .32); color: #fda4af; }
+:global(html.dark) .ledger-cell-pill.is-done,
+:global(html.dark) .ledger-drawer-count.is-done,
+:global(html.dark) .ledger-group-head.is-done { background: rgba(5, 150, 105, .22); border-color: rgba(52, 211, 153, .3); color: #6ee7b7; }
+:global(html.dark) .ledger-item-status.is-open { background: rgba(225, 29, 72, .3); color: #fecdd3; }
+:global(html.dark) .ledger-item-status.is-done { background: rgba(5, 150, 105, .3); color: #a7f3d0; }
+
+@media (max-width: 900px) {
+  .ledger-board-hint { display: none; }
+}
+@media (max-width: 760px) {
+  .ledger-board { padding: 4px 7px !important; gap: 3px 6px !important; }
+  .ledger-filter { padding: 2px 6px; font-size: 10px; line-height: 15px; }
+  .ledger-progress { width: 48px; }
+  .ledger-cell-pill { padding: 0 4px; font-size: 9.5px; line-height: 13px; }
+  .ledger-open-preview { padding: 0 3px; font-size: 9.5px; line-height: 14px; }
+}
+
+/* The calendar owns the available viewport height so the page itself never scrolls.
+   When the viewport is too short to fit all six weeks, let the calendar scroll
+   inside its own pane and grow the rows to keep every ledger badge readable. */
+.calendar-page {
+  height: calc(100dvh - 88px);
+  min-height: 0;
+  overflow: hidden;
+}
+@media (max-height: 850px) {
+  .calendar-page { overflow-y: auto; }
+  .calendar-grid-wrap { flex: 0 0 auto; }
+  .calendar-grid-wrap > div {
+    height: auto;
+    grid-template-rows: repeat(6, minmax(104px, auto));
+  }
+}
+</style>
