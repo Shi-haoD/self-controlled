@@ -25,6 +25,7 @@ from app.models.ai import (
 )
 from app.models.user import User
 from app.services import ai_agent, ai_octop_catalog, ai_provider_catalog
+from app.services import ai_octop_sync
 from app.services import ai_skill_bindings
 from app.services import ai_overview
 from app.services import ai_scheduler
@@ -33,6 +34,13 @@ from app.services import ai_tool_catalog
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
+
+def _notify_octop_sync() -> None:
+    """Best-effort debounced mirror after a Self-side skill/package mutation."""
+    try:
+        ai_octop_sync.schedule_octop_sync()
+    except Exception:  # noqa: BLE001 - a mirror failure must not undo a successful local save
+        pass
 
 
 @router.get("/overview", summary="AI 运行总览（真实状态、迁移进度与能力边界）")
@@ -450,6 +458,7 @@ def create_skill(
         db.rollback()
         return fail_response(message="技能 code 已存在", code=4000)
     db.refresh(skill)
+    _notify_octop_sync()
     return success_response(data=_skill_dict(skill, current_user, db), message="创建成功")
 
 
@@ -499,6 +508,7 @@ def update_skill(
     ))
     db.commit()
     db.refresh(skill)
+    _notify_octop_sync()
     return success_response(data=_skill_dict(skill, current_user, db), message="保存成功")
 
 
@@ -519,6 +529,7 @@ def delete_skill(
     db.query(AiSkillVersion).filter(AiSkillVersion.skill_id == skill.id).delete(synchronize_session=False)
     db.delete(skill)
     db.commit()
+    _notify_octop_sync()
     return success_response(data={"id": skill_id}, message="已删除")
 
 
@@ -584,6 +595,7 @@ def create_skill_package(
         enabled=_flag(payload.get("enabled"), True), skill_ids=skill_ids,
         actor=current_user,
     )
+    _notify_octop_sync()
     return success_response(
         data=ai_skill_bindings.package_public(db, package, current_user), message="创建成功"
     )
@@ -614,6 +626,7 @@ def update_skill_package(
     package = ai_skill_bindings.update_package(
         db, package, fields=fields, skill_ids=skill_ids, actor_id=current_user.id
     )
+    _notify_octop_sync()
     return success_response(
         data=ai_skill_bindings.package_public(db, package, current_user), message="保存成功"
     )
@@ -631,6 +644,7 @@ def delete_skill_package(
     if package is None:
         return fail_response(message="技能包不存在", code=4004)
     ai_skill_bindings.delete_package(db, package, current_user.id)
+    _notify_octop_sync()
     return success_response(data={"id": package_id}, message="已删除")
 
 

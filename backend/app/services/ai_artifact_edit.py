@@ -252,7 +252,18 @@ def _atomic_replace_file(path: str, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_path, path)
+        # On Windows a concurrent reader (download/preview/indexer) can briefly hold a
+        # destination handle without delete sharing. Retry a few times so a valid edit
+        # is not reported as failed because of that transient lock.
+        attempts = 8 if os.name == "nt" else 1
+        for attempt in range(attempts):
+            try:
+                os.replace(temp_path, path)
+                break
+            except PermissionError:
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     except Exception:
         try:
             os.unlink(temp_path)

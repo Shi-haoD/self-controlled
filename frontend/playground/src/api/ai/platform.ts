@@ -822,11 +822,59 @@ export interface AiToolTrialResult {
   citations: unknown[];
 }
 
+/** Self → Octop：技能/技能包镜像与 MCP 连接修复（管理员）。 */
+export interface AiOctopSyncLink {
+  id: number;
+  kind: string;
+  localKey: string;
+  remoteId?: null | string;
+  remoteName?: null | string;
+  localHash?: null | string;
+  status: string;
+  error?: null | string;
+  lastSyncedAt?: null | string;
+  details?: Record<string, unknown>;
+}
+
+export interface AiOctopSyncStatus {
+  configured: boolean;
+  autoSync: boolean;
+  status: string;
+  message: string;
+  lastAttemptAt?: null | string;
+  lastSuccessAt?: null | string;
+  summary: Record<string, any>;
+  connectorVerification: Record<string, any>;
+  token: {
+    exists: boolean;
+    hint?: string;
+    enabled?: boolean;
+    scopes?: string[];
+    createdAt?: null | string;
+    lastUsedAt?: null | string;
+    revoked?: boolean;
+  };
+  links: AiOctopSyncLink[];
+  local: {
+    totalSkills: number;
+    sharedEnabledSkills: number;
+    enabledPackages: number;
+    experts: number;
+    enabledExperts: number;
+    desiredPackages: number;
+  };
+  pending: number;
+  pendingItems: string[];
+}
+
 export const aiPlatformApi = {
   getOverview: () => requestClient.get<AiOverview>('/ai/overview'),
   getToolCatalog: () => requestClient.get<AiToolCatalog>('/ai/tool-catalog'),
   trialTool: (payload: { args: Record<string, unknown>; name: string }) =>
     requestClient.post<AiToolTrialResult>('/ai/tool-catalog/trial', payload),
+  getOctopSync: () => requestClient.get<AiOctopSyncStatus>('/ai/octop-sync'),
+  runOctopSync: () =>
+    requestClient.post<AiOctopSyncStatus>('/ai/octop-sync/run', {}, { timeout: 180_000 }),
   // 可用工具
   getAgentTools: () => requestClient.get<AiAgentTool[]>('/ai/agent/tools'),
 

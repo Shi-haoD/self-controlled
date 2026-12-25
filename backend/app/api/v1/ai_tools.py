@@ -1391,7 +1391,14 @@ def _mcp_auth(db: Session, request: Request) -> Optional[User]:
     try:
         return get_current_user(request, db)
     except HTTPException:
-        return None
+        # Octop 的机器连接只接受专用、可轮换、仅有 mcp.read 作用域的令牌。
+        # 它不能通过 get_current_user / 普通 JWT 认证，且仍走下面同一套只读工具过滤。
+        auth = str(request.headers.get("authorization") or "")
+        if not auth.lower().startswith("bearer "):
+            return None
+        from app.services.ai_octop_sync import authenticate_mcp_token
+
+        return authenticate_mcp_token(db, auth.split(" ", 1)[1].strip())
 
 
 @router.post("/ai-tools/mcp", summary="MCP 服务端（streamable HTTP / JSON-RPC 2.0）")

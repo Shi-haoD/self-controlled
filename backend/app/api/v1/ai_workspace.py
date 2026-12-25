@@ -117,6 +117,11 @@ def put_expert_skills(
         )
     except ValueError as exc:
         return fail_response(message=str(exc), code=4000)
+    try:
+        from app.services.ai_octop_sync import schedule_octop_sync
+        schedule_octop_sync()
+    except Exception:  # noqa: BLE001 - mirroring must never undo a successful binding save
+        pass
     return success_response(data={
         "expertId": expert.id,
         "skillBinding": plan,
