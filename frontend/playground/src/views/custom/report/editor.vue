@@ -7,12 +7,14 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 
 import { useRoute, useRouter } from 'vue-router';
 
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 
 import { requestClient } from '#/api/request';
 import { screenApi } from '#/api/screen';
 
 import { buildPivot, fmtNum } from '../screen/pivot-util';
+import ScreenAiAssistant from '../screen/screen-ai-assistant.vue';
+import ScreenVersionDrawer from '../screen/screen-version-drawer.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -66,6 +68,8 @@ function onKeydown(e: KeyboardEvent) {
 
 const loading = ref(false);
 const saving = ref(false);
+/** 服务端快照版本；旧数据没有版本快照时是 0（首次保存会补建 v1，再生成 v2）。 */
+const currentVersion = ref(0);
 const name = ref('未命名报表');
 
 const conns = ref<any[]>([]);
@@ -659,14 +663,39 @@ async function save() {
     };
     if (isNew.value) {
       const r: any = await screenApi.create(payload);
+      currentVersion.value = Number(r?.version ?? 1) || 1;
       ElMessage.success('已创建');
       router.replace(`/custom/report/edit/${r.id}`);
     } else {
-      await screenApi.update(id.value, payload);
+      // 与通用编辑器、AI 应用共用服务端版本 CAS；冲突返回 4009。
+      const r: any = await screenApi.update(id.value, {
+        ...payload,
+        expectedVersion: currentVersion.value,
+      });
+      currentVersion.value = Number(r?.version ?? currentVersion.value + 1);
       ElMessage.success('已保存');
     }
   } catch (e: any) {
-    ElMessage.error(e?.response?.data?.message || e?.message || '保存失败');
+    const code = Number(e?.response?.data?.code ?? e?.code ?? 0);
+    const message = e?.response?.data?.message || e?.message || '保存失败';
+    if (code === 4009) {
+      try {
+        await ElMessageBox.confirm(
+          `${message}。是否载入最新版本？当前未保存的修改将被覆盖。`,
+          '保存冲突',
+          {
+            type: 'warning',
+            confirmButtonText: '载入最新版本',
+            cancelButtonText: '继续编辑',
+          },
+        );
+        await load();
+      } catch {
+        // 继续编辑：保留输入内容。
+      }
+    } else {
+      ElMessage.error(message);
+    }
   } finally {
     saving.value = false;
   }
@@ -677,6 +706,7 @@ async function load() {
   try {
     if (!isNew.value) {
       const r: any = await screenApi.detail(id.value);
+      currentVersion.value = Number(r.version ?? 0) || 0;
       name.value = r.name;
       variant.value = r.spec?.variant || 'pivot';
       pageFilters.value = r.spec?.filters || [];
@@ -761,6 +791,23 @@ onBeforeUnmount(() => {
       </el-select>
       <el-button size="small" :loading="running" @click="run">取数</el-button>
       <div class="ml-auto flex gap-1.5">
+        <template v-if="!isNew">
+          <ScreenAiAssistant
+            :screen-id="id"
+            :version="currentVersion"
+            kind="report"
+            single-widget-only
+            :expected-widget-type="variant"
+            @changed="load"
+            @reload="load"
+          />
+          <ScreenVersionDrawer
+            :screen-id="id"
+            :version="currentVersion"
+            @reload="load"
+            @restored="load"
+          />
+        </template>
         <el-button size="small" @click="openMount">发布到菜单</el-button>
         <el-button size="small" type="primary" :loading="saving" @click="save">保存</el-button>
       </div>

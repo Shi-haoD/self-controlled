@@ -10,6 +10,9 @@ import { MdPreview } from 'md-editor-v3';
 import 'md-editor-v3/lib/style.css';
 
 import type { AiChatPreview } from '#/api/ai/prompt';
+import { promptApiErrorMessage } from '#/api/ai/prompt';
+import { normalizeReportViewPrefs, viewPreferenceApi } from '#/api/ai/viewPreference';
+import type { ReportViewPreferencesState } from '#/api/ai/viewPreference';
 import PromptPreviewDialog from '#/components/ai-prompt-preview/PromptPreviewDialog.vue';
 import { isPreviewExpired, previewSecondsLeft } from '#/components/ai-prompt-preview/prompt-preview';
 import ModelPicker from '#/components/model-picker/index.vue';
@@ -23,6 +26,7 @@ import ReportWorkflowTimeline from './ReportWorkflowTimeline.vue';
 import RunTrace from '../../ai/agent/RunTrace.vue';
 import { aiPlatformApi } from '#/api/ai/platform';
 import type { AiRunDetail, AiRunTrace } from '#/api/ai/platform';
+import ReportViewAssistant from './ReportViewAssistant.vue';
 
 const apiBase =
   (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
@@ -602,6 +606,52 @@ const rightTab = ref<'result' | 'steps' | 'history'>('steps');
 /** 右栏当前展示的是「报告」还是「企微周报」 */
 const activeMode = ref<'report' | 'wecom'>('report');
 const weeklyDoc = ref<any>(null);
+
+/* ---------------- 阅读页 AI 展示偏好 ---------------- */
+const reportViewState = ref<ReportViewPreferencesState | null>(null);
+const reportViewLoading = ref(false);
+const reportViewError = ref('');
+const reportViewAssistantOpen = ref(false);
+let reportViewLoadSeq = 0;
+const reportViewPrefs = computed(() => normalizeReportViewPrefs(reportViewState.value?.prefs ?? null));
+const reportReaderClasses = computed(() => {
+  const p = reportViewPrefs.value;
+  return [
+    `is-width-${p.paperWidth}`,
+    `is-density-${p.density}`,
+    `is-theme-${p.theme}`,
+    { 'is-toc-hidden': !p.tocVisible || reportHeadings.value.length === 0 },
+  ];
+});
+const reportReaderStyle = computed<Record<string, string>>(() => ({
+  '--rva-font-size': `${reportViewPrefs.value.fontSize}px`,
+  '--rva-line-height': String(reportViewPrefs.value.lineHeight),
+}));
+async function loadReportViewPreferences() {
+  const seq = ++reportViewLoadSeq;
+  reportViewLoading.value = true;
+  reportViewError.value = '';
+  try {
+    const next = await viewPreferenceApi.getState();
+    if (seq !== reportViewLoadSeq) return;
+    reportViewState.value = next;
+  } catch (error) {
+    if (seq !== reportViewLoadSeq) return;
+    reportViewError.value = promptApiErrorMessage(error, '加载展示偏好失败，请重试');
+  } finally {
+    if (seq === reportViewLoadSeq) reportViewLoading.value = false;
+  }
+}
+function applyReportViewState(next: ReportViewPreferencesState) {
+  reportViewState.value = next;
+  reportViewError.value = '';
+}
+onMounted(() => {
+  void loadReportViewPreferences();
+});
+onBeforeUnmount(() => {
+  reportViewLoadSeq += 1;
+});
 
 // ---- 历史记录 ----
 const histList = ref<any[]>([]);
@@ -2189,6 +2239,16 @@ onMounted(async () => {
             <button type="button" class="report-edit-btn" @click="editMode = !editMode">
               {{ editMode ? '完成编辑' : '编辑内容' }}
             </button>
+            <button
+              type="button"
+              class="report-edit-btn report-ai-view-btn"
+              :disabled="editMode"
+              :title="editMode ? '完成编辑后可调整阅读样式' : '用对话调整字号、行距、页面宽度等展示偏好，不会修改报告正文'"
+              aria-haspopup="dialog"
+              @click="reportViewAssistantOpen = true"
+            >
+              <span aria-hidden="true">✦</span> AI 调整页面
+            </button>
             <span v-if="!editMode" class="report-toolbar-hint">可直接编辑 Markdown，改完自动生效</span>
             <span v-else class="report-toolbar-hint is-editing">编辑中 · 标题用 ##，改完点「完成编辑」回到排版预览</span>
             <span v-if="!editMode" class="report-toolbar-count">{{ reportWordCount }} 字<span v-if="reportHeadings.length"> · {{ reportHeadings.length }} 个章节</span></span>
@@ -2217,8 +2277,8 @@ onMounted(async () => {
           </div>
 
           <!-- 阅读预览：纸张排版 + 章节目录 + 元信息 -->
-          <div v-else class="report-reader">
-            <aside v-if="reportHeadings.length" class="report-toc" aria-label="报告目录">
+          <div v-else class="report-reader" :class="reportReaderClasses" :style="reportReaderStyle">
+            <aside v-if="reportHeadings.length && reportViewPrefs.tocVisible" class="report-toc" aria-label="报告目录">
               <div class="report-toc-label">目录</div>
               <nav class="report-toc-list">
                 <button
@@ -2370,6 +2430,15 @@ onMounted(async () => {
         </button>
       </div>
     </div>
+
+  <ReportViewAssistant
+    v-model="reportViewAssistantOpen"
+    :state="reportViewState"
+    :loading="reportViewLoading"
+    :load-error="reportViewError"
+    @saved="applyReportViewState"
+    @retry-load="loadReportViewPreferences"
+  />
 
   <PromptPreviewDialog
     :model-value="pptPreviewDialogOpen"
@@ -2606,8 +2675,10 @@ onMounted(async () => {
   line-height: 1.75;
 }
 .report-reader {
+  --rva-paper-inline: 30px;
+  --rva-toc-col: 184px;
   display: grid;
-  grid-template-columns: 184px minmax(0, 1fr);
+  grid-template-columns: var(--rva-toc-col) minmax(0, 1fr);
   gap: 20px;
   align-items: start;
 }
@@ -2679,7 +2750,7 @@ onMounted(async () => {
   box-shadow: 0 1px 2px rgb(16 24 40 / 4%), 0 16px 36px -28px rgb(16 24 40 / 35%);
 }
 .report-paper-head {
-  padding: 24px 30px 18px;
+  padding: 24px var(--rva-paper-inline) 18px;
   border-bottom: 1px solid var(--el-border-color-lighter, #eef0f4);
   background: linear-gradient(135deg, var(--el-color-primary-light-9, #f8faff) 0%, var(--el-bg-color, #fff) 62%);
 }
@@ -2736,40 +2807,48 @@ onMounted(async () => {
   content: '';
 }
 .report-paper-body {
-  padding: 8px 30px 22px;
+  padding: 8px var(--rva-paper-inline) 22px;
 }
 .report-paper-body .prose-doc {
   max-width: none;
-  font-size: 14px;
+  font-size: var(--rva-font-size, 15px);
+  line-height: var(--rva-line-height, 1.85);
+}
+/* md-editor-v3 的内层预览容器自带 16px 字号；不覆盖会把正文的字号偏好挡住。 */
+.report-paper-body .prose-doc :deep(.md-editor-preview) {
+  font-size: var(--rva-font-size, 15px);
+  line-height: var(--rva-line-height, 1.85);
 }
 .report-paper-body .prose-doc :deep(h2) {
   margin: 28px 0 10px;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--el-border-color-lighter, #eef0f4);
   color: var(--el-text-color-primary, #111827);
-  font-size: 17px;
+  font-size: calc(var(--rva-font-size, 15px) + 2px);
   font-weight: 650;
+  line-height: 1.35;
   scroll-margin-top: 20px;
 }
 .report-paper-body .prose-doc :deep(h3) {
   margin: 18px 0 6px;
   color: var(--el-text-color-primary, #1f2937);
-  font-size: 14.5px;
+  font-size: calc(var(--rva-font-size, 15px) + 0.5px);
   font-weight: 600;
+  line-height: 1.45;
   scroll-margin-top: 20px;
 }
 .report-paper-body .prose-doc :deep(p) {
   margin: 10px 0;
   color: var(--el-text-color-regular, #374151);
-  line-height: 1.95;
+  line-height: var(--rva-line-height, 1.85);
 }
 .report-paper-body .prose-doc :deep(li) {
   margin: 5px 0;
   color: var(--el-text-color-regular, #374151);
-  line-height: 1.85;
+  line-height: var(--rva-line-height, 1.85);
 }
 .report-paper-body .prose-doc :deep(table) {
-  font-size: 12.5px;
+  font-size: calc(var(--rva-font-size, 15px) - 1.5px);
 }
 .report-paper-body .prose-doc :deep(th) {
   background: var(--el-fill-color-light, #f7f8fa);
@@ -2782,12 +2861,232 @@ onMounted(async () => {
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 4px 16px;
-  padding: 12px 30px;
+  padding: 12px var(--rva-paper-inline);
   border-top: 1px solid var(--el-border-color-lighter, #eef0f4);
   background: var(--el-fill-color-lighter, #fafbfc);
   color: var(--el-text-color-secondary, #9ca3af);
   font-size: 11px;
 }
+/* ---------------- AI 调整页面：阅读展示偏好 ---------------- */
+.report-ai-view-btn {
+  border-color: var(--el-color-primary-light-7, #c6e2ff);
+  background: var(--el-color-primary-light-9, #ecf5ff);
+  color: var(--el-color-primary, #409eff);
+  font-weight: 500;
+}
+.report-ai-view-btn:hover:not(:disabled) {
+  border-color: var(--el-color-primary, #409eff);
+  background: var(--el-color-primary-light-9, #ecf5ff);
+  color: var(--el-color-primary, #409eff);
+}
+.report-ai-view-btn:focus-visible {
+  outline: 2px solid var(--el-color-primary-light-5, #a0cfff);
+  outline-offset: 1px;
+}
+.report-ai-view-btn:disabled {
+  border-color: var(--el-border-color-lighter, #e5e7eb);
+  background: transparent;
+  color: var(--el-text-color-secondary, #9ca3af);
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.report-reader.is-width-wide {
+  --rva-paper-inline: 24px;
+  --rva-toc-col: 152px;
+}
+.report-reader.is-toc-hidden {
+  grid-template-columns: minmax(0, 1fr);
+}
+/* 紧凑密度：压缩留白，不变动正文字号 */
+.report-reader.is-density-compact .report-paper-head {
+  padding-top: 16px;
+  padding-bottom: 12px;
+}
+.report-reader.is-density-compact .report-paper-title {
+  margin-top: 6px;
+  margin-bottom: 8px;
+}
+.report-reader.is-density-compact .report-paper-body {
+  padding-top: 4px;
+  padding-bottom: 14px;
+}
+.report-reader.is-density-compact .report-paper-body .prose-doc :deep(h2) {
+  margin-top: 20px;
+  margin-bottom: 8px;
+}
+.report-reader.is-density-compact .report-paper-body .prose-doc :deep(h3) {
+  margin-top: 12px;
+  margin-bottom: 4px;
+}
+.report-reader.is-density-compact .report-paper-body .prose-doc :deep(p) {
+  margin-top: 6px;
+  margin-bottom: 6px;
+}
+.report-reader.is-density-compact .report-paper-body .prose-doc :deep(li) {
+  margin-top: 2px;
+  margin-bottom: 2px;
+}
+.report-reader.is-density-compact .report-paper-body .prose-doc :deep(table th),
+.report-reader.is-density-compact .report-paper-body .prose-doc :deep(table td) {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.report-reader.is-density-compact .report-paper-foot {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.report-paper-body .prose-doc :deep(td),
+.report-paper-body .prose-doc :deep(th) {
+  line-height: var(--rva-line-height, 1.85);
+}
+/* 暖色纸张：长期阅读时的米色纸张和暖棕文字 */
+.report-reader.is-theme-warm {
+  --el-bg-color: #fbf4e4;
+  --el-text-color-primary: #3f2f1f;
+  --el-text-color-regular: #594733;
+  --el-text-color-secondary: #806b53;
+  --el-border-color: #d7c3a2;
+  --el-border-color-lighter: #e7d7ba;
+  --el-fill-color-light: #f2e5cb;
+  --el-fill-color-lighter: #f9f0df;
+  --el-color-primary: #9a5c23;
+  --el-color-primary-light-5: #c79a68;
+  --el-color-primary-light-7: #e3c9a6;
+  --el-color-primary-light-9: #f6e8cf;
+}
+.report-reader.is-theme-warm .report-paper {
+  border-color: #e3d1b4;
+  background: #fbf4e4;
+  box-shadow: 0 1px 2px rgb(92 64 24 / 5%), 0 16px 36px -28px rgb(92 64 24 / 35%);
+}
+.report-reader.is-theme-warm .report-paper-head {
+  border-bottom-color: #e7d5b7;
+  background: linear-gradient(135deg, #f6e5c8 0%, #fbf4e4 70%);
+}
+.report-reader.is-theme-warm .report-paper-chip.is-fresh {
+  background: #edf2d9;
+  color: #55672d;
+}
+.report-reader.is-theme-warm .report-paper-body .prose-doc {
+  color: #4e3c29;
+}
+.report-reader.is-theme-warm .report-paper-body .prose-doc :deep(strong) {
+  color: #3f2d1b;
+}
+.report-reader.is-theme-warm .report-paper-body .prose-doc :deep(a) {
+  color: #8a4f1d;
+}
+.report-reader.is-theme-warm .report-paper-body .prose-doc :deep(blockquote) {
+  border-left-color: #bd8d55;
+  background: #f3e4ca;
+  color: #6b5338;
+}
+.report-reader.is-theme-warm .report-paper-body .prose-doc :deep(hr) {
+  border-color: #e1cfb0;
+}
+.report-reader.is-theme-warm .report-paper-body .prose-doc :deep(pre) {
+  border: 1px solid #e3d0ad;
+  background: #f1e3ca;
+  color: #4b3823;
+}
+.report-reader.is-theme-warm .report-paper-body .prose-doc :deep(code) {
+  border-radius: 4px;
+  background: #f1e2c8;
+  color: #7a4a22;
+}
+.report-reader.is-theme-warm .report-paper-body .prose-doc :deep(pre code) {
+  background: transparent;
+  color: inherit;
+}
+.report-reader.is-theme-warm .report-paper-body .prose-doc :deep(th),
+.report-reader.is-theme-warm .report-paper-body .prose-doc :deep(td) {
+  border-color: #e3d1b4;
+}
+.report-reader.is-theme-warm .report-paper-body .prose-doc :deep(th) {
+  background: #f1e2c8;
+  color: #4a3723;
+}
+.report-reader.is-theme-warm .report-paper-body .prose-doc :deep(tr:nth-child(2n)) {
+  background: #f7ecd7;
+}
+.report-reader.is-theme-warm .report-paper-body .prose-doc :deep(mark) {
+  background: #ecd9a8;
+  color: #4a3723;
+}
+/* 黑白打印：去掉彩色底纹和阴影，保留清晰的黑白层次 */
+.report-reader.is-theme-print {
+  --el-bg-color: #ffffff;
+  --el-text-color-primary: #111111;
+  --el-text-color-regular: #222222;
+  --el-text-color-secondary: #555555;
+  --el-border-color: #9ca3af;
+  --el-border-color-lighter: #d1d5db;
+  --el-fill-color-light: #f3f3f3;
+  --el-fill-color-lighter: #fafafa;
+  --el-color-primary: #222222;
+  --el-color-primary-light-5: #777777;
+  --el-color-primary-light-7: #aaaaaa;
+  --el-color-primary-light-9: #f3f3f3;
+}
+.report-reader.is-theme-print .report-paper {
+  border-color: #bdbdbd;
+  background: #ffffff;
+  box-shadow: none;
+}
+.report-reader.is-theme-print .report-paper-head {
+  border-bottom-color: #bdbdbd;
+  background: #ffffff;
+}
+.report-reader.is-theme-print .report-paper-chip,
+.report-reader.is-theme-print .report-paper-chip.is-fresh {
+  border: 1px solid #bdbdbd;
+  background: #f3f3f3;
+  color: #333333;
+}
+.report-reader.is-theme-print .report-paper-body .prose-doc {
+  color: #111111;
+}
+.report-reader.is-theme-print .report-paper-body .prose-doc :deep(a) {
+  color: #111111;
+  text-decoration: underline;
+}
+.report-reader.is-theme-print .report-paper-body .prose-doc :deep(blockquote) {
+  border-left-color: #9ca3af;
+  background: #f5f5f5;
+  color: #333333;
+}
+.report-reader.is-theme-print .report-paper-body .prose-doc :deep(hr) {
+  border-color: #bdbdbd;
+}
+.report-reader.is-theme-print .report-paper-body .prose-doc :deep(pre) {
+  border: 1px solid #bdbdbd;
+  background: #f5f5f5;
+  color: #111111;
+}
+.report-reader.is-theme-print .report-paper-body .prose-doc :deep(code) {
+  background: #eeeeee;
+  color: #111111;
+}
+.report-reader.is-theme-print .report-paper-body .prose-doc :deep(pre code) {
+  background: transparent;
+  color: inherit;
+}
+.report-reader.is-theme-print .report-paper-body .prose-doc :deep(th),
+.report-reader.is-theme-print .report-paper-body .prose-doc :deep(td) {
+  border-color: #bdbdbd;
+}
+.report-reader.is-theme-print .report-paper-body .prose-doc :deep(th) {
+  background: #ececec;
+  color: #111111;
+}
+.report-reader.is-theme-print .report-paper-body .prose-doc :deep(tr:nth-child(2n)) {
+  background: #f5f5f5;
+}
+.report-reader.is-theme-print .report-paper-body .prose-doc :deep(mark) {
+  background: #e5e5e5;
+  color: #111111;
+}
+
 @media (max-width: 1250px) {
   .report-reader {
     grid-template-columns: minmax(0, 1fr);

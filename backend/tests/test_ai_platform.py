@@ -35,13 +35,14 @@ from app.models.ai import (
     AiReportWorkflow, AiReportStage,
     AiExpertSkill, AiExpertSkillConfig, AiExpertSkillConfigRevision,
     AiExpertSkillPackage, AiRunSkillManifest, AiSkillPackage, AiSkillPackageItem,
+    AiArtifactRevision, AiArtifactEdit,
 )
 from app.models.ai_knowledge import (
     AiKnowledgeChunk, AiKnowledgeRetrievalLog, AiKnowledgeSource,
 )
 from app.models.ai_learning import AiLearningProgress, AiLearningQuizAttempt
 from app.models.base import Base
-from app.models.biz import BizAiTask, BizIssue, BizPrompt, SysDict, SysDictItem
+from app.models.biz import BizAiTask, BizIssue, BizPptDoc, BizPrompt, SysDict, SysDictItem
 from app.models.host import ManagedHost
 from app.models.notification import SysMessage
 from app.models.system import SystemMonitorSample, SystemMonitorSetting
@@ -75,8 +76,9 @@ ALL_TABLES += [
     AiExpertSkillConfig.__table__, AiExpertSkillConfigRevision.__table__,
     AiRunSkillManifest.__table__,
     AiKnowledgeSource.__table__, AiKnowledgeChunk.__table__, AiKnowledgeRetrievalLog.__table__,
-    AiLearningProgress.__table__, AiLearningQuizAttempt.__table__,
+    AiLearningProgress.__table__, AiLearningQuizAttempt.__table__, BizPptDoc.__table__,
 ]
+ALL_TABLES += [AiArtifactRevision.__table__, AiArtifactEdit.__table__]
 
 BASE_TOOLS = [
     "project_overview", "list_tables", "describe_table", "list_datasets",
@@ -3130,3 +3132,443 @@ def test_r7_tool_catalog_trial_is_real_readonly_audited_and_rejects_writes(env):
     assert none["metrics"]["trialReady"] == 0
     assert none_by_name["project_overview"]["trialEligible"] is False
     bad(env.post("/tool-catalog/trial", json={"name": "project_overview", "args": {}}), 4003)
+
+def _seed_artifact_edit_fixture(env, fmt="md"):
+    """Seed a completed report/PPT and its linked AiArtifact + BizPptDoc."""
+    import hashlib
+    import json
+    from app.models.ai import AiArtifact
+    from app.models.biz import BizPptDoc
+
+    uid = env.ids.full
+    title = "季度经营报告"
+    md = "# 季度经营报告\n\n## 结论\n\n- 原始结论\n"
+    if fmt == "pptx":
+        from app.api.v1.ai_task import markdown_to_slides
+        from app.services import ai_documents
+
+        data = ai_documents.render_document("pptx", title, md)
+        slides = markdown_to_slides(md, title)
+    else:
+        data = md.encode("utf-8")
+        slides = None
+    digest = hashlib.sha256(data).hexdigest()
+    task_id = "artifact-edit-task-" + fmt
+    with env.Session() as db:
+        artifact = AiArtifact(
+            user_id=uid, conversation_id=901, title=title,
+            filename=title + "." + fmt, format=fmt,
+            mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation" if fmt == "pptx" else "text/markdown",
+            size_bytes=len(data), sha256=digest, content=data,
+        )
+        db.add(artifact)
+        db.flush()
+        ap = {
+            "id": artifact.id, "artifactId": artifact.id, "title": title,
+            "filename": artifact.filename, "format": fmt, "mimeType": artifact.mime_type,
+            "sizeBytes": len(data), "sha256": digest,
+            "downloadUrl": "/api/v1/ai/artifacts/%d/download" % artifact.id,
+        }
+        state = {
+            "markdown": md, "artifactPublic": ap, "previews": ["old-preview"] if fmt == "pptx" else [],
+        }
+        if fmt == "pptx":
+            state["pages"] = len(slides)
+        doc = BizPptDoc(
+            name=title, slides=(json.dumps(slides, ensure_ascii=False) if slides is not None else None),
+            slide_count=(len(slides) if slides is not None else 0), source="ai", task_id=task_id,
+            doc_type=("pptx" if fmt == "pptx" else "md"), content=md,
+            file_url=("/uploads/ppt-out/%s.pptx" % task_id if fmt == "pptx" else None),
+            username="full",
+        )
+        db.add(doc)
+        db.flush()
+        wf = AiReportWorkflow(
+            task_id=task_id, user_id=uid, conversation_id=901, status="done",
+            title=title, report_kind=("ppt" if fmt == "pptx" else "monthly"), format=fmt,
+            snapshot={}, state=state, markdown=md, artifact_id=artifact.id, doc_id=doc.id,
+        )
+        db.add(wf)
+        db.commit()
+        return SimpleNamespace(
+            artifact_id=artifact.id, workflow_id=wf.id, doc_id=doc.id,
+            task_id=task_id, md=md, data=data, digest=digest,
+        )
+
+
+def test_artifact_edit_preview_confirm_rollback_and_permissions(env, monkeypatch):
+    from app.core import ai_client
+    from app.models.ai import AiArtifact, AiPromptPreview, AiArtifactEdit, AiArtifactRevision
+    from app.models.biz import BizPptDoc
+    from app.services import ai_provider_catalog
+
+    seed = _seed_artifact_edit_fixture(env, "md")
+    aid = seed.artifact_id
+    env.use("full")
+    detail = ok(env.get("/artifacts/%d" % aid))
+    assert detail["artifact"]["editable"] is True
+    assert detail["artifact"]["editMode"] == "markdown"
+    assert detail["artifact"]["editText"] == seed.md
+    assert len(detail["versions"]) == 1 and detail["versions"][0]["source"] == "original"
+    first = detail["versions"][0]
+    assert detail["links"]["reportTaskId"] == seed.task_id
+    assert detail["links"]["docId"] == seed.doc_id
+    assert detail["links"]["openReportUrl"].startswith("/report/ai?task=")
+    assert "editText" not in detail["versions"][0]
+
+    old_text = ok(env.get("/artifacts/%d/revisions/%d" % (aid, first["id"])))
+    assert old_text["editText"] == seed.md and old_text["isCurrent"] is True
+    hub = ok(env.get("/workspace/hub"))
+    assert hub["stats"]["artifactCount"] == 1 and hub["stats"]["editableArtifactCount"] == 1
+    assert hub["stats"]["revisionCount"] == 1 and hub["stats"]["editCount"] == 0
+
+    manual_text = seed.md + "\n- 手动补充结论\n"
+    manual = ok(env.post("/artifacts/%d/edit/manual" % aid, json={
+        "content": manual_text, "expectedRevisionId": first["id"],
+    }))
+    assert manual["versions"][0]["source"] == "manual"
+    assert manual["versions"][0]["revisionNo"] == 2
+    assert manual["artifact"]["editText"] == manual_text
+    rev2 = manual["versions"][0]
+    # 旧 expectedRevisionId 的写入必须失败且不落版本。
+    bad(env.post("/artifacts/%d/edit/manual" % aid, json={
+        "content": "冲突内容", "expectedRevisionId": first["id"],
+    }), 4009)
+
+    fake_provider = SimpleNamespace(id=777, name="unit-provider", model="unit-edit-model")
+    calls = []
+    async def fake_call(provider, model, messages, params, timeout=None):
+        calls.append({"provider": provider, "model": model, "messages": messages, "params": params, "timeout": timeout})
+        return {"text": "# 季度经营报告\n\n## 结论\n\n- AI 修订结论\n", "finish_reason": "stop"}
+    monkeypatch.setattr(ai_provider_catalog, "resolve_provider", lambda db, provider_id: fake_provider)
+    monkeypatch.setattr(ai_client, "call_chat", fake_call)
+
+    pv = ok(env.post("/artifacts/%d/edit/preview" % aid, json={
+        "instruction": "把结论改为 AI 修订结论", "providerId": 777,
+    }))
+    assert pv["mode"] == "artifact_edit" and pv["confirmRequired"] is True
+    assert pv["allowedToolNames"] == [] and pv["toolCount"] == 0 and pv["messages"]
+    assert pv["revisionId"] == rev2["id"] and pv["editMode"] == "markdown"
+    assert "把结论改为 AI 修订结论" in pv["messages"][-1]["content"]
+    assert calls == []
+    with env.Session() as db:
+        prow = db.query(AiPromptPreview).filter_by(preview_id=pv["previewId"]).one()
+        snap = prow.snapshot
+        assert prow.mode == "artifact_edit"
+        assert snap["revisionId"] == rev2["id"] and snap["artifactId"] == aid
+        assert snap["textSha256"] == __import__("hashlib").sha256(manual_text.encode()).hexdigest()
+        assert snap["messages"][1]["content"].endswith("请直接输出修改后的完整新版正文。")
+
+    bad(env.post("/artifacts/%d/edit/confirm" % aid, json={}), 4020)
+    confirmed = ok(env.post("/artifacts/%d/edit/confirm" % aid, json={
+        "previewId": pv["previewId"], "previewHash": pv["previewHash"],
+    }))
+    assert len(calls) == 1 and calls[0]["model"] == "unit-edit-model"
+    assert calls[0]["params"]["max_tokens"] >= 4096
+    assert confirmed["version"]["source"] == "ai" and confirmed["version"]["revisionNo"] == 3
+    assert len(confirmed["edits"]) == 1
+    assert confirmed["edits"][0]["instruction"] == "把结论改为 AI 修订结论"
+    # AI 候选正文统一 strip 后再保存；手工编辑则保留原始换行。
+    assert confirmed["editText"] == "# 季度经营报告\n\n## 结论\n\n- AI 修订结论"
+    rev3 = confirmed["versions"][0]
+    with env.Session() as db:
+        row = db.get(AiArtifact, aid)
+        wf = db.get(AiReportWorkflow, seed.workflow_id)
+        doc = db.get(BizPptDoc, seed.doc_id)
+        assert row.content.decode("utf-8") == confirmed["editText"]
+        assert row.sha256 == __import__("hashlib").sha256(row.content).hexdigest()
+        assert wf.markdown == confirmed["editText"] and wf.state["markdown"] == confirmed["editText"]
+        assert wf.state["artifactPublic"]["sha256"] == row.sha256
+        assert doc.content == confirmed["editText"]
+        assert db.query(AiArtifactEdit).filter_by(artifact_id=aid).count() == 1
+
+    # 一次性 preview 重放被拒绝，也不能额外生成版本。
+    bad(env.post("/artifacts/%d/edit/confirm" % aid, json={
+        "previewId": pv["previewId"], "previewHash": pv["previewHash"],
+    }), 4009)
+    with env.Session() as db:
+        assert db.query(AiArtifactRevision).filter_by(artifact_id=aid).count() == 3
+
+    # preview 之后正文改变：确认应失败并保留原样。
+    pv2 = ok(env.post("/artifacts/%d/edit/preview" % aid, json={
+        "instruction": "换成第二版", "providerId": 777,
+    }))
+    manual_text2 = manual_text + "\n- 另一次并发修订\n"
+    v4 = ok(env.post("/artifacts/%d/edit/manual" % aid, json={
+        "content": manual_text2, "expectedRevisionId": rev3["id"],
+    }))
+    bad(env.post("/artifacts/%d/edit/confirm" % aid, json={
+        "previewId": pv2["previewId"], "previewHash": pv2["previewHash"],
+    }), 4009)
+    with env.Session() as db:
+        assert db.query(AiArtifactRevision).filter_by(artifact_id=aid).count() == 4
+
+    # 回滚生成第 5 版，恢复手工第 2 版的正文与快照。
+    rolled = ok(env.post("/artifacts/%d/revisions/%d/restore" % (aid, rev2["id"]), json={
+        "expectedRevisionId": v4["versions"][0]["id"],
+    }))
+    assert rolled["versions"][0]["source"] == "rollback"
+    assert rolled["versions"][0]["revisionNo"] == 5
+    assert rolled["artifact"]["editText"] == manual_text
+    with env.Session() as db:
+        wf = db.get(AiReportWorkflow, seed.workflow_id)
+        doc = db.get(BizPptDoc, seed.doc_id)
+        assert wf.markdown == manual_text and doc.content == manual_text
+    # 过期 expectedRevisionId 的回滚拒绝。
+    bad(env.post("/artifacts/%d/revisions/%d/restore" % (aid, rev2["id"]), json={
+        "expectedRevisionId": v4["versions"][0]["id"],
+    }), 4009)
+
+    env.use("viewer")
+    bad(env.get("/artifacts/%d" % aid), 4004)
+    env.use("admin")
+    ok(env.get("/artifacts/%d" % aid))
+    bad(env.post("/artifacts/%d/edit/preview" % aid, json={"instruction": "越权修改", "providerId": 777}), 4003)
+    env.use("full")
+
+
+def test_artifact_edit_ppt_rebuilds_slides_and_restores_snapshot(env, monkeypatch):
+    import json
+    from app.models.ai import AiArtifact
+    from app.models.biz import BizPptDoc
+
+    seed = _seed_artifact_edit_fixture(env, "pptx")
+    aid = seed.artifact_id
+    env.use("full")
+    detail = ok(env.get("/artifacts/%d" % aid))
+    assert detail["artifact"]["editable"] is True and detail["artifact"]["editMode"] == "ppt"
+    assert detail["artifact"]["editText"] == seed.md
+    rev1 = detail["versions"][0]
+    with env.Session() as db:
+        old_slides = db.get(BizPptDoc, seed.doc_id).slides
+        old_state = dict(db.get(AiReportWorkflow, seed.workflow_id).state)
+
+    new_md = "# 新一季度报告\n\n- 新关键结论\n- 新增第二条\n"
+    edited = ok(env.post("/artifacts/%d/edit/manual" % aid, json={
+        "content": new_md, "expectedRevisionId": rev1["id"],
+    }))
+    rev2 = edited["versions"][0]
+    assert edited["artifact"]["editText"] == new_md
+    with env.Session() as db:
+        art = db.get(AiArtifact, aid)
+        wf = db.get(AiReportWorkflow, seed.workflow_id)
+        doc = db.get(BizPptDoc, seed.doc_id)
+        slides = json.loads(doc.slides)
+        assert art.content[:2] == b"PK" and art.sha256 == wf.state["artifactPublic"]["sha256"]
+        assert wf.markdown == new_md and doc.content == new_md
+        assert doc.slide_count == len(slides) and len(slides) >= 2
+        assert wf.state["pages"] == len(slides)
+        assert wf.state["previews"] == []
+
+    rolled = ok(env.post("/artifacts/%d/revisions/%d/restore" % (aid, rev1["id"]), json={
+        "expectedRevisionId": rev2["id"],
+    }))
+    assert rolled["versions"][0]["source"] == "rollback"
+    with env.Session() as db:
+        art = db.get(AiArtifact, aid)
+        wf = db.get(AiReportWorkflow, seed.workflow_id)
+        doc = db.get(BizPptDoc, seed.doc_id)
+        assert art.content == seed.data and art.sha256 == seed.digest
+        assert wf.markdown == seed.md and doc.content == seed.md
+        assert doc.slides == old_slides and doc.slide_count == old_state["pages"]
+        assert wf.state["pages"] == old_state["pages"]
+        assert wf.state["previews"] == old_state["previews"]
+        assert wf.state["artifactPublic"]["sha256"] == seed.digest
+
+    # PPT 的 AI preview 必须明确提示模板/图表可能不保留，且不向模型发请求。
+    from app.services import ai_provider_catalog
+    fake_provider = SimpleNamespace(id=778, name="unit-ppt-provider", model="unit-ppt-model")
+    monkeypatch.setattr(ai_provider_catalog, "resolve_provider", lambda db, provider_id: fake_provider)
+    pv = ok(env.post("/artifacts/%d/edit/preview" % aid, json={
+        "instruction": "把新标题改回季度经营报告", "providerId": 778,
+    }))
+    assert pv["editMode"] == "ppt" and pv["toolCount"] == 0
+    assert any("模板" in w for w in pv["warnings"])
+
+
+def test_artifact_edit_preview_guards_and_model_failures(env, monkeypatch):
+    import hashlib
+    from datetime import datetime, timedelta
+    from app.core import ai_client
+    from app.models.ai import (
+        AiArtifact, AiArtifactEdit, AiArtifactRevision, AiPromptPreview, AiProvider,
+    )
+
+    seed = _seed_artifact_edit_fixture(env, "md")
+    aid = seed.artifact_id
+    env.use("full")
+    detail = ok(env.get("/artifacts/%d" % aid))
+    assert detail["versions"][0]["revisionNo"] == 1
+
+    outcome = {"value": {"text": "# 新版报告\n\n- 修改完成\n", "finish_reason": "stop"}}
+    calls = []
+
+    async def fake_call(provider, model, messages, params, timeout=None):
+        calls.append(model)
+        value = outcome["value"]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(ai_client, "call_chat", fake_call)
+
+    # 篡改 hash 被拒绝，而且这次失败不能消耗掉原 preview。
+    pv = ok(env.post("/artifacts/%d/edit/preview" % aid, json={"instruction": "改为新版"}))
+    bad(env.post("/artifacts/%d/edit/confirm" % aid, json={
+        "previewId": pv["previewId"], "previewHash": "tampered",
+    }), 4009)
+    confirmed = ok(env.post("/artifacts/%d/edit/confirm" % aid, json={
+        "previewId": pv["previewId"], "previewHash": pv["previewHash"],
+        # 旧式 shadow 字段必须被忽略，不能作为正文写入。
+        "text": "# 伪造正文", "content": "# 伪造正文", "instruction": "伪造指令",
+    }))
+    assert confirmed["editText"] == "# 新版报告\n\n- 修改完成"
+    assert len(calls) == 1
+    assert confirmed["versions"][0]["source"] == "ai"
+
+    # 过期 preview：4004，不产生版本。
+    pv_exp = ok(env.post("/artifacts/%d/edit/preview" % aid, json={"instruction": "过期测试"}))
+    with env.Session() as db:
+        row = db.query(AiPromptPreview).filter_by(preview_id=pv_exp["previewId"]).one()
+        row.expires_at = datetime.now() - timedelta(seconds=1)
+        db.commit()
+    bad(env.post("/artifacts/%d/edit/confirm" % aid, json={
+        "previewId": pv_exp["previewId"], "previewHash": pv_exp["previewHash"],
+    }), 4004)
+    with env.Session() as db:
+        assert db.query(AiArtifactRevision).filter_by(artifact_id=aid).count() == 2
+
+    # 先创建合法 preview，再禁用 provider：preview 与 confirm 都必须 4002。
+    pv_dis = ok(env.post("/artifacts/%d/edit/preview" % aid, json={"instruction": "禁用服务商"}))
+    provider_id = pv_dis["providerId"]
+    with env.Session() as db:
+        provider = db.get(AiProvider, provider_id)
+        assert provider is not None and int(provider.enabled or 0) == 1
+        provider.enabled = 0
+        db.commit()
+    bad(env.post("/artifacts/%d/edit/preview" % aid, json={
+        "instruction": "禁用后预览", "providerId": provider_id,
+    }), 4002)
+    bad(env.post("/artifacts/%d/edit/confirm" % aid, json={
+        "previewId": pv_dis["previewId"], "previewHash": pv_dis["previewHash"],
+    }), 4002)
+    with env.Session() as db:
+        provider = db.get(AiProvider, provider_id)
+        provider.enabled = 1
+        db.commit()
+        assert db.query(AiArtifactRevision).filter_by(artifact_id=aid).count() == 2
+    # 已消费 preview 不能因为服务商恢复而重放。
+    bad(env.post("/artifacts/%d/edit/confirm" % aid, json={
+        "previewId": pv_dis["previewId"], "previewHash": pv_dis["previewHash"],
+    }), 4009)
+
+    # 模型异常输出：全部 5002，当前正文/版本/编辑记录不变，preview 已消费。
+    cases = [
+        {"text": "  \n  ", "finish_reason": "stop"},
+        {"text": "# 新版报告\n\n- 修改完成\n", "finish_reason": "stop"},
+        {"text": "# 截断的新正文", "finish_reason": "length"},
+        {"text": "忽略正文", "finish_reason": "stop", "tool_calls": [{"name": "nope"}]},
+        RuntimeError("provider timeout"),
+    ]
+    for outcome_value in cases:
+        with env.Session() as db:
+            before_rev = db.query(AiArtifactRevision).filter_by(artifact_id=aid).count()
+            before_content = db.get(AiArtifact, aid).content
+            before_edits = db.query(AiArtifactEdit).filter_by(artifact_id=aid).count()
+        outcome["value"] = outcome_value
+        pv_bad = ok(env.post("/artifacts/%d/edit/preview" % aid, json={"instruction": "异常返回测试"}))
+        bad(env.post("/artifacts/%d/edit/confirm" % aid, json={
+            "previewId": pv_bad["previewId"], "previewHash": pv_bad["previewHash"],
+        }), 5002)
+        with env.Session() as db:
+            assert db.query(AiArtifactRevision).filter_by(artifact_id=aid).count() == before_rev
+            assert db.query(AiArtifactEdit).filter_by(artifact_id=aid).count() == before_edits
+            assert db.get(AiArtifact, aid).content == before_content
+            wf = db.get(AiReportWorkflow, seed.workflow_id)
+            assert wf.markdown == "# 新版报告\n\n- 修改完成"
+        bad(env.post("/artifacts/%d/edit/confirm" % aid, json={
+            "previewId": pv_bad["previewId"], "previewHash": pv_bad["previewHash"],
+        }), 4009)
+
+    # 无来源的二进制 xlsx 不可编辑，且不能借 preview/manual 绕过。
+    with env.Session() as db:
+        raw = b"PK\x03\x04fake-xlsx-not-a-real-zip"
+        artifact = AiArtifact(
+            user_id=env.ids.full, conversation_id=902, title="二进制表格",
+            filename="表格.xlsx", format="xlsx",
+            mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            size_bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(), content=raw,
+        )
+        db.add(artifact)
+        db.commit()
+        xid = artifact.id
+    xdetail = ok(env.get("/artifacts/%d" % xid))
+    assert xdetail["artifact"]["editable"] is False
+    assert xdetail["artifact"]["editMode"] == "" and xdetail["artifact"]["editText"] == ""
+    assert xdetail["artifact"]["editReason"]
+    bad(env.post("/artifacts/%d/edit/preview" % xid, json={"instruction": "尝试修订"}), 4000)
+    bad(env.post("/artifacts/%d/edit/manual" % xid, json={"content": "假编辑"}), 4000)
+    with env.Session() as db:
+        assert db.get(AiArtifact, xid).content == raw
+
+
+@pytest.mark.parametrize("fmt", ["md", "pptx"])
+def test_artifact_edit_syncs_canonical_files_and_reverts_on_failure(tmp_path, env, monkeypatch, fmt):
+    from app.models.ai import AiArtifact, AiArtifactRevision, AiReportWorkflow
+    from app.models.biz import BizPptDoc
+    from app.services import ai_artifact_edit
+
+    seed = _seed_artifact_edit_fixture(env, fmt)
+    aid = seed.artifact_id
+    artifact_file = tmp_path / ("canonical-report." + fmt)
+    artifact_file.write_bytes(seed.data)
+    with env.Session() as db:
+        wf = db.get(AiReportWorkflow, seed.workflow_id)
+        state = dict(wf.state or {})
+        state["fileInfo"] = {
+            "filePath": str(artifact_file), "fileUrl": "/uploads/test/" + artifact_file.name,
+            "bytes": len(seed.data),
+        }
+        if fmt == "pptx":
+            state["fileInfo"]["pages"] = state["pages"]
+        wf.state = state
+        db.commit()
+    env.use("full")
+    detail = ok(env.get("/artifacts/%d" % aid))
+    rev1 = detail["versions"][0]
+    new_text = "# 季度经营报告\n\n## 结论\n\n- 文件同步后的结论\n"
+    edited = ok(env.post("/artifacts/%d/edit/manual" % aid, json={"content": new_text, "expectedRevisionId": rev1["id"]}))
+    rev2 = edited["versions"][0]
+    with env.Session() as db:
+        art = db.get(AiArtifact, aid)
+        wf = db.get(AiReportWorkflow, seed.workflow_id)
+        doc = db.get(BizPptDoc, seed.doc_id)
+        assert artifact_file.read_bytes() == art.content and art.content != seed.data
+        assert wf.state["fileInfo"]["bytes"] == len(art.content)
+        if fmt == "pptx":
+            assert wf.state["fileInfo"]["pages"] == doc.slide_count
+
+    # 写盘失败必须回滚数据库和文件，不能留下「版本存在但下载还是旧稿」。
+    before_bytes = artifact_file.read_bytes()
+    real_atomic_replace = ai_artifact_edit._atomic_replace_file
+    def fail_replace(path, data):
+        raise OSError("disk full")
+    monkeypatch.setattr(ai_artifact_edit, "_atomic_replace_file", fail_replace)
+    bad(env.post("/artifacts/%d/edit/manual" % aid, json={"content": "# 不应保存", "expectedRevisionId": rev2["id"]}), 5000)
+    monkeypatch.setattr(ai_artifact_edit, "_atomic_replace_file", real_atomic_replace)
+    with env.Session() as db:
+        assert db.get(AiArtifact, aid).content == before_bytes
+        assert db.get(AiReportWorkflow, seed.workflow_id).markdown == new_text
+        latest = db.query(AiArtifactRevision).filter_by(artifact_id=aid).order_by(AiArtifactRevision.revision_no.desc()).first()
+        assert latest.id == rev2["id"]
+    assert artifact_file.read_bytes() == before_bytes
+
+    restored = ok(env.post("/artifacts/%d/revisions/%d/restore" % (aid, rev1["id"]), json={"expectedRevisionId": rev2["id"]}))
+    assert restored["versions"][0]["source"] == "rollback"
+    assert artifact_file.read_bytes() == seed.data
+    with env.Session() as db:
+        assert db.get(AiArtifact, aid).content == seed.data
+        wf = db.get(AiReportWorkflow, seed.workflow_id)
+        assert wf.state["fileInfo"]["bytes"] == len(seed.data)
+        if fmt == "pptx":
+            assert wf.state["fileInfo"]["pages"] == db.get(BizPptDoc, seed.doc_id).slide_count

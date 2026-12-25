@@ -35,24 +35,7 @@ const pageFilters = ref<any[]>([]);
 const filterValues = reactive<Record<string, string>>({});
 // 画布上的「筛选器」组件（大屏用）：param -> 当前值
 const paramValues = reactive<Record<string, string>>({});
-const filterWidgets = computed(() => widgets.value.filter((w) => w.type === 'filter' && !w.hidden));
 const filterOptions = reactive<Record<string, string[]>>({});
-
-async function loadFilterOptions() {
-  await Promise.all(
-    filterWidgets.value.map(async (w) => {
-      const key = w.id;
-      if (!w.filterOptionsSql || w.filterControl === 'input') return;
-      try {
-        const r: any = await screenApi.runSql({ conn_id: w.conn_id, sql: w.filterOptionsSql, limit: 500 });
-        const rows = r?.rows || [];
-        filterOptions[key] = rows.map((row: any[]) => String(row[0] ?? '')).filter(Boolean);
-      } catch {
-        filterOptions[key] = [];
-      }
-    }),
-  );
-}
 
 /** 收集所有筛选器当前值，用于替换 SQL 里的 {{param}} */
 function currentParams(): Record<string, string> {
@@ -125,6 +108,14 @@ async function reloadData() {
     const map = data?.widgets || {};
     applyWidgetFilters(map);
     Object.assign(dataMap, map);
+    // 候选项由后端按已保存的 filterOptionsSql 生成；查看者不再直接执行任意 SQL。
+    const options = data?.filterOptions || {};
+    Object.keys(filterOptions).forEach((key) => {
+      if (!(key in options)) delete filterOptions[key];
+    });
+    Object.entries(options).forEach(([key, values]) => {
+      filterOptions[key] = Array.isArray(values) ? values.map((v: any) => String(v)) : [];
+    });
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.message || e?.message || '刷新失败');
   }
@@ -224,7 +215,6 @@ async function load() {
         });
       pageFilters.value.forEach((f) => (filterValues[f.field] = ''));
     }
-    await loadFilterOptions();
     await reloadData();
     await nextTick();
     setTimeout(fit, 80);

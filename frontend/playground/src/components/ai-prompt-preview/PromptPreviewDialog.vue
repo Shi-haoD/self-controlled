@@ -58,8 +58,11 @@ const modeLabel = computed(() => {
   if (mode === 'chat') return '普通对话';
   if (mode === 'report') return '报告生成';
   if (mode === 'ppt') return 'PPT 生成';
+  if (mode === 'screen_ai') return '自定义页面 AI 调整';
   if (mode === 'plan_advice') return '年度计划建议';
   if (mode === 'plan_generate') return '年度计划草案生成';
+  if (mode === 'artifact_edit') return '作品 AI 调整';
+  if (mode === 'ui_edit') return '页面展示偏好调整';
   return mode || '—';
 });
 

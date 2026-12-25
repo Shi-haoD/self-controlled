@@ -9,12 +9,14 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'v
 
 import { useRoute, useRouter } from 'vue-router';
 
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 
 import { requestClient } from '#/api/request';
 import { screenApi } from '#/api/screen';
 
 import WidgetRenderer from './widget-renderer.vue';
+import ScreenAiAssistant from './screen-ai-assistant.vue';
+import ScreenVersionDrawer from './screen-version-drawer.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -24,6 +26,8 @@ const isNew = computed(() => !id.value);
 
 const loading = ref(false);
 const saving = ref(false);
+/** 服务端快照版本；旧数据没有版本快照时是 0（首次保存会补建 v1，再生成 v2）。 */
+const currentVersion = ref(0);
 const title = ref('');
 const kind = ref<'screen' | 'report'>((route.query.kind as any) || 'screen');
 const canvasW = ref(1920);
@@ -846,14 +850,40 @@ async function save() {
     };
     if (isNew.value) {
       const r: any = await screenApi.create(payload);
+      currentVersion.value = Number(r?.version ?? 1) || 1;
+      mountedMenuId.value = r?.menu_id ?? null;
       ElMessage.success('已创建');
       router.replace(`/custom/screen/edit/${r.id}`);
     } else {
-      await screenApi.update(id.value, payload);
+      // 和 AI 应用、回滚共用同一个服务端版本 CAS：如果别人先保存了，返回 4009。
+      const r: any = await screenApi.update(id.value, {
+        ...payload,
+        expectedVersion: currentVersion.value,
+      });
+      currentVersion.value = Number(r?.version ?? currentVersion.value + 1);
       ElMessage.success('已保存');
     }
   } catch (e: any) {
-    ElMessage.error(e?.response?.data?.message || e?.message || '保存失败');
+    const code = Number(e?.response?.data?.code ?? e?.code ?? 0);
+    const message = e?.response?.data?.message || e?.message || '保存失败';
+    if (code === 4009) {
+      try {
+        await ElMessageBox.confirm(
+          `${message}。是否载入最新版本？当前未保存的修改将被覆盖。`,
+          '保存冲突',
+          {
+            type: 'warning',
+            confirmButtonText: '载入最新版本',
+            cancelButtonText: '继续编辑',
+          },
+        );
+        await load();
+      } catch {
+        // 用户选择继续编辑：保留画布，保存时会再次进行版本校验。
+      }
+    } else {
+      ElMessage.error(message);
+    }
   } finally {
     saving.value = false;
   }
@@ -902,6 +932,7 @@ async function load() {
   try {
     if (!isNew.value) {
       const r: any = await screenApi.detail(id.value);
+      currentVersion.value = Number(r.version ?? 0) || 0;
       title.value = r.name;
       kind.value = r.kind || 'screen';
       canvasW.value = r.width || 1920;
@@ -1182,6 +1213,21 @@ onBeforeUnmount(() => {
             </el-dropdown-menu>
           </template>
         </el-dropdown>
+        <template v-if="!isNew">
+          <ScreenAiAssistant
+            :screen-id="id"
+            :version="currentVersion"
+            :kind="kind"
+            @changed="load"
+            @reload="load"
+          />
+          <ScreenVersionDrawer
+            :screen-id="id"
+            :version="currentVersion"
+            @reload="load"
+            @restored="load"
+          />
+        </template>
         <el-button size="small" @click="runAll">刷新数据</el-button>
         <el-button size="small" @click="openPreview">预览</el-button>
         <el-button size="small" @click="mountOpen = true">挂到菜单</el-button>
@@ -1568,7 +1614,9 @@ onBeforeUnmount(() => {
                     />
                   </el-form-item>
                   <div class="mb-2 text-[11px] text-gray-400">
-                    其它组件的 SQL 里写 <code v-text="'{{' + (selected.filterParam || 'param') + '}}'"></code>，运行时会替换成筛选值。
+                    其它组件的 SQL 里写 <code v-text="'{{' + (selected.filterParam || 'param') + '}}'"></code>。
+                    文本值请放在单引号内（如 <code v-text="'\'' + '{{' + (selected.filterParam || 'param') + '}}' + '\''"></code>）；
+                    单引号外仅支持数字，避免 SQL 注入。
                   </div>
                 </template>
 

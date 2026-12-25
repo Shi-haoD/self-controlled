@@ -24,6 +24,7 @@ from sqlalchemy import (
     String,
     Text,
 )
+from sqlalchemy import UniqueConstraint
 
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -472,3 +473,62 @@ class BizSiteContent(Base):
     content = Column(Text, comment="Markdown 正文")
     source = Column(String(64), comment="来源：ai / github / manual")
     update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class BizScreenRevision(Base):
+    """自定义大屏/报表版本快照：每次成功写入追加一条，不覆盖历史。"""
+
+    __tablename__ = "biz_screen_revision"
+    __table_args__ = (
+        UniqueConstraint("screen_id", "version", name="uq_biz_screen_revision_version"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    screen_id = Column(Integer, nullable=False, index=True)
+    version = Column(Integer, nullable=False, index=True)
+    name = Column(String(100), comment="名称快照")
+    kind = Column(String(20), default="screen")
+    conn_id = Column(Integer)
+    spec = Column(JSONB, comment="spec 完整快照")
+    width = Column(Integer, default=1920)
+    height = Column(Integer, default=1080)
+    status = Column(SmallInteger, default=1)
+    sort_order = Column(Integer, default=0)
+    remark = Column(Text)
+    source = Column(String(20), default="manual", comment="manual / ai / rollback")
+    summary = Column(String(500), comment="本次修改说明")
+    created_by = Column(Integer, index=True, comment="操作人；历史基线为空")
+    create_time = Column(DateTime, default=datetime.now)
+
+
+class AiScreenDraft(Base):
+    """AI 生成、尚未应用的大屏/报表草案。绝不直接修改 biz_screen。"""
+
+    __tablename__ = "ai_screen_draft"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    draft_id = Column(String(32), nullable=False, unique=True, index=True)
+    screen_id = Column(Integer, nullable=False, index=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    base_version = Column(Integer, nullable=False, default=0)
+    instruction = Column(Text, comment="用户调整要求原文")
+    summary = Column(Text, comment="模型给出的修改摘要")
+    provider_id = Column(Integer)
+    provider_name = Column(String(100))
+    model = Column(String(100))
+    preview_id = Column(String(64))
+    preview_hash = Column(String(64))
+    base_spec_hash = Column(String(64))
+    candidate_spec = Column(JSONB)
+    candidate_name = Column(String(100))
+    candidate_remark = Column(Text)
+    diff = Column(JSONB, comment="组件级 diff")
+    meta_diff = Column(JSONB, comment="页面名称/备注 diff")
+    validation = Column(JSONB)
+    preview_data = Column(JSONB, comment="候选配置试跑数据")
+    status = Column(String(16), default="draft", index=True, comment="draft/applied/discarded")
+    applied_version = Column(Integer)
+    applied_by = Column(Integer)
+    applied_time = Column(DateTime)
+    expires_at = Column(DateTime, index=True)
+    create_time = Column(DateTime, default=datetime.now)

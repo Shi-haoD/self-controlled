@@ -13,7 +13,7 @@ from app.core.deps import get_current_user, get_db
 from app.core.perms import is_superuser, require_perm
 from app.models.ai import AiArtifact, AiExpert
 from app.models.user import User
-from app.services import ai_documents, ai_experts, ai_skill_bindings, ai_workspace_files
+from app.services import ai_artifact_edit, ai_documents, ai_experts, ai_skill_bindings, ai_workspace_files
 from app.utils.response import fail_response, success_response
 
 router = APIRouter()
@@ -151,7 +151,7 @@ def list_artifacts(
         .all()
     )
     return success_response(
-        data={"items": [ai_documents.artifact_dict(a) for a in rows], "total": total}
+        data={"items": ai_artifact_edit.artifact_list_summaries(db, rows), "total": total}
     )
 
 
@@ -184,4 +184,99 @@ def download_artifact(
         content=artifact.content,
         media_type=artifact.mime_type,
         headers=headers,
+    )
+
+
+def _artifact_edit_result(callable_):
+    """Convert service-level edit errors into the project's normal response envelope."""
+    try:
+        return success_response(data=callable_())
+    except ai_artifact_edit.ArtifactEditError as exc:
+        return fail_response(message=exc.message, code=exc.code)
+
+
+@router.get("/workspace/hub", summary="AI 工作区总览：产物、版本、私有文件与容量",
+            dependencies=[Depends(require_perm("ai.chat.view"))])
+def get_workspace_hub(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return _artifact_edit_result(lambda: ai_artifact_edit.get_hub(db, current_user))
+
+
+@router.get("/artifacts/{artifact_id}", summary="AI 产物详情、版本历史与续改入口",
+            dependencies=[Depends(require_perm("ai.chat.view"))])
+def get_artifact_detail(
+    artifact_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return _artifact_edit_result(lambda: ai_artifact_edit.get_detail(db, current_user, artifact_id))
+
+
+@router.get("/artifacts/{artifact_id}/revisions/{revision_id}",
+            summary="读取产物某个历史版本的正文快照",
+            dependencies=[Depends(require_perm("ai.chat.view"))])
+def get_artifact_revision(
+    artifact_id: int,
+    revision_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return _artifact_edit_result(
+        lambda: ai_artifact_edit.get_revision(db, current_user, artifact_id, revision_id)
+    )
+
+
+@router.post("/artifacts/{artifact_id}/edit/preview", summary="预览 AI 改稿的完整提示词（不调用模型）",
+             dependencies=[Depends(require_perm("ai.chat.view"))])
+def preview_artifact_edit(
+    artifact_id: int,
+    payload: Any = Body(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return _artifact_edit_result(
+        lambda: ai_artifact_edit.create_edit_preview(db, current_user, artifact_id, payload)
+    )
+
+
+@router.post("/artifacts/{artifact_id}/edit/confirm", summary="确认后调用 AI 生成并保存新版本",
+             dependencies=[Depends(require_perm("ai.chat.view"))])
+async def confirm_artifact_edit(
+    artifact_id: int,
+    payload: Any = Body(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        data = await ai_artifact_edit.confirm_edit(db, current_user, artifact_id, payload)
+        return success_response(data=data, message="AI 修改已保存为新版本")
+    except ai_artifact_edit.ArtifactEditError as exc:
+        return fail_response(message=exc.message, code=exc.code)
+
+
+@router.post("/artifacts/{artifact_id}/edit/manual", summary="手动修改产物正文并保存新版本")
+def manual_artifact_edit(
+    artifact_id: int,
+    payload: Any = Body(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    return _artifact_edit_result(
+        lambda: ai_artifact_edit.apply_manual_edit(db, current_user, artifact_id, payload)
+    )
+
+
+@router.post("/artifacts/{artifact_id}/revisions/{revision_id}/restore",
+             summary="把历史版本恢复为新的最新版本（保留全部历史）")
+def restore_artifact_revision(
+    artifact_id: int,
+    revision_id: int,
+    payload: Any = Body(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_perm("ai.chat.view")),
+):
+    return _artifact_edit_result(
+        lambda: ai_artifact_edit.restore_revision(db, current_user, artifact_id, revision_id, payload)
     )

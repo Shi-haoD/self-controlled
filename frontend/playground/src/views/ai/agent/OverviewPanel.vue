@@ -85,6 +85,9 @@ function goSettings() {
 function goChat() {
   void router.push('/ai/chat');
 }
+function goWorkspace() {
+  void router.push('/ai/workspace');
+}
 function goReport() {
   void router.push('/report/ai');
 }
@@ -127,6 +130,10 @@ onMounted(() => {
         <button type="button" class="aiov-action is-primary" @click="goChat">
           <strong>开始 AI 对话</strong>
           <span>向专家提问，查看实时过程并确认审批</span>
+        </button>
+        <button type="button" class="aiov-action" @click="goWorkspace">
+          <strong>AI 工作区</strong>
+          <span>查看 AI 产物、版本修订与私有文件</span>
         </button>
         <button type="button" class="aiov-action" @click="goReport">
           <strong>生成工作周报 / 月报</strong>

@@ -20,6 +20,15 @@ const routes: RouteRecordRaw[] = [
         },
       },
       {
+        name: 'AiWorkspace',
+        path: '/ai/workspace',
+        component: () => import('#/views/ai/workspace/index.vue'),
+        meta: {
+          icon: 'lucide:folder-open',
+          title: 'AI 工作区',
+        },
+      },
+      {
         name: 'AiAgentCenter',
         path: '/ai/agent',
         component: () => import('#/views/ai/agent/index.vue'),

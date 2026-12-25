@@ -847,3 +847,51 @@ class AiReportStage(Base):
     update_time = Column(DateTime, default=datetime.now, onupdate=datetime.now)
 
     __table_args__ = (UniqueConstraint("workflow_id", "stage_key", name="uq_ai_report_stage_workflow_key"),)
+
+
+class AiArtifactRevision(Base):
+    """AI 产物的一次可恢复全文快照（只追加，不覆盖历史）。"""
+
+    __tablename__ = "ai_artifact_revision"
+
+    id = Column(Integer, primary_key=True, index=True)
+    artifact_id = Column(
+        Integer, ForeignKey("ai_artifact.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id = Column(Integer, nullable=False, index=True)
+    revision_no = Column(Integer, nullable=False)
+    parent_id = Column(Integer, nullable=True)
+    source = Column(String(16), nullable=False, default="original")
+    format = Column(String(16), nullable=False, default="md")
+    title = Column(String(200), nullable=False, default="")
+    sha256 = Column(String(64), nullable=False)
+    size_bytes = Column(Integer, nullable=False, default=0)
+    content = Column(LargeBinary, nullable=True)
+    snapshot = Column(_AI_JSON, nullable=False, default=dict)
+    summary = Column(String(300), nullable=False, default="")
+    instruction = Column(Text, nullable=True)
+    provider_name = Column(String(100), nullable=True)
+    model = Column(String(100), nullable=True)
+    create_time = Column(DateTime, nullable=False, default=datetime.now, index=True)
+
+    __table_args__ = (
+        UniqueConstraint("artifact_id", "revision_no", name="uq_ai_artifact_revision_no"),
+    )
+
+
+class AiArtifactEdit(Base):
+    """针对已有产物的一轮对话修订记录（用于工作区历史与继续对话）。"""
+
+    __tablename__ = "ai_artifact_edit"
+
+    id = Column(Integer, primary_key=True, index=True)
+    artifact_id = Column(
+        Integer, ForeignKey("ai_artifact.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id = Column(Integer, nullable=False, index=True)
+    instruction = Column(Text, nullable=False, default="")
+    reply = Column(Text, nullable=False, default="")
+    revision_id = Column(Integer, nullable=True, index=True)
+    provider_name = Column(String(100), nullable=True)
+    model = Column(String(100), nullable=True)
+    create_time = Column(DateTime, nullable=False, default=datetime.now, index=True)
