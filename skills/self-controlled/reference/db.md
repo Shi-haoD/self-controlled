@@ -2,7 +2,7 @@
 
 > 自动生成。主键统一 `id`（自增）；时间字段多为 `create_time/update_time`。
 
-共 67 张表。
+共 108 张表。
 
 ## `ai_provider` — AiProvider
 
@@ -42,12 +42,17 @@
 ## `ai_run` — AiRun
 
 - 定义：`backend/app/models/ai.py`
-- 字段：`id`、`conversation_id`、`user_id`、`assistant_message_id`、`mode`、`status`、`model`、`create_time`、`finish_time`、`error`
+- 字段：`id`、`conversation_id`、`user_id`、`assistant_message_id`、`mode`、`status`、`model`、`engine`、`engine_version`、`trace_id`、`create_time`、`finish_time`、`error`
 
 ## `ai_run_step` — AiRunStep
 
 - 定义：`backend/app/models/ai.py`
 - 字段：`id`、`run_id`、`name`、`title`、`args`、`result`、`ok`、`error`、`duration_ms`、`seq`、`create_time`
+
+## `ai_run_event` — AiRunEvent
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`run_id`、`seq`、`event_type`、`phase`、`round_no`、`attempt`、`tool_call_id`、`step_id`、`status`、`title`、`detail`、`duration_ms`、`payload` …（共 17 列）
 
 ## `ai_skill` — AiSkill
 
@@ -58,6 +63,41 @@
 
 - 定义：`backend/app/models/ai.py`
 - 字段：`id`、`skill_id`、`version`、`title`、`description`、`instructions`、`allowed_tools`、`created_by`、`create_time`
+
+## `ai_skill_package` — AiSkillPackage
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`code`、`name`、`description`、`version`、`enabled`、`create_time`、`update_time`
+
+## `ai_skill_package_item` — AiSkillPackageItem
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`package_id`、`skill_id`、`sort_order`、`create_time`
+
+## `ai_expert_skill` — AiExpertSkill
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`expert_id`、`skill_id`、`sort_order`、`create_time`
+
+## `ai_expert_skill_package` — AiExpertSkillPackage
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`expert_id`、`package_id`、`sort_order`、`create_time`
+
+## `ai_expert_skill_config` — AiExpertSkillConfig
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`expert_id`、`version`、`updated_by`、`create_time`、`update_time`
+
+## `ai_expert_skill_config_revision` — AiExpertSkillConfigRevision
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`expert_id`、`version`、`snapshot`、`changed_by`、`create_time`
+
+## `ai_run_skill_manifest` — AiRunSkillManifest
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`run_id`、`conversation_id`、`user_id`、`expert_id`、`expert_code`、`binding_version`、`selection_mode`、`bound_skills`、`bound_packages`、`effective_skills`、`ignored_skills`、`ignored_packages`、`allowed_tools` …（共 15 列）
 
 ## `ai_knowledge_doc` — AiKnowledgeDoc
 
@@ -109,6 +149,11 @@
 - 定义：`backend/app/models/ai.py`
 - 字段：`user_id`、`token`、`kind`、`create_time`、`expires_at`
 
+## `ai_question` — AiQuestion
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`run_id`、`step_id`、`conversation_id`、`user_id`、`questions`、`status`、`answer`、`answered_by`、`answered_at`、`expires_at`、`create_time`、`update_time`
+
 ## `ai_expert` — AiExpert
 
 - 定义：`backend/app/models/ai.py`
@@ -133,6 +178,151 @@
 
 - 定义：`backend/app/models/ai.py`
 - 字段：`id`、`user_id`、`conversation_id`、`run_id`、`artifact_id`、`size_bytes`、`create_time`
+
+## `ai_web_setting` — AiWebSetting
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`enabled`、`updated_by`、`update_time`
+
+## `ai_web_provider` — AiWebProvider
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`code`、`enabled`、`api_key`、`options`、`update_time`
+
+## `ai_memory` — AiMemory
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`user_id`、`title`、`content`、`tags`、`source`、`run_id`、`create_time`、`update_time`
+
+## `ai_delegation` — AiDelegation
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`user_id`、`run_id`、`kind`、`target_expert_code`、`prompt`、`response`、`status`、`error`、`model`、`provider_id`、`duration_ms`、`usage`、`create_time`
+
+## `ai_prompt_revision` — AiPromptRevision
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`key`、`version`、`action`、`content`、`content_hash`、`prev_hash`、`actor_id`、`actor_name`、`create_time`
+
+## `ai_prompt_preference` — AiPromptPreference
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`user_id`、`confirm_chat`、`system_prompt_extra`、`update_time`
+
+## `ai_prompt_preview` — AiPromptPreview
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`preview_id`、`user_id`、`mode`、`preview_hash`、`snapshot`、`expires_at`、`used_at`、`create_time`
+
+## `ai_report_workflow` — AiReportWorkflow
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`task_id`、`user_id`、`conversation_id`、`run_id`、`preview_id`、`status`、`stage_key`、`stage_title`、`attempts`、`lease_token`、`heartbeat_at`、`started_at`、`finished_at` …（共 25 列）
+
+## `ai_report_stage` — AiReportStage
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`workflow_id`、`task_id`、`stage_key`、`stage_name`、`status`、`attempt`、`started_at`、`finished_at`、`duration_ms`、`provider_name`、`model`、`input_summary`、`input_ref` …（共 21 列）
+
+## `ai_artifact_revision` — AiArtifactRevision
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`artifact_id`、`user_id`、`revision_no`、`parent_id`、`source`、`format`、`title`、`sha256`、`size_bytes`、`content`、`snapshot`、`summary`、`instruction` …（共 17 列）
+
+## `ai_artifact_edit` — AiArtifactEdit
+
+- 定义：`backend/app/models/ai.py`
+- 字段：`id`、`artifact_id`、`user_id`、`instruction`、`reply`、`revision_id`、`provider_name`、`model`、`create_time`
+
+## `ai_knowledge_source` — AiKnowledgeSource
+
+- 定义：`backend/app/models/ai_knowledge.py`
+- 字段：`id`、`doc_id`、`owner_id`、`kind`、`format`、`title`、`file_name`、`source_url`、`mime`、`fetched_at`、`parse_status`、`parse_error`、`notice`、`content_hash` …（共 22 列）
+
+## `ai_knowledge_chunk` — AiKnowledgeChunk
+
+- 定义：`backend/app/models/ai_knowledge.py`
+- 字段：`id`、`source_id`、`doc_id`、`chunk_index`、`page`、`line_start`、`line_end`、`heading`、`text`、`char_count`、`token_estimate`、`created_at`
+
+## `ai_knowledge_retrieval_log` — AiKnowledgeRetrievalLog
+
+- 定义：`backend/app/models/ai_knowledge.py`
+- 字段：`id`、`user_id`、`doc_id`、`source_id`、`query`、`hit_count`、`duration_ms`、`created_at`
+
+## `ai_lab_gateway_snapshot` — AiLabGatewaySnapshot
+
+- 定义：`backend/app/models/ai_lab.py`
+- 字段：`id`、`online`、`state`、`reason`、`snapshot_json`、`schema_json`、`last_attempt_at`、`last_online_at`、`updated_at`
+
+## `ai_lab_preset` — AiLabPreset
+
+- 定义：`backend/app/models/ai_lab.py`
+- 字段：`id`、`user_id`、`name`、`description`、`model`、`system_prompt`、`prompt_template`、`params_json`、`created_at`、`updated_at`
+
+## `ai_lab_run` — AiLabRun
+
+- 定义：`backend/app/models/ai_lab.py`
+- 字段：`id`、`user_id`、`mode`、`group_key`、`label`、`preset_id`、`model`、`system_prompt`、`user_prompt`、`params_json`、`request_json`、`status`、`finish_reason`、`answer` …（共 25 列）
+
+## `ai_lab_comparison` — AiLabComparison
+
+- 定义：`backend/app/models/ai_lab.py`
+- 字段：`id`、`user_id`、`group_key`、`name`、`model`、`prompt`、`system_prompt`、`status`、`winner_run_id`、`created_at`、`updated_at`
+
+## `ai_lab_dataset` — AiLabDataset
+
+- 定义：`backend/app/models/ai_lab.py`
+- 字段：`id`、`user_id`、`name`、`description`、`format`、`latest_version`、`created_at`、`updated_at`
+
+## `ai_lab_dataset_version` — AiLabDatasetVersion
+
+- 定义：`backend/app/models/ai_lab.py`
+- 字段：`id`、`dataset_id`、`version`、`status`、`item_count`、`total_chars`、`token_estimate`、`warnings_json`、`stats_json`、`items_json`、`content_hash`、`created_at`
+
+## `ai_lab_training_recipe` — AiLabTrainingRecipe
+
+- 定义：`backend/app/models/ai_lab.py`
+- 字段：`id`、`user_id`、`name`、`base_model`、`method`、`dataset_id`、`dataset_version`、`params_json`、`status`、`notes`、`created_at`、`updated_at`
+
+## `ai_lab_training_job` — AiLabTrainingJob
+
+- 定义：`backend/app/models/ai_lab.py`
+- 字段：`id`、`user_id`、`recipe_id`、`dataset_id`、`dataset_version`、`status`、`attempts`、`blocked_reason`、`error`、`logs_json`、`metrics_json`、`progress_json`、`checkpoint_path`、`checkpoint_sha256` …（共 20 列）
+
+## `ai_lab_adapter` — AiLabAdapter
+
+- 定义：`backend/app/models/ai_lab.py`
+- 字段：`id`、`user_id`、`name`、`training_job_id`、`base_model`、`status`、`checkpoint_path`、`checkpoint_sha256`、`metrics_json`、`is_active`、`created_at`、`published_at`、`rolled_back_at`
+
+## `ai_learning_progress` — AiLearningProgress
+
+- 定义：`backend/app/models/ai_learning.py`
+- 字段：`id`、`user_id`、`lesson_id`、`status`、`note`、`favorite`、`quiz_best`、`quiz_attempts`、`last_viewed_at`、`completed_at`、`created_at`、`updated_at`
+
+## `ai_learning_quiz_attempt` — AiLearningQuizAttempt
+
+- 定义：`backend/app/models/ai_learning.py`
+- 字段：`id`、`user_id`、`lesson_id`、`answers_json`、`result_json`、`score`、`total`、`passed`、`created_at`
+
+## `ai_mcp_integration_token` — AiMcpIntegrationToken
+
+- 定义：`backend/app/models/ai_octop.py`
+- 字段：`id`、`name`、`token_hash`、`token_hint`、`token_cipher`、`user_id`、`scopes`、`enabled`、`last_used_at`、`revoked_at`、`created_by`、`create_time`、`update_time`
+
+## `ai_octop_link` — AiOctopLink
+
+- 定义：`backend/app/models/ai_octop.py`
+- 字段：`id`、`kind`、`local_key`、`remote_id`、`remote_name`、`local_hash`、`status`、`error`、`details`、`last_synced_at`、`create_time`、`update_time`
+
+## `ai_octop_sync_state` — AiOctopSyncState
+
+- 定义：`backend/app/models/ai_octop.py`
+- 字段：`id`、`status`、`message`、`last_attempt_at`、`last_success_at`、`summary`、`connector_verification`、`update_time`
+
+## `ai_view_preference` — AiViewPreference
+
+- 定义：`backend/app/models/ai_view.py`
+- 字段：`id`、`user_id`、`page`、`prefs`、`history`、`update_time`
 
 ## `biz_daily` — BizDaily
 
@@ -244,6 +434,16 @@
 - 定义：`backend/app/models/biz.py`
 - 字段：`id`、`key`、`title`、`content`、`source`、`update_time`
 
+## `biz_screen_revision` — BizScreenRevision
+
+- 定义：`backend/app/models/biz.py`
+- 字段：`id`、`screen_id`、`version`、`name`、`kind`、`conn_id`、`spec`、`width`、`height`、`status`、`sort_order`、`remark`、`source`、`summary` …（共 16 列）
+
+## `ai_screen_draft` — AiScreenDraft
+
+- 定义：`backend/app/models/biz.py`
+- 字段：`id`、`draft_id`、`screen_id`、`user_id`、`base_version`、`instruction`、`summary`、`provider_id`、`provider_name`、`model`、`preview_id`、`preview_hash`、`base_spec_hash`、`candidate_spec` …（共 26 列）
+
 ## `sys_department` — Department
 
 - 定义：`backend/app/models/department.py`
@@ -278,6 +478,11 @@
 
 - 定义：`backend/app/models/plan.py`
 - 字段：`id`、`user_id`、`year`、`category`、`core_problem`、`root_cause`、`rectify_measure`、`effect_assessment`、`quantified_target`、`actual_effect`、`improvement_status`、`follow_up_person`、`resolution_date`、`remark` …（共 16 列）
+
+## `plan_ai_draft` — PlanAiDraft
+
+- 定义：`backend/app/models/plan_ai.py`
+- 字段：`id`、`user_id`、`kind`、`year`、`source_year`、`provider_id`、`provider_name`、`model`、`status`、`items_json`、`before_json`、`applied_json`、`digest_json`、`warnings_json` …（共 20 列）
 
 ## `project_info` — ProjectInfo
 

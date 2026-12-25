@@ -64,6 +64,7 @@
 | 方法 | 路径 |
 | --- | --- |
 | GET | `/api/v1/ai/providers` |
+| GET | `/api/v1/ai/providers/available` |
 | POST | `/api/v1/ai/providers` |
 | PUT | `/api/v1/ai/providers/{provider_id}` |
 | DELETE | `/api/v1/ai/providers/{provider_id}` |
@@ -72,6 +73,7 @@
 | POST | `/api/v1/ai/providers/{provider_id}/test` |
 | GET | `/api/v1/ai/config` |
 | PUT | `/api/v1/ai/config` |
+| POST | `/api/v1/ai/chat/preview` |
 | POST | `/api/v1/ai/chat` |
 | POST | `/api/v1/ai/chat/stream` |
 | GET | `/api/v1/ai/conversations` |
@@ -85,12 +87,19 @@
 
 | 方法 | 路径 |
 | --- | --- |
+| GET | `/api/v1/ai/overview` |
+| GET | `/api/v1/ai/tool-catalog` |
+| POST | `/api/v1/ai/tool-catalog/trial` |
 | GET | `/api/v1/ai/agent/tools` |
 | GET | `/api/v1/ai/skills` |
 | POST | `/api/v1/ai/skills` |
 | PUT | `/api/v1/ai/skills/{skill_id}` |
 | DELETE | `/api/v1/ai/skills/{skill_id}` |
 | GET | `/api/v1/ai/skills/{skill_id}/versions` |
+| GET | `/api/v1/ai/skill-packages` |
+| POST | `/api/v1/ai/skill-packages` |
+| PUT | `/api/v1/ai/skill-packages/{package_id}` |
+| DELETE | `/api/v1/ai/skill-packages/{package_id}` |
 | GET | `/api/v1/ai/knowledge` |
 | POST | `/api/v1/ai/knowledge` |
 | GET | `/api/v1/ai/knowledge/{doc_id}` |
@@ -98,6 +107,7 @@
 | DELETE | `/api/v1/ai/knowledge/{doc_id}` |
 | GET | `/api/v1/ai/runs` |
 | GET | `/api/v1/ai/runs/{run_id}` |
+| GET | `/api/v1/ai/runs/{run_id}/trace` |
 | GET | `/api/v1/ai/eval/cases` |
 | POST | `/api/v1/ai/eval/cases` |
 | POST | `/api/v1/ai/eval/cases/from-run/{run_id}` |
@@ -123,15 +133,139 @@
 | --- | --- |
 | GET | `/api/v1/ai/approvals` |
 | POST | `/api/v1/ai/approvals/{approval_id}/decision` |
+| GET | `/api/v1/ai/questions` |
+| POST | `/api/v1/ai/questions/{question_id}/answer` |
 | POST | `/api/v1/ai/approvals/{approval_id}/rollback` |
 
 ## `/api/v1/ai`（`ai_workspace.py`）
 
 | 方法 | 路径 |
 | --- | --- |
+| GET | `/api/v1/ai/workspace/files` |
+| POST | `/api/v1/ai/workspace/files` |
 | GET | `/api/v1/ai/experts` |
+| GET | `/api/v1/ai/experts/{expert_id}/skills` |
+| PUT | `/api/v1/ai/experts/{expert_id}/skills` |
 | GET | `/api/v1/ai/artifacts` |
 | GET | `/api/v1/ai/artifacts/{artifact_id}/download` |
+| GET | `/api/v1/ai/workspace/hub` |
+| GET | `/api/v1/ai/artifacts/{artifact_id}` |
+| GET | `/api/v1/ai/artifacts/{artifact_id}/revisions/{revision_id}` |
+| POST | `/api/v1/ai/artifacts/{artifact_id}/edit/preview` |
+| POST | `/api/v1/ai/artifacts/{artifact_id}/edit/confirm` |
+| POST | `/api/v1/ai/artifacts/{artifact_id}/edit/manual` |
+| POST | `/api/v1/ai/artifacts/{artifact_id}/revisions/{revision_id}/restore` |
+
+## `/api/v1/ai`（`ai_view.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai/view-preferences` |
+| PUT | `/api/v1/ai/view-preferences` |
+| POST | `/api/v1/ai/view-preferences/preview` |
+| POST | `/api/v1/ai/view-preferences/confirm` |
+
+## `/api/v1/ai`（`ai_octop.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai/octop-sync` |
+| POST | `/api/v1/ai/octop-sync/run` |
+
+## `/api/v1/ai`（`ai_web.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai/web/config` |
+| PUT | `/api/v1/ai/web/config` |
+| PUT | `/api/v1/ai/web/providers/{code}` |
+| POST | `/api/v1/ai/web/providers/{code}/test` |
+
+## `/api/v1/ai`（`ai_c4.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai/memories` |
+| DELETE | `/api/v1/ai/memories/{memory_id}` |
+
+## `/api/v1/ai`（`ai_prompts.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai/prompts` |
+| GET | `/api/v1/ai/prompts/{key}` |
+| GET | `/api/v1/ai/prompts/{key}/revisions` |
+| PUT | `/api/v1/ai/prompts/{key}` |
+| POST | `/api/v1/ai/prompts/{key}/reset` |
+| POST | `/api/v1/ai/prompts/{key}/rollback` |
+| GET | `/api/v1/ai/prompt-preferences/me` |
+| PUT | `/api/v1/ai/prompt-preferences/me` |
+
+## `/api/v1/ai-lab`（`ai_lab.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai-lab/overview` |
+| GET | `/api/v1/ai-lab/meta` |
+| POST | `/api/v1/ai-lab/preview` |
+| GET | `/api/v1/ai-lab/presets` |
+| POST | `/api/v1/ai-lab/presets` |
+| PUT | `/api/v1/ai-lab/presets/{preset_id}` |
+| DELETE | `/api/v1/ai-lab/presets/{preset_id}` |
+| GET | `/api/v1/ai-lab/runs` |
+| POST | `/api/v1/ai-lab/runs` |
+| GET | `/api/v1/ai-lab/runs/{run_id}` |
+| POST | `/api/v1/ai-lab/runs/{run_id}/cancel` |
+| GET | `/api/v1/ai-lab/comparisons` |
+| POST | `/api/v1/ai-lab/comparisons` |
+| GET | `/api/v1/ai-lab/comparisons/{group_key}` |
+| POST | `/api/v1/ai-lab/comparisons/{group_key}/cancel` |
+| POST | `/api/v1/ai-lab/comparisons/{group_key}/winner` |
+| GET | `/api/v1/ai-lab/datasets` |
+| POST | `/api/v1/ai-lab/datasets` |
+| GET | `/api/v1/ai-lab/datasets/{dataset_id}` |
+| POST | `/api/v1/ai-lab/datasets/{dataset_id}/versions` |
+| DELETE | `/api/v1/ai-lab/datasets/{dataset_id}` |
+| GET | `/api/v1/ai-lab/training` |
+| POST | `/api/v1/ai-lab/training/recipes` |
+| POST | `/api/v1/ai-lab/training/recipes/{recipe_id}/jobs` |
+| GET | `/api/v1/ai-lab/training/jobs/{job_id}` |
+| POST | `/api/v1/ai-lab/training/jobs/{job_id}/cancel` |
+| POST | `/api/v1/ai-lab/training/jobs/{job_id}/retry` |
+| POST | `/api/v1/ai-lab/training/jobs/{job_id}/publish` |
+| POST | `/api/v1/ai-lab/training/adapters/{adapter_id}/rollback` |
+
+## `/api/v1/ai-learning`（`ai_learning.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai-learning/courses` |
+| GET | `/api/v1/ai-learning/courses/{lesson_id}` |
+| GET | `/api/v1/ai-learning/state` |
+| POST | `/api/v1/ai-learning/lessons/{lesson_id}/progress` |
+| POST | `/api/v1/ai-learning/lessons/{lesson_id}/quiz` |
+| GET | `/api/v1/ai-learning/attempts` |
+
+## `/api/v1/ai-knowledge`（`ai_knowledge.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | `/api/v1/ai-knowledge/sources/preview` |
+| GET | `/api/v1/ai-knowledge/sources/{source_id}` |
+| GET | `/api/v1/ai-knowledge/docs/{doc_id}/sources` |
+| POST | `/api/v1/ai-knowledge/sources/{source_id}/enable` |
+| POST | `/api/v1/ai-knowledge/sources/{source_id}/disable` |
+| POST | `/api/v1/ai-knowledge/sources/{source_id}/rebuild` |
+| GET | `/api/v1/ai-knowledge/chunks/{chunk_id}` |
+| POST | `/api/v1/ai-knowledge/retrieval-test` |
+| GET | `/api/v1/ai-knowledge/retrieval-logs` |
+
+## `/api/v1/ai`（`ai_runtime_gateway.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | `/api/v1/ai/internal/runtime/model/v1/chat/completions` |
+| POST | `/api/v1/ai/internal/runtime/mcp` |
 
 ## `/api/v1`（`biz.py`）
 
@@ -246,6 +380,12 @@
 | POST | `/api/v1/plan/ai` |
 | POST | `/api/v1/plan/adopt` |
 | POST | `/api/v1/plan/ai-generate` |
+| POST | `/api/v1/plan/ai/preview` |
+| POST | `/api/v1/plan/ai/confirm` |
+| GET | `/api/v1/plan/ai/drafts` |
+| GET | `/api/v1/plan/ai/drafts/{draft_id}` |
+| POST | `/api/v1/plan/ai/drafts/{draft_id}/apply` |
+| POST | `/api/v1/plan/ai/drafts/{draft_id}/undo` |
 
 ## `/api/v1`（`custom.py`）
 
@@ -341,6 +481,12 @@
 | GET | `/api/v1/custom/screens-mounted` |
 | POST | `/api/v1/custom/screens/{sid}/mount` |
 | DELETE | `/api/v1/custom/screens/{sid}/mount` |
+| GET | `/api/v1/custom/screens/{sid}/revisions` |
+| POST | `/api/v1/custom/screens/{sid}/revisions/{rev}/restore` |
+| POST | `/api/v1/custom/screens/{sid}/ai/preview` |
+| POST | `/api/v1/custom/screens/{sid}/ai/draft` |
+| POST | `/api/v1/custom/screens/{sid}/ai/apply` |
+| POST | `/api/v1/custom/screens/{sid}/ai/draft/{draft_id}/discard` |
 
 ## `/api/v1/dataset`（`dataset.py`）
 
@@ -365,6 +511,8 @@
 
 | 方法 | 路径 |
 | --- | --- |
+| POST | `/api/v1/report/ppt/octop/prepare` |
+| POST | `/api/v1/report/ppt/octop/confirm` |
 | POST | `/api/v1/report/ppt/octop/report` |
 | GET | `/api/v1/report/ppt/octop/models` |
 | GET | `/api/v1/report/ppt/octop/experts` |
@@ -372,6 +520,7 @@
 | GET | `/api/v1/report/ppt/octop/health` |
 | POST | `/api/v1/report/ppt/octop/start` |
 | GET | `/api/v1/report/ppt/octop/task/{tid}` |
+| POST | `/api/v1/report/ppt/octop/task/{tid}/retry` |
 | GET | `/api/v1/report/ppt/doc/{doc_id}/slides` |
 | GET | `/api/v1/report/ppt/doc/{doc_id}/file` |
 
