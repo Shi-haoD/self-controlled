@@ -74,6 +74,13 @@ function fmtSize(n: number) {
   return `${(n / 1024 / 1024).toFixed(1)}MB`;
 }
 
+/** 非图片附件用扩展名作角标；后端也接受 Word/Excel/PPT/txt/md/csv 和压缩包。 */
+function fileBadge(a: Attachment) {
+  if (a.type === 'pdf') return 'PDF';
+  const ext = (a.name?.match(/\.([^./\\]+)$/)?.[1] || '').slice(0, 4).toUpperCase();
+  return ext || '文件';
+}
+
 function open(a: Attachment) {
   window.open(a.url, '_blank');
 }
@@ -100,7 +107,7 @@ function open(a: Attachment) {
           class="flex h-full w-full cursor-pointer flex-col items-center justify-center gap-0.5 bg-rose-50 text-rose-500 dark:bg-rose-950/30"
           @click="open(a)"
         >
-          <span class="text-lg">PDF</span>
+          <span class="text-lg">{{ fileBadge(a) }}</span>
           <span class="px-1 text-center text-[10px] leading-3 break-all">{{ a.name }}</span>
         </div>
         <span
@@ -131,7 +138,7 @@ function open(a: Attachment) {
         <span v-if="uploading">上传中…</span>
         <span v-else class="flex flex-col items-center gap-0.5">
           <span class="text-base leading-4">＋</span>
-          <span>图片/PDF</span>
+          <span>添加附件</span>
         </span>
       </button>
     </div>
@@ -139,7 +146,7 @@ function open(a: Attachment) {
     <input
       ref="inputRef"
       type="file"
-      accept=".jpg,.jpeg,.png,.gif,.webp,.bmp,.pdf"
+      accept=".jpg,.jpeg,.png,.gif,.webp,.bmp,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.csv,.zip,.rar,.7z"
       multiple
       class="hidden"
       @change="onFiles"

@@ -112,6 +112,13 @@ const tableFields = computed(() =>
   props.fields.filter((f) => f.showInTable !== false),
 );
 
+// 附件列在表格里只是计数文本（📎1 文件1），不是数据库存储值。
+// 该列只允许通过附件弹框的 saveAttach（传附件数组）保存；整行自动保存时必须跳过，
+// 否则 String(record.attachments) 与显示文本永远不相等，会把计数文本写回 attachments。
+function isAttachmentField(field: any) {
+  return !!props.attachmentField && field?.key === props.attachmentField;
+}
+
 let univerAPI: any = null;
 
 /* ---------------- 日期列：双击弹出原生日期控件 ---------------- */
@@ -696,7 +703,7 @@ function collectDirtyChanges(): Array<{ id: number; body: Record<string, any> }>
     }
     const body: Record<string, any> = {};
     fields.forEach((f: any, c: number) => {
-      if (f.readonly) return;
+      if (f.readonly || isAttachmentField(f)) return;
       let rawCell = line[c + 1];
       if (ed && ed.row === i && ed.col === c + 1) rawCell = ed.value;
       const v = normalizeCellValue(rawCell, f.type);
@@ -751,7 +758,7 @@ async function flushDirtyCells() {
     const body: Record<string, any> = {};
     const changed: Array<{ key: string; prev: any }> = [];
     fields.forEach((f: any, c: number) => {
-      if (f.readonly) return;
+      if (f.readonly || isAttachmentField(f)) return;
       let rawCell = line[c + 1];
       if (ed && ed.row === i && ed.col === c + 1) rawCell = ed.value;
       const v = normalizeCellValue(rawCell, f.type);
@@ -925,7 +932,7 @@ async function saveRowNow(rowIdx: number, editRange: [number, number] | null, at
   const body: Record<string, any> = {};
   const missing: string[] = [];
   tableFields.value.forEach((f: any, c: number) => {
-    if (f.readonly) return;
+    if (f.readonly || isAttachmentField(f)) return;
     const v = normalizeCellValue(line[c + 1], f.type);
     if (v === INVALID_CELL) return;
     const inEdit = !!editRange && c + 1 >= editRange[0] && c + 1 <= editRange[1];
@@ -1054,6 +1061,7 @@ async function syncFromSheetInner() {
       const localNew = rows.value[i];
       if (localNew && localNew.__new) {
         fields.forEach((f, c) => {
+          if (isAttachmentField(f)) return;
           const raw = line[c + 1];
           const val = raw === undefined || raw === null ? '' : String(raw);
           if (f.type === 'number') localNew[f.key] = val === '' ? null : Number(val);
@@ -1089,6 +1097,7 @@ async function syncFromSheetInner() {
       const changed: Array<{ key: string; prev: any }> = [];
       const skipped: string[] = [];
       fields.forEach((f, c) => {
+        if (isAttachmentField(f)) return;
         const raw = line[c + 1];
         const v = normalizeCellValue(raw, f.type);
         if (v === INVALID_CELL) {
@@ -1347,6 +1356,7 @@ async function createInsertedRow(rowIndex: number) {
   }
   const body: Record<string, any> = {};
   fields.forEach((f, fi) => {
+    if (isAttachmentField(f)) return;
     let v: any = '';
     try {
       v = sheet.getRange(rowIndex, fi + 1, 1, 1).getValue?.();
@@ -2309,6 +2319,7 @@ async function saveNewRows() {
   for (const row of news) {
     const body: Record<string, any> = {};
     for (const f of tableFields.value) {
+      if (isAttachmentField(f)) continue;
       const v = row[f.key];
       if (v !== undefined && v !== null && v !== '') body[f.key] = v;
     }
@@ -2821,7 +2832,7 @@ onBeforeUnmount(() => {
     <el-dialog v-model="attachDialog.visible" :title="`附件 · ${attachDialog.title}`" width="560px" append-to-body>
       <AttachmentField v-model="attachDialog.list" />
       <div class="mt-2 text-[11px] text-gray-400">
-        支持图片（jpg/png/gif/webp/bmp）与 PDF，单个不超过 20MB；双击单元格可再次打开。
+        支持图片、PDF、Office 文档、txt/md/csv 与压缩包，单个不超过 20MB；双击单元格可再次打开。
       </div>
       <template #footer>
         <el-button @click="attachDialog.visible = false">取消</el-button>

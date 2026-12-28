@@ -455,6 +455,55 @@ def test_public_register_cannot_choose_admin_role(account_env):
         assert "system.user.view" not in get_user_permissions(db, created)
 
 
+def test_daily_attachments_reject_display_text_and_accept_object_arrays(account_env):
+    """The grid count label must never overwrite the daily attachment JSON array."""
+    env = account_env
+    admin = _token(env.client, "ops_admin", "Admin#12345")[0]
+    headers = _auth(admin)
+    created = env.client.post(
+        "/api/v1/biz/daily",
+        headers=headers,
+        json={"work_date": "2026-12-28", "content": "附件格式回归测试", "actual_hours": 1},
+    ).json()
+    assert created["code"] == 0, created
+    record_id = created["data"]["id"]
+    attachment = {"name": "report.md", "url": "/uploads/daily/report.md", "size": 10, "type": "file", "ext": "md"}
+
+    saved = env.client.put(
+        f"/api/v1/biz/daily/{record_id}", headers=headers, json={"attachments": [attachment]}
+    ).json()
+    assert saved["code"] == 0, saved
+    assert saved["data"]["attachments"] == [attachment]
+
+    for bad in ("📎1 文件1", "[object Object]", "not-json", {"url": attachment["url"]}):
+        blocked = env.client.put(
+            f"/api/v1/biz/daily/{record_id}", headers=headers, json={"attachments": bad}
+        ).json()
+        assert blocked["code"] == 4000, (bad, blocked)
+        assert "附件格式无效" in blocked["message"]
+
+    bad_create = env.client.post(
+        "/api/v1/biz/daily",
+        headers=headers,
+        json={"work_date": "2026-12-28", "content": "不可写入", "attachments": "📎1 文件1"},
+    ).json()
+    assert bad_create["code"] == 4000 and "附件格式无效" in bad_create["message"]
+
+    with env.Session() as db:
+        row = db.query(BizDaily).filter(BizDaily.id == record_id).one()
+        assert json.loads(row.attachments) == [attachment]
+        assert db.query(BizDaily).filter(BizDaily.content == "不可写入").count() == 0
+
+    as_text = env.client.put(
+        f"/api/v1/biz/daily/{record_id}", headers=headers, json={"attachments": json.dumps([attachment])}
+    ).json()
+    assert as_text["code"] == 0 and as_text["data"]["attachments"] == [attachment]
+    cleared = env.client.put(
+        f"/api/v1/biz/daily/{record_id}", headers=headers, json={"attachments": None}
+    ).json()
+    assert cleared["code"] == 0 and cleared["data"]["attachments"] is None
+
+
 def test_disabled_admin_role_cannot_use_legacy_username_admin_scope(account_env):
     env = account_env
 

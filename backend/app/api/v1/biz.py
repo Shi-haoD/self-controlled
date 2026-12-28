@@ -211,6 +211,25 @@ def _check_required(model, body: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _attachments_error(model, body: Dict[str, Any]) -> Optional[str]:
+    """拒绝把表格展示文本（如「📎1 文件1」）等非数组值写进附件列。"""
+    if "attachments" not in body or "attachments" not in model.__table__.columns:
+        return None
+    value = body["attachments"]
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if value.strip() == "":
+            return None
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return "附件格式无效：请通过附件弹框上传并保存（须为 JSON 数组）"
+    if not isinstance(value, (list, tuple)) or any(not isinstance(item, dict) for item in value):
+        return "附件格式无效：请通过附件弹框上传并保存（须为对象数组）"
+    return None
+
+
 def _coerce(col, value):
     if value is None:
         return None
@@ -520,6 +539,9 @@ def _register(prefix: str, entities: Dict[str, Tuple], tag: str):
         missing = _check_required(model, body)
         if missing:
             return fail_response(message=missing, code=4003)
+        bad_attachments = _attachments_error(model, body)
+        if bad_attachments:
+            return fail_response(message=bad_attachments, code=4000)
         obj = model()
 
         for col in _writable_columns(model):
@@ -574,6 +596,9 @@ def _register(prefix: str, entities: Dict[str, Tuple], tag: str):
         missing = _check_required(model, body)
         if missing:
             return fail_response(message=missing, code=4003)
+        bad_attachments = _attachments_error(model, body)
+        if bad_attachments:
+            return fail_response(message=bad_attachments, code=4000)
         obj = db.query(model).filter(model.id == item_id).first()
         if not obj:
             return fail_response(message="记录不存在", code=4004)
