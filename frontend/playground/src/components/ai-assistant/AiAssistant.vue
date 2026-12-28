@@ -4613,6 +4613,9 @@ html.dark .sc-ai-assist-popper {
 .sc-ai-assist-modal--page {
   padding: 0 !important;
   overflow: hidden !important;
+  /* /ai/chat 是整页路由，不是模态弹窗：让未覆盖的顶栏/页签仍能接收点击。
+     弹窗自身恢复 pointer-events，避免透明遮罩吞掉离开对话的导航点击。 */
+  pointer-events: none !important;
   background: transparent !important;
   backdrop-filter: none !important;
 }
@@ -4636,6 +4639,7 @@ html.dark .sc-ai-assist-popper {
   border: 0;
   border-radius: 0;
   box-shadow: none;
+  pointer-events: auto !important;
 }
 
 .sc-ai-assist-modal .el-dialog__header {
