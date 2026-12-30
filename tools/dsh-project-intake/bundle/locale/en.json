@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Self Controlled project intake",
+    "description": "Connects this DeepSeek Harness profile to one Self Controlled project inbox. Four MCP tools read project gaps and submit documents or information proposals for your confirmation. They never approve or publish. A project-scoped token is sent over HTTP to self.liushihao.top; use only on a trusted network."
+  }
+}

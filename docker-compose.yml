@@ -62,6 +62,8 @@ services:
     volumes:
       # 上传附件放命名卷，避免 docker compose 重建容器时丢失 /app/uploads
       - uploads_data:/app/uploads
+      # 项目文档收件箱的暂存文件与正式版本，不能放到公开的 /app/uploads
+      - project_intake_data:/app/project-intake-data
     deploy:
       resources:
         limits:
@@ -120,6 +122,8 @@ volumes:
   postgres_data:
     driver: local
   uploads_data:
+    driver: local
+  project_intake_data:
     driver: local
 
 networks:

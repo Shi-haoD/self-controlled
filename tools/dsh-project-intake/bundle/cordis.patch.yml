@@ -1,0 +1,17 @@
+# The connector is configuration only: no custom runtime or credentials are bundled.
+# The token itself stays in the DSH credential store under SC_PROJECT_TOKEN.
+- insert:
+    - id: self-controlled-project-intake-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      inject:
+        - credentials
+      config:
+        serverName: sc_project
+        transport: streamable-http
+        url: http://self.liushihao.top/api/v1/project-intake/mcp
+        headers:
+          Authorization: 'Bearer ${credential:SC_PROJECT_TOKEN}'
+        expandTemplates: true
+        failOnStartupError: true
+        startupTimeoutMs: 15000
+        toolCallTimeoutMs: 60000

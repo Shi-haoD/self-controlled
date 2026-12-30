@@ -5,6 +5,7 @@
  * 项目架构支持自定义字段，可在表格行内或编辑弹窗中修改
  */
 import { computed, onMounted, reactive, ref } from 'vue';
+import { useRouter } from 'vue-router';
 
 import { useAccessStore } from '@vben/stores';
 
@@ -15,7 +16,12 @@ import { requestClient } from '#/api/request';
 type ArchItem = { label: string; value: string };
 
 const accessStore = useAccessStore();
+const router = useRouter();
 const apiBase = (window as any)._VBEN_ADMIN_PRO_APP_CONF_?.VITE_GLOB_API_URL || '/api';
+
+function goIntake(): void {
+  void router.push('/project/intake');
+}
 
 const ARCH_PRESETS = [
   'Node 版本',
@@ -528,6 +534,7 @@ onMounted(() => {
           <p>共 {{ rows.length }} 个项目 · 个人维护 · 以下统计只来自现有字段，缺项仅作待补提示</p>
         </div>
         <div class="pi-head-actions">
+          <el-button size="small" type="primary" plain @click="goIntake">文档收件箱</el-button>
           <el-button size="small" @click="load">刷新</el-button>
           <el-button size="small" type="primary" @click="openCreate">+ 新增项目信息</el-button>
         </div>

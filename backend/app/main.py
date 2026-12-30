@@ -8,7 +8,7 @@ import logging
 import sys
 from app.core.database import init_db, engine
 from app.models.base import Base as ModelBase
-from app.api.v1 import ai, ai_c4, ai_control, ai_lab, ai_learning, ai_knowledge, ai_octop, ai_platform, ai_prompts, ai_runtime_gateway, ai_task, ai_tools, ai_web, ai_workspace, ai_view, hosts, local_ai, monitor, octop_ppt, apikey, auth, automation, biz, bug, calendar, connmeta, custom, dataset, export, menu, mindmap, plan, ppt, project_info, projlink, prompt as prompt_api, report, screen, system, timezone, user, worklog
+from app.api.v1 import ai, ai_c4, ai_control, ai_lab, ai_learning, ai_knowledge, ai_octop, ai_platform, ai_prompts, ai_runtime_gateway, ai_task, ai_tools, ai_web, ai_workspace, ai_view, hosts, local_ai, monitor, octop_ppt, apikey, auth, automation, biz, bug, calendar, connmeta, custom, dataset, export, menu, mindmap, plan, ppt, project_info, project_intake, projlink, prompt as prompt_api, report, screen, system, timezone, user, worklog
 from app.utils.response import fail_response
 
 # 上传文件（PPT 模板 / 封面）走静态目录
@@ -193,6 +193,7 @@ app.include_router(projlink.router, prefix="/api/v1/project", tags=["ProjectLink
 app.include_router(apikey.router, prefix="/api/v1/apikey", tags=["ApiKey"])
 # 项目信息知识库
 app.include_router(project_info.router, prefix="/api/v1/project", tags=["ProjectInfo"])
+app.include_router(project_intake.router, prefix="/api/v1/project-intake", tags=["ProjectIntake"])
 app.include_router(screen.router, prefix="/api/v1", tags=["Screen"])
 app.include_router(dataset.router, prefix="/api/v1/dataset", tags=["Dataset"])
 app.include_router(ai_tools.router, prefix="/api/v1/report", tags=["AiTools"])

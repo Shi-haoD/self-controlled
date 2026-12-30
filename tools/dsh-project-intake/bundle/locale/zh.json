@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Self Controlled 项目文档收件箱",
+    "description": "把一个 DeepSeek Harness 配置连接到 Self Controlled 的一个项目收件箱。四个 MCP 工具可读取项目缺口、提交文档或项目信息修改建议，提交只会进入待确认收件箱，不会自动批准或发布。项目级令牌通过 HTTP 发往 self.liushihao.top，请在受信网络使用。"
+  }
+}

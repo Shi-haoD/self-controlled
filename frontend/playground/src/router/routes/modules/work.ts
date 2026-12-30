@@ -88,6 +88,12 @@ const routes: RouteRecordRaw[] = [
         component: () => import('#/views/project/info/index.vue'),
       },
       {
+        path: '/project/intake',
+        name: 'ProjectIntake',
+        meta: { icon: 'lucide:inbox', title: '文档收件箱' },
+        component: () => import('#/views/project/intake/index.vue'),
+      },
+      {
         path: '/project/bug',
         name: 'ProjectBug',
         meta: { icon: 'lucide:bug', title: 'Bug 管理' },
