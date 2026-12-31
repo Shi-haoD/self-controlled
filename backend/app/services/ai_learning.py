@@ -133,10 +133,36 @@ def get_lesson(lesson_id: str) -> Optional[Dict[str, Any]]:
     return _lesson_map().get(lesson_id)
 
 
-def _public_lesson(lesson: Dict[str, Any], include_content: bool = False) -> Dict[str, Any]:
+def _apply_revision(lesson: Dict[str, Any], rev: Any = None) -> Dict[str, Any]:
+    """Overlay the newest persisted lesson revision on the static course seed."""
+    if rev is None:
+        return lesson
+    out = dict(lesson)
+    out["title"] = rev.title or lesson["title"]
+    out["summary"] = rev.summary or lesson["summary"]
+    out["content"] = rev.content or lesson["content"]
+    return out
+
+
+def _revision_fields(rev: Any = None) -> Dict[str, Any]:
+    if rev is None:
+        return {"contentVersion": 1, "hasRevision": False, "contentUpdatedAt": None,
+                "contentOrigin": "seed", "sources": [], "changeSummary": "", "providerName": "", "model": ""}
+    return {
+        "contentVersion": int(rev.version), "hasRevision": True,
+        "contentUpdatedAt": rev.created_at.isoformat() if rev.created_at else None,
+        "contentOrigin": rev.generated_by or "seed", "sources": list(rev.sources_json or []),
+        "changeSummary": rev.change_summary or "", "providerName": rev.provider_name or "",
+        "model": rev.model or "",
+    }
+
+
+def _public_lesson(lesson: Dict[str, Any], include_content: bool = False, rev: Any = None) -> Dict[str, Any]:
+    course_id = next(c["id"] for c in COURSES if any(l["id"] == lesson["id"] for l in c["lessons"]))
+    lesson = _apply_revision(lesson, rev)
     item = {
         "id": lesson["id"],
-        "courseId": next(c["id"] for c in COURSES if lesson in c["lessons"]),
+        "courseId": course_id,
         "order": lesson["order"],
         "title": lesson["title"],
         "summary": lesson["summary"],
@@ -146,29 +172,52 @@ def _public_lesson(lesson: Dict[str, Any], include_content: bool = False) -> Dic
         "example": lesson.get("example", ""),
         "lab": lesson.get("lab") or {},
     }
+    meta = _revision_fields(rev)
+    item.update({"contentVersion": meta["contentVersion"], "hasRevision": meta["hasRevision"],
+                 "contentUpdatedAt": meta["contentUpdatedAt"], "contentOrigin": meta["contentOrigin"],
+                 "sourceCount": len(meta["sources"])})
     if include_content:
         item["content"] = lesson["content"]
+        item.update({"sources": meta["sources"], "changeSummary": meta["changeSummary"],
+                     "providerName": meta["providerName"], "model": meta["model"]})
     return item
 
 
-def public_courses() -> List[Dict[str, Any]]:
+def public_courses(db: Optional[Session] = None) -> List[Dict[str, Any]]:
+    rev_map: Dict[str, Any] = {}
+    if db is not None:
+        try:
+            from app.services import ai_learning_studio
+            rev_map = ai_learning_studio.lesson_revision_map(db)
+        except Exception:  # noqa: BLE001 - legacy tests may not create the revision table
+            db.rollback()
+            rev_map = {}
     return [
         {
             "id": c["id"], "title": c["title"], "version": c["version"], "updatedAt": c["updatedAt"],
             "description": c["description"],
             "lessonCount": len(c["lessons"]),
             "durationMinutes": sum(l["durationMinutes"] for l in c["lessons"]),
-            "lessons": [_public_lesson(l) for l in c["lessons"]],
+            "lessons": [_public_lesson(l, rev=rev_map.get(str(l["id"]))) for l in c["lessons"]],
         }
         for c in COURSES
     ]
 
 
-def lesson_detail(lesson_id: str, include_answers: bool = False) -> Optional[Dict[str, Any]]:
+def lesson_detail(lesson_id: str, include_answers: bool = False, db: Optional[Session] = None) -> Optional[Dict[str, Any]]:
     lesson = get_lesson(lesson_id)
     if not lesson:
         return None
     course = next(c for c in COURSES if lesson in c["lessons"])
+    rev = None
+    if db is not None:
+        try:
+            from app.services import ai_learning_studio
+            rev = ai_learning_studio._latest_revision(db, "lesson", lesson_id)
+        except Exception:  # noqa: BLE001 - legacy tests may not create the revision table
+            db.rollback()
+            rev = None
+    lesson = _apply_revision(lesson, rev)
     quiz = []
     for i, q in enumerate(lesson.get("quiz") or []):
         item = {"index": i, "question": q["question"], "options": list(q["options"])}
@@ -178,7 +227,7 @@ def lesson_detail(lesson_id: str, include_answers: bool = False) -> Optional[Dic
         quiz.append(item)
     return {
         "course": {"id": course["id"], "title": course["title"], "version": course["version"]},
-        "lesson": _public_lesson(lesson, include_content=True),
+        "lesson": _public_lesson(lesson, include_content=True, rev=rev),
         "quiz": quiz,
     }
 

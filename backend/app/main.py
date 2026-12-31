@@ -8,7 +8,7 @@ import logging
 import sys
 from app.core.database import init_db, engine
 from app.models.base import Base as ModelBase
-from app.api.v1 import ai, ai_c4, ai_control, ai_lab, ai_learning, ai_knowledge, ai_octop, ai_platform, ai_prompts, ai_runtime_gateway, ai_task, ai_tools, ai_web, ai_workspace, ai_view, hosts, local_ai, monitor, octop_ppt, apikey, auth, automation, biz, bug, calendar, connmeta, custom, dataset, export, menu, mindmap, plan, ppt, project_info, project_intake, projlink, prompt as prompt_api, report, screen, system, timezone, user, worklog
+from app.api.v1 import ai, ai_c4, ai_control, ai_lab, ai_learning, ai_learning_studio, ai_knowledge, ai_octop, ai_platform, ai_prompts, ai_runtime_gateway, ai_task, ai_tools, ai_web, ai_workspace, ai_view, hosts, local_ai, monitor, octop_ppt, apikey, auth, automation, biz, bug, calendar, connmeta, custom, dataset, export, menu, mindmap, plan, ppt, project_info, project_intake, projlink, prompt as prompt_api, report, screen, system, timezone, user, worklog
 from app.utils.response import fail_response
 
 # 上传文件（PPT 模板 / 封面）走静态目录
@@ -160,6 +160,7 @@ app.include_router(ai_prompts.router, prefix="/api/v1/ai", tags=["AI Prompts"])
 app.include_router(ai_lab.router, prefix="/api/v1/ai-lab", tags=["AI Lab"])
 
 app.include_router(ai_learning.router, prefix="/api/v1/ai-learning", tags=["AI Learning"])
+app.include_router(ai_learning_studio.router, prefix="/api/v1/ai-learning", tags=["AI Learning Studio"])
 app.include_router(ai_knowledge.router, prefix="/api/v1/ai-knowledge", tags=["AI Knowledge R9"])# AI Runtime 内部网关（runToken 鉴权，供 ai-runtime 服务的模型/工具回调）
 app.include_router(ai_runtime_gateway.router, prefix="/api/v1/ai", tags=["AI Runtime Gateway"])
 # 业务模块（日常记录 / 维护项目 / 项目 / 计划 / 问题 / 学习 / 配置）+ 系统管理

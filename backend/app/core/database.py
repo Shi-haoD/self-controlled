@@ -81,7 +81,7 @@ from app.models.ai_knowledge import (
     AiKnowledgeRetrievalLog,
     AiKnowledgeSource,
 )
-from app.models.ai_learning import AiLearningProgress, AiLearningQuizAttempt
+from app.models.ai_learning import AiLearningProgress, AiLearningQuizAttempt, AiLearningRevision, AiModelBoardCheck
 from app.models.plan_ai import PlanAiDraft
 from app.models.biz import (
     BizDaily,

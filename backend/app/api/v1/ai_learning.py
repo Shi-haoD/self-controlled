@@ -15,17 +15,18 @@ router = APIRouter()
 
 
 @router.get("/courses", summary="课程目录（版本化课程、先修关系与小测入口）")
-def list_learning_courses(current_user: User = Depends(get_current_user)):
-    return success_response(data={"version": ai_learning.COURSE_VERSION, "courses": ai_learning.public_courses()})
+def list_learning_courses(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    return success_response(data={"version": ai_learning.COURSE_VERSION, "courses": ai_learning.public_courses(db)})
 
 
 @router.get("/courses/{lesson_id}", summary="小节内容与小测题目（默认不暴露答案）")
 def get_learning_lesson(
     lesson_id: str,
     includeAnswers: bool = Query(False),
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    detail = ai_learning.lesson_detail(lesson_id, include_answers=includeAnswers)
+    detail = ai_learning.lesson_detail(lesson_id, include_answers=includeAnswers, db=db)
     if not detail:
         return fail_response("课程小节不存在", 4004)
     return success_response(data=detail)

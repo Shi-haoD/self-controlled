@@ -14,6 +14,15 @@ export interface AiLearningLessonSummary {
   example: string;
   lab: AiLearningLabLink;
   content?: string;
+  contentVersion?: number;
+  hasRevision?: boolean;
+  contentUpdatedAt?: string | null;
+  contentOrigin?: string;
+  sourceCount?: number;
+  sources?: AiLearningSource[];
+  changeSummary?: string;
+  providerName?: string;
+  model?: string;
 }
 export interface AiLearningCourse {
   id: string;
@@ -65,6 +74,56 @@ export interface AiLearningAttempt {
   answers: number[]; results: AiLearningQuizResult['results']; createdAt: string | null;
 }
 
+export interface AiLearningSource { title: string; url: string; publisher?: string; accessedAt?: string; }
+export interface AiLearningRevision {
+  id: number; targetType: 'doc' | 'lesson'; targetId: string; version: number;
+  title: string; summary: string; category: string; tags: string; contentLength: number;
+  changeSummary: string; generatedBy: string; providerName: string; model: string;
+  previewId: string; createdBy: number | null; createdAt: string | null;
+  sources: AiLearningSource[]; content?: string; docId?: number; lessonId?: string;
+  updatedAt?: string | null;
+}
+export interface AiLearningStudioStatus {
+  aiReady: boolean; providerName: string; model: string;
+  web: { available: boolean; enabled: boolean; reason: string };
+  permissions: { canCreate: boolean; canUpdate: boolean; canManageBoard: boolean };
+  categories: string[];
+}
+export interface AiLearningPromptMessage { index: number; role: string; label: string; chars: number; content: string; }
+export interface AiLearningRetrieval {
+  used: boolean; reason: string; providerCode?: string; checkedAt?: string; query?: string;
+  results?: Array<{ title: string; url: string; snippet: string }>;
+}
+export interface AiLearningPreview {
+  previewId: string; previewHash: string; mode: string; ttlSeconds: number;
+  expiresAtEpoch: number; messages: AiLearningPromptMessage[]; messageCount: number; totalChars: number;
+  providerId?: number; providerName: string; model: string; resolvedModel?: string;
+  targetType: 'doc' | 'lesson'; targetId?: string; creating: boolean;
+  instruction: string; title: string; warnings: string[]; sources: AiLearningSource[];
+  sourceOrigin: string; retrieval: AiLearningRetrieval; tools: unknown[]; allowedToolNames: string[];
+}
+export interface AiLearningPreviewPayload {
+  targetType: 'doc' | 'lesson'; targetId?: string; instruction: string; useWeb?: boolean;
+  providerId?: number; draft?: Record<string, any>;
+}
+export interface AiLearningModelBoardRow { rank: number; model: string; vendor: string; score: number; note?: string; }
+export interface AiLearningModelBoardSource { title: string; url: string; }
+export interface AiLearningModelBoard {
+  id: string; name: string; shortName: string; metric: string; unit: string; scoreLabel: string;
+  sourceName: string; sourceUrl: string; snapshotDate: string; version: string;
+  description: string; caveat: string; sources: AiLearningModelBoardSource[]; rows: AiLearningModelBoardRow[];
+}
+export interface AiLearningModelBoardCheck {
+  id: number; checkedAt: string | null; providerCode: string; query: string; ok: boolean;
+  resultCount: number; note: string; results: Array<{ title: string; url: string; snippet: string }>;
+}
+export interface AiLearningBoardState {
+  version: string; asOf: string; title: string; intro: string; updateNote: string;
+  boards: AiLearningModelBoard[]; methodNotes: string[];
+  lastCheck: AiLearningModelBoardCheck | null; permissions: { canRefresh: boolean };
+  webAvailable: boolean; webReason: string;
+}
+
 export const aiLearningApi = {
   getCourses: () => requestClient.get<{ version: string; courses: AiLearningCourse[] }>('/v1/ai-learning/courses'),
   getLesson: (lessonId: string, includeAnswers = false) =>
@@ -79,6 +138,26 @@ export const aiLearningApi = {
     requestClient.post<AiLearningQuizResult>('/v1/ai-learning/lessons/' + encodeURIComponent(lessonId) + '/quiz', { answers }),
   listAttempts: (lessonId?: string, limit = 20) =>
     requestClient.get<{ items: AiLearningAttempt[] }>('/v1/ai-learning/attempts', { params: lessonId ? { lessonId, limit } : { limit } }),
+
+  getStudioStatus: () => requestClient.get<AiLearningStudioStatus>('/v1/ai-learning/studio/status'),
+  seedCuratedDocs: () => requestClient.post<Record<string, number>>('/v1/ai-learning/studio/seed-curated', {}),
+  getDocsMeta: (docId?: number) =>
+    requestClient.get<{ items: AiLearningRevision[] }>('/v1/ai-learning/studio/docs-meta', { params: docId === undefined ? {} : { docId } }),
+  getRevisions: (kind: 'doc' | 'lesson', targetId: string | number) =>
+    requestClient.get<{ targetType: string; targetId: string; items: AiLearningRevision[] }>(
+      '/v1/ai-learning/studio/revisions/' + kind + '/' + encodeURIComponent(String(targetId))),
+  rollbackRevision: (kind: 'doc' | 'lesson', targetId: string | number, version: number) =>
+    requestClient.post<AiLearningRevision>(
+      '/v1/ai-learning/studio/revisions/' + kind + '/' + encodeURIComponent(String(targetId)) + '/rollback', { version }),
+  previewLearning: (data: AiLearningPreviewPayload) =>
+    requestClient.post<AiLearningPreview>('/v1/ai-learning/studio/preview', data, { timeout: 90_000 }),
+  confirmLearning: (previewId: string, previewHash: string) =>
+    requestClient.post<AiLearningRevision & { latencyMs?: number; warnings?: string[]; retrieval?: AiLearningRetrieval; sourceOrigin?: string }>(
+      '/v1/ai-learning/studio/confirm', { previewId, previewHash }, { timeout: 240_000 }),
+  getModelBoard: () => requestClient.get<AiLearningBoardState>('/v1/ai-learning/studio/model-board'),
+  refreshModelBoard: (query: string) =>
+    requestClient.post<{ check: AiLearningModelBoardCheck; board: AiLearningBoardState }>(
+      '/v1/ai-learning/studio/model-board/refresh', { query }, { timeout: 90_000 }),
 };
 
 export interface AiKnowledgeChunk {

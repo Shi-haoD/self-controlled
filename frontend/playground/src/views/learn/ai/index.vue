@@ -2,7 +2,12 @@
 import { computed, onMounted, ref } from 'vue';
 
 import { useRoute, useRouter } from 'vue-router';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import { MdPreview } from 'md-editor-v3';
+import 'md-editor-v3/lib/style.css';
+import { usePreferences } from '@vben/preferences';
+
+import LearningAiDialog from '#/components/learning/LearningAiDialog.vue';
 
 import {
   aiLearningApi,
@@ -10,6 +15,7 @@ import {
   type AiLearningLessonDetail,
   type AiLearningProgress,
   type AiLearningQuizResult,
+  type AiLearningRevision,
   type AiLearningState,
 } from '#/api/ai/r9';
 
@@ -33,6 +39,14 @@ const completeSaving = ref(false);
 const quizAnswers = ref<Array<number | null>>([]);
 const quizResult = ref<AiLearningQuizResult | null>(null);
 const quizSubmitting = ref(false);
+const { isDark } = usePreferences();
+const aiOpen = ref(false);
+const aiTitle = ref('');
+const historyOpen = ref(false);
+const historyLoading = ref(false);
+const historyItems = ref<AiLearningRevision[]>([]);
+const historyError = ref('');
+const rollingVersion = ref<number | null>(null);
 
 const course = computed(() => courses.value.find((c) => c.id === courseId.value) || courses.value[0] || null);
 const lessons = computed(() => course.value?.lessons || []);
@@ -44,7 +58,24 @@ const totalLessons = computed(() => state.value?.totalLessons || lessons.value.l
 const percent = computed(() => totalLessons.value ? Math.round((completedCount.value * 100) / totalLessons.value) : 0);
 const lessonLocked = computed(() => !!detail.value && detail.value.lesson.prerequisites.some((p) => !completed.value.has(p)));
 const prereqTitles = computed(() => (detail.value?.lesson.prerequisites || []).map((id) => allLessons.value.find((l) => l.id === id)?.title || id));
-const paragraphs = computed(() => (detail.value?.lesson.content || '').split(/\n\s*\n/).map((x) => x.trim()).filter(Boolean));
+const lessonSources = computed(() => detail.value?.lesson.sources || []);
+
+function sourceLabel(value?: string): string {
+  if (value === 'ai') return 'AI 更新';
+  if (value === 'rollback') return '版本回滚';
+  if (value === 'manual') return '人工编辑';
+  return '精选资料';
+}
+
+function timeText(value?: string | null): string {
+  if (!value) return '—';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false });
+}
+
+function safeSourceUrl(value?: string): string {
+  return value && /^https?:\/\//i.test(value) ? value : '';
+}
 
 function err(e: unknown, fallback: string) {
   const any = e as any;
@@ -185,6 +216,62 @@ function goLab(lesson: AiLearningLessonDetail['lesson']) {
   else if (lab.tab) void router.push({ path: '/local-ai/lab', query: { tab: lab.tab } });
 }
 
+function openAiUpdate() {
+  if (!detail.value) return;
+  aiTitle.value = detail.value.lesson.title;
+  aiOpen.value = true;
+}
+
+async function onAiDone(result: any) {
+  await openLesson(result?.lessonId || lessonId.value);
+}
+
+async function loadHistory() {
+  if (!detail.value) return;
+  historyLoading.value = true;
+  historyError.value = '';
+  try {
+    const res = await aiLearningApi.getRevisions('lesson', detail.value.lesson.id);
+    historyItems.value = res.items || [];
+  } catch (e: unknown) {
+    historyItems.value = [];
+    historyError.value = err(e, '加载内容版本失败');
+  } finally {
+    historyLoading.value = false;
+  }
+}
+
+async function openHistory() {
+  if (!detail.value) return;
+  historyOpen.value = true;
+  await loadHistory();
+}
+
+async function rollbackHistory(item: AiLearningRevision) {
+  if (!detail.value) return;
+  const title = detail.value.lesson.title;
+  try {
+    await ElMessageBox.confirm(
+      `将《${title}》的正文回滚到版本 v${item.version}？小测、笔记和进度不变，并会生成一条新版本记录。`,
+      '回滚课程内容',
+      { type: 'warning' },
+    );
+  } catch {
+    return;
+  }
+  rollingVersion.value = item.version;
+  try {
+    await aiLearningApi.rollbackRevision('lesson', detail.value.lesson.id, item.version);
+    ElMessage.success('已回滚课程正文并生成新版本');
+    historyOpen.value = false;
+    await openLesson(detail.value.lesson.id);
+  } catch (e: unknown) {
+    ElMessage.error(err(e, '回滚课程内容失败'));
+  } finally {
+    rollingVersion.value = null;
+  }
+}
+
 function lessonStateLabel(id: string) {
   if (completed.value.has(id)) return '已完成';
   if (progress.value?.lessonId === id || state.value?.progress?.[id]) return '学习中';
@@ -206,7 +293,8 @@ onMounted(() => { void loadAll(); });
         <div>
           <div class="lc-eyebrow">SELF-CONTROLLED · AI LEARNING</div>
           <h1>AI 学习中心</h1>
-          <p>版本化短课、真实先修小测和按账号保存的笔记；每个练习都指向可验证的 AI Lab 或工具目录。</p>
+          <p>版本化短课、真实先修小测和按账号保存的笔记；正文支持 Markdown、来源记录和按需 AI 更新，每个练习都指向可验证的 AI Lab 或工具目录。</p>
+          <div class="lc-hero-links"><a href="#/learn/docs">学习资料长文 →</a><a href="#/learn/models">AI 模型对比 →</a></div>
         </div>
         <div class="lc-progress-box">
           <div class="lc-progress-top"><span>学习进度</span><strong>{{ completedCount }} / {{ totalLessons }} · {{ percent }}%</strong></div>
@@ -246,7 +334,8 @@ onMounted(() => { void loadAll(); });
             </button>
           </div>
           <div class="lc-side-note">笔记、进度、收藏和小测结果仅当前账号可见并保存在 Self 服务端。</div>
-          <div class="lc-side-note"><a href="#/learn/docs?category=AI">打开学习资料 · AI 零基础长文与术语表 →</a></div>
+          <div class="lc-side-note"><a href="#/learn/docs?category=AI">学习资料 · 零基础长文与术语表 →</a></div>
+          <div class="lc-side-note"><a href="#/learn/models">AI 模型对比 · 原始分榜与来源 →</a></div>
         </aside>
 
         <main class="lc-main">
@@ -261,11 +350,41 @@ onMounted(() => { void loadAll(); });
                 <span class="lc-badge" :class="completed.has(detail.lesson.id) ? 'is-ok' : ''">{{ completed.has(detail.lesson.id) ? '已完成' : '学习中' }}</span>
                 <span v-if="detail.lesson.prerequisites.length" class="lc-prereq">先修：{{ prereqTitles.join('、') }}</span>
               </div>
+              <div class="lc-provenance">
+                <span>内容 v{{ detail.lesson.contentVersion || 1 }} · {{ sourceLabel(detail.lesson.contentOrigin) }}</span>
+                <span v-if="detail.lesson.contentUpdatedAt">{{ timeText(detail.lesson.contentUpdatedAt) }}</span>
+                <span v-if="detail.lesson.providerName">{{ detail.lesson.providerName }} / {{ detail.lesson.model }}</span>
+                <span v-if="detail.lesson.sourceCount">目录来源 {{ detail.lesson.sourceCount }} 条</span>
+                <span class="lc-provenance-actions">
+                  <button type="button" @click="openHistory">版本与来源</button>
+                  <button type="button" class="lc-ai-btn" @click="openAiUpdate">AI 补充更新本节</button>
+                </span>
+              </div>
+              <div v-if="detail.lesson.changeSummary" class="lc-change-note">最近变更：{{ detail.lesson.changeSummary }}</div>
             </div>
 
             <div class="lc-content">
-              <p v-for="(para, i) in paragraphs" :key="i">{{ para }}</p>
+              <MdPreview
+                id="learn-ai-preview"
+                :model-value="detail.lesson.content || ''"
+                :theme="isDark ? 'dark' : 'light'"
+                preview-theme="github"
+                code-theme="github"
+                show-code-row-number
+              />
             </div>
+
+            <details v-if="detail.lesson.hasRevision && lessonSources.length" class="lc-sources">
+              <summary>本版内容来源（{{ lessonSources.length }} 条）· 更新版本 v{{ detail.lesson.contentVersion }}</summary>
+              <ul>
+                <li v-for="source in lessonSources" :key="source.url">
+                  <a v-if="safeSourceUrl(source.url)" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title }}</a>
+                  <span v-else>{{ source.title }}</span>
+                  <small>{{ source.publisher || '' }}{{ source.publisher && source.accessedAt ? ' · ' : '' }}{{ source.accessedAt ? '访问于 ' + source.accessedAt : '' }}</small>
+                </li>
+              </ul>
+            </details>
+            <div v-else-if="detail.lesson.hasRevision" class="lc-source-note">本次 AI 更新没有联网检索来源，内容属于模型通用知识；请按标注版本核对官方资料。</div>
 
             <section class="lc-example">
               <div class="lc-sec-title">例子</div>
@@ -313,6 +432,38 @@ onMounted(() => { void loadAll(); });
         </main>
       </div>
     </div>
+    <LearningAiDialog
+      v-model="aiOpen"
+      target-type="lesson"
+      :target-id="detail?.lesson.id"
+      :title="aiTitle"
+      @done="onAiDone"
+    />
+    <el-drawer v-model="historyOpen" title="课程内容版本与来源" size="min(560px, 100vw)" append-to-body>
+      <div v-if="detail" class="lc-history">
+        <div class="lc-history-lead">《{{ detail.lesson.title }}》 · 每次 AI 更新或回滚都会保存为新版本。小测、笔记和进度不变。</div>
+        <div v-if="historyLoading" class="lc-history-empty">正在读取版本记录…</div>
+        <div v-else-if="historyError" class="lc-history-error"><span>{{ historyError }}</span><button type="button" @click="loadHistory">重试</button></div>
+        <div v-else-if="!historyItems.length" class="lc-history-empty">这一节目前使用精选初始内容，还没有 AI 更新版本。可通过“AI 补充更新本节”生成第一条版本记录。</div>
+        <div v-for="item in historyItems" :key="item.id" class="lc-history-item">
+          <div class="lc-history-head">
+            <b>v{{ item.version }}</b>
+            <span v-if="item.version === historyItems[0]?.version" class="lc-history-current">当前内容</span>
+            <span class="lc-history-origin">{{ sourceLabel(item.generatedBy) }}</span>
+            <span class="lc-history-time">{{ timeText(item.createdAt) }}</span>
+          </div>
+          <div class="lc-history-change">{{ item.changeSummary || item.title }}</div>
+          <div v-if="item.providerName" class="lc-history-model">{{ item.providerName }} / {{ item.model }} · {{ item.contentLength }} 字符</div>
+          <div v-if="item.sources?.length" class="lc-history-source">
+            来源：<template v-for="(source, index) in item.sources" :key="source.url"><span v-if="index">；</span><a v-if="safeSourceUrl(source.url)" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title }}</a><span v-else>{{ source.title }}</span><span v-if="source.accessedAt">（{{ source.accessedAt }}）</span></template>
+          </div>
+          <div v-else class="lc-history-model">此版本无名录来源</div>
+          <div class="lc-history-actions">
+            <button v-if="item.version !== historyItems[0]?.version" type="button" :disabled="rollingVersion === item.version" @click="rollbackHistory(item)">{{ rollingVersion === item.version ? '回滚中…' : '回滚到此版本' }}</button>
+          </div>
+        </div>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
@@ -365,7 +516,44 @@ onMounted(() => { void loadAll(); });
 .lc-badge.is-ok { background: #e9f8ef; color: #14783e; }
 .lc-prereq { color: var(--muted-foreground, #68778f); }
 .lc-content { margin-top: 18px; font-size: 14px; line-height: 1.85; }
-.lc-content p { margin: 0 0 12px; }
+.lc-content :deep(.md-editor-previewOnly) { background: transparent; }
+.lc-content :deep(.md-editor-preview-wrapper) { padding: 0; }
+.lc-content :deep(.md-editor-preview) { padding: 0; font-size: 14px; line-height: 1.85; color: inherit; }
+.lc-content :deep(.md-editor-preview h1) { margin: 20px 0 8px; font-size: 20px; }
+.lc-content :deep(.md-editor-preview h2) { margin: 20px 0 8px; padding: 0; border: 0; font-size: 17px; }
+.lc-content :deep(.md-editor-preview h3) { margin: 16px 0 6px; font-size: 15px; }
+.lc-content :deep(.md-editor-preview pre) { border-radius: 8px; }
+.lc-content :deep(.md-editor-preview table) { display: block; max-width: 100%; overflow-x: auto; }
+.lc-hero-links { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 7px; font-size: 12px; }
+.lc-hero-links a, .lc-side-note a { color: var(--primary, #1677ff); text-decoration: none; }
+.lc-hero-links a:hover, .lc-side-note a:hover { text-decoration: underline; }
+.lc-provenance { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 10px; font-size: 11px; color: var(--muted-foreground, #68778f); }
+.lc-provenance-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.lc-provenance-actions button { padding: 4px 8px; border: 1px solid var(--border, #d7deea); border-radius: 6px; background: var(--card, #fff); color: inherit; font-size: 11px; cursor: pointer; }
+.lc-provenance-actions .lc-ai-btn { border-color: var(--primary, #1677ff); color: var(--primary, #1677ff); }
+.lc-change-note { margin-top: 7px; padding: 6px 9px; border-radius: 6px; background: var(--secondary, #f1f5fa); color: var(--muted-foreground, #68778f); font-size: 11px; line-height: 1.6; }
+.lc-sources { margin-top: 12px; padding: 9px 12px; border: 1px solid var(--border, #e3e8f0); border-radius: 8px; background: var(--card, #fff); font-size: 12px; }
+.lc-sources summary { cursor: pointer; font-weight: 600; }
+.lc-sources ul { margin: 8px 0 0; padding-left: 18px; }
+.lc-sources li { margin: 5px 0; line-height: 1.6; }
+.lc-sources a { color: var(--primary, #1677ff); }
+.lc-sources small { display: block; color: var(--muted-foreground, #68778f); }
+.lc-source-note { margin-top: 12px; padding: 8px 10px; border-radius: 8px; background: var(--secondary, #f1f5fa); color: var(--muted-foreground, #68778f); font-size: 12px; line-height: 1.6; }
+.lc-history { display: flex; flex-direction: column; gap: 10px; font-size: 13px; }
+.lc-history-lead { font-size: 12px; line-height: 1.6; color: var(--muted-foreground, #68778f); }
+.lc-history-empty { padding: 32px 10px; text-align: center; font-size: 12px; line-height: 1.8; color: var(--muted-foreground, #68778f); }
+.lc-history-error { display: flex; justify-content: space-between; gap: 8px; padding: 10px; border: 1px solid #fecaca; border-radius: 8px; background: #fef2f2; color: #991b1b; font-size: 12px; }
+.lc-history-item { display: flex; flex-direction: column; gap: 5px; padding: 12px; border: 1px solid var(--border, #e3e8f0); border-radius: 8px; }
+.lc-history-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.lc-history-current, .lc-history-origin { padding: 2px 6px; border-radius: 4px; background: var(--secondary, #eef2f7); font-size: 11px; }
+.lc-history-current { color: var(--primary, #1677ff); }
+.lc-history-time { margin-left: auto; font-size: 11px; color: var(--muted-foreground, #68778f); }
+.lc-history-change { font-size: 12px; line-height: 1.65; }
+.lc-history-model, .lc-history-source { font-size: 11px; line-height: 1.7; color: var(--muted-foreground, #68778f); }
+.lc-history-source a { color: var(--primary, #1677ff); }
+.lc-history-actions { display: flex; justify-content: flex-end; }
+.lc-history-actions button { padding: 4px 9px; border: 1px solid var(--border, #d7deea); border-radius: 6px; background: var(--card, #fff); color: inherit; font-size: 12px; cursor: pointer; }
+.lc-history-actions button:disabled { cursor: wait; opacity: .65; }
 .lc-sec-title { margin-bottom: 8px; font-size: 14px; font-weight: 650; }
 .lc-example { margin-top: 18px; padding: 12px 14px; border: 1px solid var(--border, #e3e8f0); border-radius: 8px; background: var(--background, #f7f9fc); }
 .lc-example pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12px/1.7 ui-monospace, SFMono-Regular, Consolas, monospace; }

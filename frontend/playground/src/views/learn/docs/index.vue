@@ -13,6 +13,8 @@ import 'md-editor-v3/lib/style.css';
 import { usePreferences } from '@vben/preferences';
 
 import { bizApi } from '#/api/biz';
+import { aiLearningApi, type AiLearningRevision, type AiLearningSource } from '#/api/ai/r9';
+import LearningAiDialog from '#/components/learning/LearningAiDialog.vue';
 
 interface Doc {
   id: number;
@@ -32,6 +34,12 @@ const categories = [
   { key: 'all', label: '全部', icon: '📚' },
   { key: '前端', label: '前端', icon: '🎨' },
   { key: '后端', label: '后端', icon: '⚙️' },
+  { key: '数据库', label: '数据库', icon: '🗄️' },
+  { key: 'Python', label: 'Python', icon: '🐍' },
+  { key: 'Java', label: 'Java', icon: '☕' },
+  { key: '运维', label: '服务器运维', icon: '🛠️' },
+  { key: '移动端', label: '移动端', icon: '📱' },
+  { key: 'Coze', label: 'Coze', icon: '🧩' },
   { key: '大数据', label: '大数据', icon: '📊' },
   { key: 'AI', label: 'AI', icon: '🤖' },
   { key: 'Octop', label: 'Octop', icon: '🐙' },
@@ -74,6 +82,48 @@ const route = useRoute();
 const router = useRouter();
 const scrollId = 'learn-md-scroll';
 const contentScrollRef = ref<HTMLElement | null>(null);
+const metaMap = ref<Record<string, AiLearningRevision>>({});
+const metaLoaded = ref(false);
+const historyOpen = ref(false);
+const historyLoading = ref(false);
+const historyItems = ref<AiLearningRevision[]>([]);
+const historyError = ref('');
+const rollingVersion = ref<number | null>(null);
+const aiOpen = ref(false);
+const aiTargetId = ref<number | string | undefined>(undefined);
+const aiTitle = ref('');
+const aiDraft = ref<Record<string, any> | undefined>(undefined);
+const aiInstruction = ref('');
+
+function sourceLabel(value?: string): string {
+  if (value === 'ai') return 'AI 生成';
+  if (value === 'seed') return '精选资料';
+  if (value === 'rollback') return '版本回滚';
+  if (value === 'manual') return '人工编辑';
+  return '原始文档';
+}
+
+function timeText(value?: string | null): string {
+  if (!value) return '—';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false });
+}
+
+function safeSourceUrl(value?: string): string {
+  return value && /^https?:\/\//i.test(value) ? value : '';
+}
+
+const currentMeta = computed(() => {
+  if (!current.value) return null;
+  return metaMap.value[String(current.value.id)] || null;
+});
+
+const currentSources = computed<AiLearningSource[]>(() => currentMeta.value?.sources || []);
+
+const refreshedLabel = computed(() => {
+  if (!current.value) return '未记录';
+  return timeText(currentMeta.value?.createdAt || current.value.update_time);
+});
 
 // 编辑表单：新分类 + 当前值（历史旧分类/自定义分类仍可见、可输入），不因为下拉写死而丢值。
 const editCategories = computed(() => {
@@ -222,10 +272,101 @@ async function load() {
     } else {
       current.value = defaultDocForActive();
     }
+    await loadMeta();
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.message || '加载失败');
   } finally {
     loading.value = false;
+  }
+}
+
+async function loadMeta() {
+  try {
+    const res = await aiLearningApi.getDocsMeta();
+    const map: Record<string, AiLearningRevision> = {};
+    for (const item of res.items || []) {
+      if (item.docId !== undefined) map[String(item.docId)] = item;
+    }
+    metaMap.value = map;
+  } catch {
+    // 旧会话或离线时仍可阅读文档；不要把来源未知显示成已经验证。
+  } finally {
+    metaLoaded.value = true;
+  }
+}
+
+async function loadHistory() {
+  if (!current.value) return;
+  historyLoading.value = true;
+  historyError.value = '';
+  try {
+    const res = await aiLearningApi.getRevisions('doc', current.value.id);
+    historyItems.value = res.items || [];
+  } catch (e: any) {
+    historyItems.value = [];
+    historyError.value = e?.response?.data?.message || e?.message || '加载版本记录失败';
+  } finally {
+    historyLoading.value = false;
+  }
+}
+
+async function openHistory() {
+  if (!current.value) return;
+  historyOpen.value = true;
+  await loadHistory();
+}
+
+async function rollbackHistory(item: AiLearningRevision) {
+  if (!current.value) return;
+  try {
+    await ElMessageBox.confirm(
+      `将《${current.value.title}》回滚到版本 v${item.version}？这会生成一个新的版本，已有历史不会被删除。`,
+      '回滚内容版本',
+      { type: 'warning' },
+    );
+  } catch {
+    return;
+  }
+  rollingVersion.value = item.version;
+  try {
+    await aiLearningApi.rollbackRevision('doc', current.value.id, item.version);
+    ElMessage.success('已回滚并生成新的内容版本');
+    historyOpen.value = false;
+    await load();
+    await scrollContentToTop();
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || e?.message || '回滚失败');
+  } finally {
+    rollingVersion.value = null;
+  }
+}
+
+function openAiUpdate() {
+  if (!current.value) return;
+  aiTargetId.value = current.value.id;
+  aiTitle.value = current.value.title;
+  aiDraft.value = undefined;
+  aiInstruction.value = '';
+  aiOpen.value = true;
+}
+
+function openAiFill() {
+  aiTargetId.value = form.value.id;
+  aiTitle.value = form.value.title || '新建学习文档';
+  aiDraft.value = { ...form.value };
+  aiInstruction.value = '';
+  aiOpen.value = true;
+}
+
+async function onAiDone(result: any) {
+  editing.value = false;
+  const docId = Number(result?.docId || form.value?.id || current.value?.id || 0);
+  await load();
+  const fresh = docs.value.find((item) => item.id === docId);
+  if (fresh) {
+    current.value = fresh;
+    syncQuery();
+    await scrollContentToTop();
   }
 }
 
@@ -468,6 +609,12 @@ onMounted(async () => {
         <RouterLink to="/learn/overview">
           <el-button size="small">项目概览</el-button>
         </RouterLink>
+        <RouterLink to="/learn/ai">
+          <el-button size="small">AI 学习</el-button>
+        </RouterLink>
+        <RouterLink to="/learn/models">
+          <el-button size="small">AI 模型对比</el-button>
+        </RouterLink>
         <el-button size="small" type="primary" @click="addDoc">+ 写文档</el-button>
       </div>
     </div>
@@ -558,8 +705,23 @@ onMounted(async () => {
                   <span v-if="current.tags">· {{ current.tags }}</span>
                   <span>· 约 {{ readingTime }} 分钟读完</span>
                 </div>
+                <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-gray-500 dark:text-gray-400">
+                  <template v-if="currentMeta">
+                    <span>内容版本 v{{ currentMeta.version }}</span>
+                    <span>· {{ sourceLabel(currentMeta.generatedBy) }}</span>
+                    <span>· 更新 {{ refreshedLabel }}</span>
+                    <span v-if="currentMeta.providerName">· {{ currentMeta.providerName }} / {{ currentMeta.model }}</span>
+                    <span v-if="currentMeta.changeSummary">· {{ currentMeta.changeSummary }}</span>
+                  </template>
+                  <template v-else>
+                    <span>最后更新 {{ refreshedLabel }}</span>
+                    <span>· {{ metaLoaded ? '旧文档，暂无来源版本记录' : '正在读取来源记录…' }}</span>
+                  </template>
+                </div>
               </div>
               <div class="ml-1 flex shrink-0 flex-wrap items-center justify-end gap-2">
+                <el-button size="small" type="primary" plain @click="openAiUpdate">AI 更新内容</el-button>
+                <el-button size="small" @click="openHistory">版本与来源</el-button>
                 <el-button size="small" @click="showCatalog = !showCatalog">
                   {{ showCatalog ? '隐藏目录' : '目录' }}
                 </el-button>
@@ -624,6 +786,26 @@ onMounted(async () => {
               >
                 {{ current.summary }}
               </div>
+              <details v-if="currentMeta" class="source-record mb-4 rounded-md border px-3 py-2 text-xs dark:border-gray-700">
+                <summary class="cursor-pointer select-none text-gray-600 dark:text-gray-300">
+                  来源与更新记录 · v{{ currentMeta.version }} · {{ sourceLabel(currentMeta.generatedBy) }} · {{ refreshedLabel }}
+                </summary>
+                <div class="mt-2 flex flex-col gap-1 text-gray-500 dark:text-gray-400">
+                  <div>版本说明：{{ currentMeta.changeSummary || '未填写变更说明' }}。</div>
+                  <div v-if="currentMeta.providerName">生成模型：{{ currentMeta.providerName }} / {{ currentMeta.model || '—' }}。</div>
+                  <template v-if="currentSources.length">
+                    <div>本次引用的来源（访问日期 {{ currentSources[0]?.accessedAt || '未记录' }}）：</div>
+                    <ul class="ml-4 list-disc space-y-1 text-gray-600 dark:text-gray-300">
+                      <li v-for="source in currentSources" :key="source.url" class="break-words">
+                        <a v-if="safeSourceUrl(source.url)" :href="source.url" target="_blank" rel="noopener noreferrer" class="text-primary underline">{{ source.title }}</a>
+                        <span v-else>{{ source.title }}</span>
+                        <span v-if="source.publisher"> · {{ source.publisher }}</span>
+                      </li>
+                    </ul>
+                  </template>
+                  <div v-else>本次没有可引用的外部来源。内容基于通用知识或原有资料，最新版本与事实请以官方文档为准。</div>
+                </div>
+              </details>
               <MdPreview
                 :id="previewId"
                 :model-value="current.content || ''"
@@ -678,6 +860,7 @@ onMounted(async () => {
               <span v-if="saving" class="text-xs text-gray-400">保存中…</span>
             </div>
             <div class="flex gap-2">
+              <el-button size="small" type="primary" plain @click="openAiFill">✨ AI 填写整篇文档</el-button>
               <el-button size="small" @click="editing = false">取消</el-button>
               <el-button size="small" type="primary" :loading="saving" @click="saveDoc">
                 保存
@@ -766,6 +949,42 @@ onMounted(async () => {
         </div>
       </div>
     </div>
+    <LearningAiDialog
+      v-model="aiOpen"
+      target-type="doc"
+      :target-id="aiTargetId"
+      :title="aiTitle"
+      :draft="aiDraft"
+      :instruction="aiInstruction"
+      @done="onAiDone"
+    />
+    <el-drawer v-model="historyOpen" title="内容版本与来源" size="min(560px, 100vw)" append-to-body>
+      <div v-if="current" class="flex flex-col gap-3 text-sm">
+        <div class="text-xs text-gray-500">《{{ current.title }}》 · 每次 AI 生成、回滚都会保存为新版本，不覆盖旧历史。</div>
+        <div v-if="historyLoading" class="py-8 text-center text-xs text-gray-400">正在读取版本记录…</div>
+        <div v-else-if="historyError" class="flex flex-col items-start gap-2 rounded border border-red-200 bg-red-50 p-3 text-xs text-red-700">
+          <span>{{ historyError }}</span><el-button size="small" @click="loadHistory">重试</el-button>
+        </div>
+        <div v-else-if="!historyItems.length" class="py-8 text-center text-xs text-gray-400">这篇旧文档还没有来源版本记录，可通过“AI 更新内容”生成第一条。</div>
+        <div v-for="item in historyItems" :key="item.id" class="flex flex-col gap-1.5 rounded-lg border p-3 dark:border-gray-700">
+          <div class="flex flex-wrap items-center gap-2">
+            <b>v{{ item.version }}</b>
+            <span v-if="item.version === historyItems[0]?.version" class="rounded bg-blue-50 px-1.5 py-0.5 text-[11px] text-primary">当前内容</span>
+            <span class="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] dark:bg-gray-800">{{ sourceLabel(item.generatedBy) }}</span>
+            <span class="ml-auto text-[11px] text-gray-400">{{ timeText(item.createdAt) }}</span>
+          </div>
+          <div class="text-xs text-gray-600 dark:text-gray-300">{{ item.changeSummary || item.title }}</div>
+          <div v-if="item.providerName" class="text-[11px] text-gray-400">{{ item.providerName }} / {{ item.model }} · {{ item.contentLength }} 字符</div>
+          <div v-if="item.sources?.length" class="text-xs text-gray-500 dark:text-gray-400">
+            来源：<template v-for="(source, index) in item.sources" :key="source.url"><span v-if="index">；</span><a v-if="safeSourceUrl(source.url)" :href="source.url" target="_blank" rel="noopener noreferrer" class="text-primary underline">{{ source.title }}</a><span v-else>{{ source.title }}</span><span v-if="source.accessedAt">（{{ source.accessedAt }}）</span></template>
+          </div>
+          <div v-else class="text-[11px] text-gray-400">此版本无名录来源</div>
+          <div class="mt-1 flex justify-end">
+            <el-button v-if="item.version !== historyItems[0]?.version" size="small" :loading="rollingVersion === item.version" @click="rollbackHistory(item)">回滚到此版本</el-button>
+          </div>
+        </div>
+      </div>
+    </el-drawer>
   </div>
 </template>
 
