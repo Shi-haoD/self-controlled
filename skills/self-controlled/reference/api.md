@@ -246,6 +246,20 @@
 | POST | `/api/v1/ai-learning/lessons/{lesson_id}/quiz` |
 | GET | `/api/v1/ai-learning/attempts` |
 
+## `/api/v1/ai-learning`（`ai_learning_studio.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/ai-learning/studio/status` |
+| POST | `/api/v1/ai-learning/studio/seed-curated` |
+| GET | `/api/v1/ai-learning/studio/docs-meta` |
+| GET | `/api/v1/ai-learning/studio/revisions/{kind}/{target_id}` |
+| POST | `/api/v1/ai-learning/studio/revisions/{kind}/{target_id}/rollback` |
+| GET | `/api/v1/ai-learning/studio/model-board` |
+| POST | `/api/v1/ai-learning/studio/model-board/refresh` |
+| POST | `/api/v1/ai-learning/studio/preview` |
+| POST | `/api/v1/ai-learning/studio/confirm` |
+
 ## `/api/v1/ai-knowledge`（`ai_knowledge.py`）
 
 | 方法 | 路径 |
@@ -465,6 +479,24 @@
 | GET | `/api/v1/project/candidates` |
 | POST | `/api/v1/project/info/reorder` |
 | POST | `/api/v1/project/info/quick` |
+
+## `/api/v1/project-intake`（`project_intake.py`）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api/v1/project-intake/projects` |
+| GET | `/api/v1/project-intake/projects/{project_id}` |
+| PUT | `/api/v1/project-intake/projects/{project_id}/settings` |
+| POST | `/api/v1/project-intake/projects/{project_id}/links` |
+| POST | `/api/v1/project-intake/links/{link_id}/rotate` |
+| PATCH | `/api/v1/project-intake/links/{link_id}` |
+| GET | `/api/v1/project-intake/inbox` |
+| POST | `/api/v1/project-intake/inbox/{intake_id}/accept` |
+| POST | `/api/v1/project-intake/inbox/{intake_id}/reject` |
+| GET | `/api/v1/project-intake/inbox/{intake_id}/file` |
+| GET | `/api/v1/project-intake/doc-versions/{version_id}/download` |
+| POST | `/api/v1/project-intake/info-revisions/{revision_id}/rollback` |
+| POST | `/api/v1/project-intake/mcp` |
 
 ## `/api/v1`（`screen.py`）
 

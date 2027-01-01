@@ -3,7 +3,7 @@
 > 自动生成。菜单由**静态路由**驱动（`accessMode = frontend`），不是后端 `sys_menu`。
 > `hideInMenu: true` 的页面只能通过链接/跳转访问。
 
-共 31 个页面。
+共 33 个页面。
 
 | 模块 | 路径 | 菜单名 | 组件 | 隐藏 |
 | --- | --- | --- | --- | --- |
@@ -15,6 +15,7 @@
 | custom | `/custom/view/:id` | 自定义页面预览 | `custom/view/index.vue` | 是 |
 | learn | `/learn/overview` | 本项目概览 | `learn/overview/index.vue` |  |
 | learn | `/learn/ai` | AI 学习 | `learn/ai/index.vue` |  |
+| learn | `/learn/models` | AI 模型对比 | `learn/models/index.vue` |  |
 | report | `/report/board` | 数据看板 | `report/board/index.vue` |  |
 | report | `/report/mindmap` | 思维导图 | `report/mindmap/index.vue` |  |
 | report | `/report/ppt` | 我的文档 | `report/ppt/index.vue` |  |
@@ -37,4 +38,5 @@
 | work | `/project/board` | 项目看板 | `project/board/index.vue` |  |
 | work | `/project/links` | 项目链接 | `project/links/index.vue` |  |
 | work | `/project/info` | 项目信息 | `project/info/index.vue` |  |
+| work | `/project/intake` | 文档收件箱 | `project/intake/index.vue` |  |
 | work | `/project/bug` | Bug 管理 | `project/bug/index.vue` |  |

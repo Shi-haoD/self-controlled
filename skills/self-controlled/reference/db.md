@@ -2,7 +2,7 @@
 
 > 自动生成。主键统一 `id`（自增）；时间字段多为 `create_time/update_time`。
 
-共 108 张表。
+共 116 张表。
 
 ## `ai_provider` — AiProvider
 
@@ -304,6 +304,16 @@
 - 定义：`backend/app/models/ai_learning.py`
 - 字段：`id`、`user_id`、`lesson_id`、`answers_json`、`result_json`、`score`、`total`、`passed`、`created_at`
 
+## `ai_learning_revision` — AiLearningRevision
+
+- 定义：`backend/app/models/ai_learning.py`
+- 字段：`id`、`target_type`、`target_id`、`version`、`title`、`summary`、`content`、`tags`、`category`、`sources_json`、`change_summary`、`generated_by`、`provider_name`、`model` …（共 17 列）
+
+## `ai_model_board_check` — AiModelBoardCheck
+
+- 定义：`backend/app/models/ai_learning.py`
+- 字段：`id`、`checked_at`、`requested_by`、`provider_code`、`query`、`ok`、`result_count`、`note`、`results_json`
+
 ## `ai_mcp_integration_token` — AiMcpIntegrationToken
 
 - 定义：`backend/app/models/ai_octop.py`
@@ -493,6 +503,36 @@
 
 - 定义：`backend/app/models/project.py`
 - 字段：`id`、`project_id`、`leader_name`、`total_hours`、`develop_cycle`、`bug_count`、`feature_count`、`requirement_count`、`project_status`、`delivery_quality`、`satisfaction_score`、`risk_level`、`last_update_date`、`create_time` …（共 15 列）
+
+## `project_doc_setting` — ProjectDocSetting
+
+- 定义：`backend/app/models/project_intake.py`
+- 字段：`id`、`project_id`、`allowed_extensions`、`required_doc_types`、`required_info_fields`、`max_file_bytes`、`updated_by`、`create_time`、`update_time`
+
+## `project_delivery_link` — ProjectDeliveryLink
+
+- 定义：`backend/app/models/project_intake.py`
+- 字段：`id`、`project_id`、`name`、`token_hash`、`token_hint`、`enabled`、`created_by`、`created_by_name`、`last_used_at`、`revoked_at`、`create_time`、`update_time`
+
+## `project_intake` — ProjectIntake
+
+- 定义：`backend/app/models/project_intake.py`
+- 字段：`id`、`project_id`、`link_id`、`kind`、`status`、`title`、`summary`、`client_request_id`、`payload`、`decision_note`、`decided_by`、`decided_at`、`result_document_id`、`result_version_id` …（共 17 列）
+
+## `project_document` — ProjectDocument
+
+- 定义：`backend/app/models/project_intake.py`
+- 字段：`id`、`project_id`、`title`、`doc_type`、`current_version`、`created_by`、`updated_by`、`create_time`、`update_time`
+
+## `project_document_version` — ProjectDocumentVersion
+
+- 定义：`backend/app/models/project_intake.py`
+- 字段：`id`、`document_id`、`version_no`、`filename`、`stored_name`、`size_bytes`、`sha256`、`mime`、`content_text`、`change_note`、`source_link_id`、`intake_id`、`created_by`、`create_time`
+
+## `project_info_revision` — ProjectInfoRevision
+
+- 定义：`backend/app/models/project_intake.py`
+- 字段：`id`、`project_id`、`intake_id`、`changes`、`before`、`after`、`before_effective`、`after_effective`、`status`、`created_by`、`create_time`、`rolled_back_by`、`rolled_back_at`
 
 ## `report_template` — ReportTemplate
 
